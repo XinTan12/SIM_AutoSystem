@@ -11,12 +11,12 @@
     "spb_postTriggerBuffer": 300,
     "spb_missEventSavePreFrames": 200,
     "spb_fastCamera_displayGray_max": 65535,
-    "spb_sCMOS_pixelWidth": 512,
-    "spb_sCMOS_pixelHeight": 512,
-    "spb_sCMOS_exposureTime": 1,
+    "spb_sCMOS_pixelWidth": 2304,
+    "spb_sCMOS_pixelHeight": 2304,
+    "spb_sCMOS_exposureTime": 10,
     "spb_sCMOS_displayGray_max": 65535,
-    "spb_sCMOS_ROI_X": 768,
-    "spb_sCMOS_ROI_Y": 768,
+    "spb_sCMOS_ROI_X": 0,
+    "spb_sCMOS_ROI_Y": 0,
     "spb_sCMOS_preTriggerBuffer": 10,
     "spb_sCMOS_postTriggerBuffer": 100,
     "spb_captureROI_X": 50,
@@ -56,10 +56,10 @@
     "spb_sCMOS_closeTimes": 1,
     "spb_sCMOS_minArea": 3000,
     "spb_threshold_Bi": 1000,
-    "sim_save_folder": "F:\\SIM_AutoSystem\\data\\sim_9frames\\20260821",
-    "sim_save_prefix": "mito-3.5-cos7",
+    "sim_save_folder": "F:\\SIM_AutoSystem\\data\\sim_9frames\\20260909",
+    "sim_save_prefix": "Tubulin-3.5-fixed-Sil",
     "sim_save_start_number": 1,
-    "sim_save_next_number": 9,
+    "sim_save_next_number": 37,
     "sim_control": {
         "daq": {
             "device_name": "Dev1",
@@ -74,12 +74,12 @@
         },
         "camera": {
             "device_index": 0,
-            "device_label": "0: C13440-20C [S/N: 305209]",
-            "roi_x": 768,
-            "roi_y": 768,
-            "roi_width": 512,
-            "roi_height": 512,
-            "exposure_us": 1000,
+            "device_label": "",
+            "roi_x": 0,
+            "roi_y": 0,
+            "roi_width": 2304,
+            "roi_height": 2304,
+            "exposure_us": 10000,
             "bit_depth": 16,
             "timeout_ms": 5000,
             "trigger_mode": "external_level"
@@ -97,15 +97,36 @@
             "ti2_sdk_module_path": "",
             "simulation_mode": false
         },
+        "led_power": {
+            "port": "",
+            "baud_rate": 9600,
+            "timeout_ms": 1000,
+            "usb_vid": 1046,
+            "usb_pid": 20497
+        },
         "z_scan": {
             "enabled": false,
             "start_um": null,
-            "select_focus_plane": true,
-            "direction": "positive_z",
-            "step_um": 0.3,
-            "num_steps": 10,
-            "exposure_preset_ms": 5,
-            "focus_metric": "sml"
+            "select_focus_plane": false,
+            "return_to_initial_z": false,
+            "direction": "center_down",
+            "step_um": 0.1,
+            "num_steps": 60,
+            "exposure_preset_ms": 20,
+            "focus_metric": "sml",
+            "stability": {
+                "position_tolerance_um": 0.05,
+                "stability_band_um": 0.02,
+                "stable_duration_ms": 100.0,
+                "poll_interval_ms": 10.0,
+                "timeout_ms": 2000.0
+            },
+            "test_observation_ms": 1000.0,
+            "acquisition_position_check": {
+                "position_tolerance_um": 0.01,
+                "poll_interval_ms": 1.0,
+                "timeout_ms": 2000.0
+            }
         },
         "reconstruction": {
             "enabled": true,
@@ -121,7 +142,7 @@
             "output_path": "data/reconstruction",
             "wiener": 2.0,
             "pixel_size_nm": 65.0,
-            "excitation_na": 1.48,
+            "excitation_na": 1.35,
             "theta_ratio": [
                 1,
                 1,
@@ -150,9 +171,9 @@
             "",
             ""
         ],
-        "selected_running_order": "488_3.5_2d_1ms",
+        "selected_running_order": "",
         "selected_laser_nm": 488,
         "red_laser_nm": 638,
-        "config_version": 14
+        "config_version": 19
     }
 }

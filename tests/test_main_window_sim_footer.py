@@ -145,13 +145,13 @@ class SimFooterHarmonizationTests(unittest.TestCase):
         try:
             # setupUi 静态创建按钮、几何到位（接线之前即成立）。
             button = host.ui.btn_sim9_acquire
-            self.assertEqual(button.geometry(), QtCore.QRect(1290, 158, 160, 36))
+            self.assertEqual(button.geometry(), QtCore.QRect(1200, 158, 160, 36))
 
             legacy_main.MainWindow._build_sim_immediate_and_acquire_controls(host)
 
             # btn_openSimSettings 已随 SIM 设置弹窗移除；btn_sim9_acquire 现用 CellSorting_ui
             # 静态字体（Times New Roman 12pt），不再运行时从已删按钮复制字体。
-            self.assertEqual(button.geometry(), QtCore.QRect(1290, 158, 160, 36))
+            self.assertEqual(button.geometry(), QtCore.QRect(1200, 158, 160, 36))
             self.assertEqual(button.font().family(), "Times New Roman")
             self.assertEqual(button.font().pointSize(), 12)
             self.assertLess(

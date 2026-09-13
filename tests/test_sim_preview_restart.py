@@ -41,11 +41,14 @@ import types
 import unittest
 import uuid
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
-from PyQt5 import QtCore, QtTest, QtWidgets
+from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
+
+from tests.test_ui_regressions import load_windows_gui_fonts
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -304,6 +307,7 @@ class SimPreviewRestartTests(unittest.TestCase):
         cls.app = QtWidgets.QApplication.instance()
         if cls.app is None:
             cls.app = QtWidgets.QApplication([])
+        load_windows_gui_fonts()
 
     def test_reconstruction_runtime_status_does_not_mark_hardware_leds_failed(self):
         legacy_main = load_legacy_main_module()
@@ -355,42 +359,38 @@ class SimPreviewRestartTests(unittest.TestCase):
         legacy_main = load_legacy_main_module()
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
 
-        host_widget = QtWidgets.QWidget()
-        ui = Ui_Single_Cell_Sorting()
-        ui.setupUi(host_widget)
-        window = type("SavePathHost", (), {})()
-        window.ui = ui
+        class SavePathHost(legacy_main.MainWindow):
+            def __init__(self):
+                # Exercise real QObject event filters without starting hardware/workers.
+                QtWidgets.QWidget.__init__(self)
+                self.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
+                self.ui = Ui_Single_Cell_Sorting()
+                self.ui.setupUi(self)
+                self.ui.verticalLayout_simConfiguration.activate()
+
+            def closeEvent(self, event):
+                event.accept()
+
+        window = SavePathHost()
+        test_directory = TemporaryDirectory()
+        self.addCleanup(test_directory.cleanup)
         window.sim_app_config = SimpleNamespace(
             selected_laser_nm=488,
             camera=SimpleNamespace(exposure_us=10_000, roi_width=512, roi_height=512),
+            config_path=str(Path(test_directory.name) / "sim_control_config.json"),
         )
         window.sim_save_next_number = 1
         window._loading_configure_settings = False
         window._sim_raw_pending_save_specs = {}
+        window.sim_last_preview_frame = None
         window.save_current_settings_to_default = mock.Mock()
-        for name in (
-            "setup_sim_save_path_module",
-            "_coerce_sim_save_start_number",
-            "_coerce_sim_save_next_number",
-            "_normal_sim_save_folder",
-            "_sanitize_sim_save_prefix",
-            "_sim_save_filename_for_number",
-            "_sim_z_scan_series_output_paths",
-            "_current_sim_raw_save_path",
-            "_set_sim_save_path_controls",
-            "_apply_loaded_sim_save_path_settings",
-            "_refresh_sim_save_path_preview",
-            "_normalize_main_save_path_prefix",
-            "_on_main_save_path_start_number_changed",
-            "_browse_main_save_path_folder",
-            "_reserve_next_sim_save_spec",
-            "_assign_sim_raw_save_spec_to_task",
-            "_reserve_sim_raw_save_path_for_task",
-            "_clear_sim_raw_pending_save_path",
-            "_route_raw_stack_save",
-        ):
-            setattr(window, name, getattr(legacy_main.MainWindow, name).__get__(window, type(window)))
-        return host_widget, window
+        window.stop_immediate_live_mode = mock.Mock()
+        window._immediate_live_active_or_pending = mock.Mock(return_value=False)
+        window.refresh_immediate_ro_dropdown = mock.Mock()
+        window.refresh_sim_settings_summary = mock.Mock()
+        window.show()
+        self.app.processEvents()
+        return window, window
 
     def test_save_path_filename_uses_prefix_acquisition_fields_and_single_separator(self):
         host_widget, window = self._build_save_path_host()
@@ -464,8 +464,132 @@ class SimPreviewRestartTests(unittest.TestCase):
                 focus_csv.name,
                 "cell-561-7.884ms-512x256-zfocus-zstepN300nm-z10-0001-sml.csv",
             )
+
+            config.z_scan.direction = "center"
+            config.z_scan.num_steps = 10
+            center_path, center_csv = window._sim_z_scan_series_output_paths(
+                save_spec,
+                kind="zstack",
+                app_config=config,
+            )
+            self.assertEqual(
+                center_path.name,
+                "cell-561-20ms-512x256-zstack-zstepC300nm-z11-0001.tif",
+            )
+            self.assertIsNone(center_csv)
+
+            config.z_scan.direction = "center_down"
+            down_path, down_csv = window._sim_z_scan_series_output_paths(
+                save_spec, kind="zstack", app_config=config,
+            )
+            self.assertEqual(
+                down_path.name,
+                "cell-561-20ms-512x256-zstack-zstepCD300nm-z11-0001.tif",
+            )
+            self.assertIsNone(down_csv)
+            down_focus, down_focus_csv = window._sim_z_scan_series_output_paths(
+                save_spec, kind="zfocus", app_config=config,
+            )
+            self.assertEqual(
+                down_focus.name,
+                "cell-561-7.884ms-512x256-zfocus-zstepCD300nm-z11-0001.tif",
+            )
+            self.assertEqual(down_focus_csv.name, f"{down_focus.stem}-sml.csv")
         finally:
             host_widget.close()
+
+    def _assert_save_path_preview_fits_two_lines(self, window):
+        label = window.ui.lbl_main_savePath_preview
+        metrics = label.fontMetrics()
+        width = label.contentsRect().width()
+        rendered = metrics.boundingRect(
+            QtCore.QRect(0, 0, width, 10000), QtCore.Qt.TextWordWrap, label.text(),
+        )
+        two_line_height = 2 * max(metrics.height(), metrics.lineSpacing())
+        self.assertLessEqual(rendered.width(), width)
+        self.assertLessEqual(rendered.height(), two_line_height)
+        self.assertGreaterEqual(label.height(), two_line_height)
+        self.assertLessEqual(label.height(), two_line_height + 2)
+        self.assertLessEqual(len(label.text().splitlines()), 2)
+        self.assertTrue(label.text().endswith("-0042.tif"))
+        self.assertEqual(label.toolTip(), str(window._current_sim_raw_save_path()))
+
+    def test_save_path_wired_layout_keeps_long_prefixes_clear_of_browse_and_zscan(self):
+        legacy_main = load_legacy_main_module()
+        host, window = self._build_save_path_host()
+        try:
+            window.setup_sim_save_path_module()
+            host.show()
+            self.app.processEvents()
+            ui = window.ui
+            self.assertEqual(QtGui.QFontInfo(ui.lbl_main_savePath_preview.font()).family(), "Arial")
+            for prefix in ("cell", "mito-3.5-cos7-night-experiment-field-05-zstack", "W" * 240):
+                with self.subTest(prefix_length=len(prefix)):
+                    window._set_sim_save_path_controls(
+                        folder=str(Path(window.sim_app_config.config_path).parent),
+                        prefix=prefix, start_number=42, next_number=42,
+                    )
+                    self.app.processEvents()
+                    folder = ui.edit_main_savePath_folder
+                    browse = ui.btn_main_savePath_browse
+                    self.assertFalse(folder.geometry().intersects(browse.geometry()))
+                    self.assertLess(folder.geometry().right(), browse.geometry().left())
+                    self.assertEqual(browse.width(), 32)
+                    self.assertTrue(ui.grp_savePath.rect().contains(browse.geometry()))
+                    self.assertLessEqual(ui.gridLayout_savePath.minimumSize().width(),
+                                         ui.grp_savePath.contentsRect().width())
+                    for point in (browse.rect().center(), QtCore.QPoint(1, browse.height() // 2),
+                                  QtCore.QPoint(browse.width() - 2, browse.height() // 2)):
+                        self.assertIs(host.childAt(browse.mapTo(host, point)), browse)
+                    with mock.patch.object(legacy_main.qw.QFileDialog, "getExistingDirectory", return_value="") as choose:
+                        QtTest.QTest.mouseClick(browse, QtCore.Qt.LeftButton)
+                    choose.assert_called_once()
+                    self._assert_save_path_preview_fits_two_lines(window)
+                    if prefix == "cell":
+                        self.assertEqual(ui.lbl_main_savePath_preview.text(), "Next: cell-488-10ms-512-0042.tif")
+                    if len(prefix) == 240:
+                        self.assertIn("\u2026", ui.lbl_main_savePath_preview.text())
+                        self.assertIn(prefix, ui.lbl_main_savePath_preview.toolTip())
+                    zscan_container = ui.cmb_main_zscan_direction.parentWidget()
+                    self.assertLessEqual(zscan_container.geometry().bottom(), ui.grp_zscan.height() - 1)
+                    self.assertLessEqual(ui.grp_savePath.geometry().bottom(),
+                                         ui.grp_hardvareConnection_SLM.geometry().top() - 1)
+                    self.assertEqual(window.sim_save_next_number, 42)
+            window.save_current_settings_to_default.assert_not_called()
+        finally:
+            host.close()
+
+    def test_save_path_preview_reflows_on_resize_font_change_and_prefix_edit(self):
+        host, window = self._build_save_path_host()
+        try:
+            window.setup_sim_save_path_module()
+            window._set_sim_save_path_controls(prefix="W" * 240, next_number=42)
+            host.show()
+            self.app.processEvents()
+            label = window.ui.lbl_main_savePath_preview
+            original = label.text()
+            full_path = label.toolTip()
+            window.ui.grp_savePath.setFixedWidth(275)
+            self.app.processEvents()
+            self.assertNotEqual(label.text(), original)
+            self._assert_save_path_preview_fits_two_lines(window)
+            self.assertEqual(label.toolTip(), full_path)
+
+            old_height = label.height()
+            label.setFont(QtGui.QFont("Arial", 12))
+            self.app.processEvents()
+            self.assertGreater(label.height(), old_height)
+            self._assert_save_path_preview_fits_two_lines(window)
+            self.assertEqual(label.toolTip(), full_path)
+
+            label.setFont(QtGui.QFont("Arial", 10))
+            window.ui.grp_savePath.setFixedWidth(310)
+            window.ui.edit_main_savePath_prefix.setText("cell")
+            self.app.processEvents()
+            self.assertEqual(label.text(), "Next: cell-488-10ms-512-0042.tif")
+            self._assert_save_path_preview_fits_two_lines(window)
+        finally:
+            host.close()
 
     def test_save_path_numbering_reserves_path_and_routes_by_task_id(self):
         from tempfile import TemporaryDirectory
@@ -1272,7 +1396,8 @@ class SimPreviewRestartTests(unittest.TestCase):
         app_config = AppConfig()
         app_config.z_scan.enabled = True
         app_config.z_scan.select_focus_plane = False
-        app_config.z_scan.num_steps = 3
+        app_config.z_scan.direction = "center"
+        app_config.z_scan.num_steps = 6
         save_spec = {"folder": "F:/data", "prefix": "cell", "number": 7}
         output_path = Path("F:/data/cell-zstack-0007.tif")
         controller = SimpleNamespace(
@@ -1315,13 +1440,15 @@ class SimPreviewRestartTests(unittest.TestCase):
         controller.start_z_stack_acquisition.assert_called_once()
         stack_kwargs = controller.start_z_stack_acquisition.call_args.kwargs
         self.assertEqual(stack_kwargs["output_path"], output_path)
+        self.assertEqual(stack_kwargs["position_output_directory"], output_path.parent)
+        self.assertEqual(stack_kwargs["raw_output_path"], output_path)
         self.assertIs(stack_kwargs["z_scan_config"].select_focus_plane, False)
         window.ensure_sim_raw_stack_save_worker.assert_not_called()
         window.connect_sim_raw_stack_save_worker_to_controller.assert_not_called()
         window.disconnect_sim_reconstruction_worker_from_controller.assert_called_once()
         window.disconnect_sim_raw_stack_save_worker_from_controller.assert_called_once()
         self.assertEqual(window.sim_current_task_id, "zstack-task-1")
-        self.assertEqual(window._sim_z_stack_acquisition_pending["layers"], 4)
+        self.assertEqual(window._sim_z_stack_acquisition_pending["layers"], 7)
 
     def test_manual_autofocus_reuses_one_reserved_number_for_diagnostics_and_final_raw_sim9(self):
         legacy_main = load_legacy_main_module()
@@ -1356,6 +1483,8 @@ class SimPreviewRestartTests(unittest.TestCase):
             connect_sim_raw_stack_save_worker_to_controller=mock.Mock(),
             _reserve_next_sim_save_spec=mock.Mock(return_value=save_spec),
             _sim_z_scan_series_output_paths=mock.Mock(return_value=(focus_path, csv_path)),
+            _sim_save_filename_for_number=mock.Mock(return_value="cell-raw-0008.tif"),
+            _normal_sim_save_folder=lambda folder: folder,
             _assign_sim_raw_save_spec_to_task=mock.Mock(),
             _reserve_sim_raw_save_path_for_task=mock.Mock(),
             _clear_sim_raw_pending_save_path=mock.Mock(),
@@ -1370,6 +1499,8 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertTrue(start_kwargs["z_scan_enabled"])
         self.assertEqual(start_kwargs["focus_output_path"], focus_path)
         self.assertEqual(start_kwargs["focus_csv_path"], csv_path)
+        self.assertEqual(start_kwargs["position_output_directory"], focus_path.parent)
+        self.assertEqual(start_kwargs["raw_output_path"], Path("F:/data/cell-raw-0008.tif"))
         window._reserve_next_sim_save_spec.assert_called_once()
         window._assign_sim_raw_save_spec_to_task.assert_called_once_with("focus-task-1", save_spec)
         window._reserve_sim_raw_save_path_for_task.assert_not_called()
@@ -1464,12 +1595,24 @@ class SimPreviewRestartTests(unittest.TestCase):
             "task_id": "task-2",
             "stack_shape": [9, 2, 3],
             "stack_dtype": "uint16",
-            "metadata": {"running_order_name": "488_3.5_2d_10ms"},
+            "metadata": {
+                "running_order_name": "488_3.5_2d_10ms",
+                "z_scan": {
+                    "return_outcome": {
+                        "requested": True,
+                        "attempted": True,
+                        "succeeded": False,
+                        "error": "stage timeout",
+                    }
+                },
+            },
         }
         action_updates = []
         controls_enabled = []
         starts = []
+        status_label = mock.Mock()
         window = SimpleNamespace(
+            ui=SimpleNamespace(lbl_main_zscan_status=status_label),
             sim_acquisition_in_progress=True,
             sim_camera_connected=True,
             sim_resume_preview_after_acquisition=True,
@@ -1489,6 +1632,8 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertFalse(hasattr(window, "sim_last_preview_frame"))
         self.assertEqual(window.sim_current_task_id, "task-2")
         self.assertEqual(starts, ["start"])
+        self.assertIn("Return failed", status_label.setText.call_args.args[0])
+        self.assertIn("stage timeout", status_label.setText.call_args.args[0])
 
     def test_zstack_complete_result_restores_ui_routing_and_preview_without_reconstruction(self):
         legacy_main = load_legacy_main_module()
@@ -1500,6 +1645,14 @@ class SimPreviewRestartTests(unittest.TestCase):
             total_layers=4,
             output_paths=("F:/data/cell-zstack-0001.tif",),
             message="",
+            return_outcome=SimpleNamespace(
+                requested=True,
+                attempted=True,
+                succeeded=True,
+                target_z_um=10.0,
+                final_z_um=10.01,
+                error="",
+            ),
         )
         window = SimpleNamespace(
             sim_last_z_stack_result=None,
@@ -1531,6 +1684,9 @@ class SimPreviewRestartTests(unittest.TestCase):
         information.assert_called_once()
         self.assertIn("4/4", information.call_args.args[2])
         self.assertIn("cell-zstack-0001.tif", information.call_args.args[2])
+        self.assertIn("Returned to initial Z", information.call_args.args[2])
+        runtime_payload = window.update_sim_runtime_status_widgets.call_args.args[1]
+        self.assertTrue(runtime_payload["return_outcome"]["succeeded"])
 
     def test_zstack_failure_warning_reports_retained_partial_output(self):
         legacy_main = load_legacy_main_module()
@@ -1542,6 +1698,14 @@ class SimPreviewRestartTests(unittest.TestCase):
             total_layers=10,
             output_paths=("F:/data/cell-0001.partial-z3of10.tif",),
             message="camera failed",
+            return_outcome=SimpleNamespace(
+                requested=True,
+                attempted=True,
+                succeeded=False,
+                target_z_um=10.0,
+                final_z_um=11.0,
+                error="stage timeout",
+            ),
         )
         window = SimpleNamespace(
             sim_last_z_stack_result=result,
@@ -1570,6 +1734,8 @@ class SimPreviewRestartTests(unittest.TestCase):
         display_message = warning.call_args.args[2]
         self.assertIn("camera failed", display_message)
         self.assertIn("partial-z3of10.tif", display_message)
+        self.assertIn("Return failed", display_message)
+        self.assertIn("stage timeout", display_message)
 
     def test_slot_handle_sim_acquisition_ready_raw_only_does_not_start_reconstruction(self):
         legacy_main = load_legacy_main_module()
@@ -2088,6 +2254,34 @@ class SimPreviewRestartTests(unittest.TestCase):
         printed = " ".join(str(call) for call in print_mock.call_args_list)
         self.assertIn("camera_timing_fallback_warning", printed)
         self.assertIn("TIMING_READOUTTIME", printed)
+
+    def test_formal_return_failure_status_is_forwarded_to_zscan_warning(self):
+        legacy_main = load_legacy_main_module()
+        status_label = mock.Mock()
+        runtime_updates = []
+        window = SimpleNamespace(
+            ui=SimpleNamespace(lbl_main_zscan_status=status_label),
+            sim_current_task_id="formal-return-fail",
+            update_sim_runtime_status_widgets=lambda status, payload=None: runtime_updates.append(
+                (status, payload)
+            ),
+        )
+
+        legacy_main.MainWindow.slot_handle_sim_acquisition_status(
+            window,
+            "z_scan_return_failed",
+            {
+                "task_id": "formal-return-fail",
+                "target_z_um": 10.0,
+                "final_z_um": 11.0,
+                "error": "stage timeout",
+            },
+        )
+
+        self.assertEqual(runtime_updates[0][0], "z_scan_return_failed")
+        self.assertIn("Return failed", status_label.setText.call_args.args[0])
+        self.assertIn("stage timeout", status_label.setText.call_args.args[0])
+        self.assertIn("stage timeout", window._zscan_last_return_failure_message)
 
     def test_sync_sim_camera_controls_from_config_resets_full_frame_origin_and_disables_roi_inputs(self):
         legacy_main = load_legacy_main_module()

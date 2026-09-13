@@ -4,7 +4,7 @@
     确认 ``control_wangbo/main.py`` 中的 ``setup_scrollable_cellsorting_ui`` helper
     满足以下不变量：
         - 把固定尺寸的旧 Ui 放进 ``QScrollArea``。
-        - 保留 ``content_widget`` 的最小尺寸 ``1800×1000`` 像素（旧 UI 设计尺寸）。
+        - 保留旧内容宽度约束，内容高度为 ``1020`` 像素（Save Path 两行预览增加 20px）。
         - 当 host 窗口比内容小时，``QScrollArea`` 出现水平/垂直滚动条。
 
 协作关系：
@@ -25,7 +25,9 @@ import types
 import unittest
 from pathlib import Path
 
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
+
+from tests.test_ui_regressions import load_windows_gui_fonts
 
 
 # 项目根与 control_wangbo 子目录都加入 sys.path，因 control_wangbo/main.py 用相对裸 import。
@@ -53,6 +55,7 @@ class MainWindowScrollAreaTests(unittest.TestCase):
         cls.app = QtWidgets.QApplication.instance()
         if cls.app is None:
             cls.app = QtWidgets.QApplication([])
+        load_windows_gui_fonts()
 
     def test_cellsorting_ui_wrapper_exposes_scrollbars_when_host_is_smaller(self):
         """host 窗口 900×600 时，wrapper 必须能让用户在两个方向滚动。"""
@@ -76,7 +79,7 @@ class MainWindowScrollAreaTests(unittest.TestCase):
         self.assertIs(scroll_area.widget(), content_widget)
         # 4) content_widget 必须保留旧 UI 的最小尺寸约束。
         self.assertEqual(content_widget.minimumWidth(), 1800)
-        self.assertEqual(content_widget.minimumHeight(), 1000)
+        self.assertEqual(content_widget.minimumHeight(), 1020)
 
         # 5) 把 host 调小，触发滚动条出现；``processEvents`` 让 Qt 完成 layout 计算。
         host.resize(900, 600)
@@ -89,6 +92,32 @@ class MainWindowScrollAreaTests(unittest.TestCase):
 
         # 7) 清理：关闭 host 防止后续测试看到遗留窗口。
         host.close()
+
+    def test_save_path_height_budget_keeps_zscan_intact_and_bottom_panel_scrollable(self):
+        legacy_main = importlib.import_module("control_wangbo.main")
+        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
+
+        host = QtWidgets.QWidget()
+        ui = Ui_Single_Cell_Sorting()
+        scroll_area, content = legacy_main.setup_scrollable_cellsorting_ui(host, ui)
+        try:
+            self.assertEqual(content.minimumHeight(), 1020)
+            self.assertEqual(ui.layoutWidget_simConfiguration.height(), 930)
+            self.assertEqual(ui.grp_simConfiguration.height(), 950)
+            host.resize(900, 600)
+            host.show()
+            self.app.processEvents()
+            scroll_area.verticalScrollBar().setValue(scroll_area.verticalScrollBar().maximum())
+            scroll_area.horizontalScrollBar().setValue(scroll_area.horizontalScrollBar().maximum())
+            self.app.processEvents()
+            zscan_container = ui.cmb_main_zscan_direction.parentWidget()
+            self.assertEqual(zscan_container.geometry(), QtCore.QRect(0, 20, 312, 121))
+            self.assertLessEqual(zscan_container.geometry().bottom(), ui.grp_zscan.height() - 1)
+            recon_bottom = ui.grp_recon.mapTo(scroll_area.viewport(), ui.grp_recon.rect().bottomLeft())
+            self.assertTrue(scroll_area.viewport().rect().contains(recon_bottom))
+            self.assertLessEqual(ui.grp_recon.mapTo(content, ui.grp_recon.rect().bottomLeft()).y(), content.height() - 1)
+        finally:
+            host.close()
 
 
 if __name__ == "__main__":

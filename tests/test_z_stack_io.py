@@ -1003,6 +1003,45 @@ class TestZStackAsyncWriter(unittest.TestCase):
                 flags = [json.loads(page.description)["is_best"] for page in tif.pages]
             self.assertEqual(flags, [True, False, False])
 
+    def test_center_down_focus_tiff_csv_and_tied_best_follow_descending_acquisition_order(self) -> None:
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import scan_positions
+
+        positions = scan_positions(
+            ZScanConfig(direction="center_down", num_steps=2, step_um=0.5),
+            stage_position_um=7.25,
+        )
+        self.assertEqual(positions, [7.75, 7.25, 6.75])
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "center-down.zfocus.tif"
+            csv_path = Path(tmp) / "center-down.sml.csv"
+            writer = ZStackAsyncWriter()
+            try:
+                writer.begin_job(SeriesWriteJob(
+                    "center-down", "focus", output, 3, (4, 5), 488, 7_884, "focus", csv_path,
+                ))
+                for index, (z_um, score) in enumerate(zip(positions, (4.0, 4.0, 1.0))):
+                    writer.submit_focus_layer(index, _frame(index + 10), z_um, z_um + 0.01,
+                                              score, timestamp=101.0 + index)
+                terminal = writer.finalize("complete")
+            finally:
+                writer.shutdown()
+
+            self.assertEqual(terminal.output_paths, (output, csv_path))
+            with tifffile.TiffFile(output) as tif:
+                metadata = [json.loads(page.description) for page in tif.pages]
+                self.assertEqual([int(page.asarray()[0, 0]) for page in tif.pages], [10, 11, 12])
+            with csv_path.open("r", newline="", encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([item["plane_index"] for item in metadata], [0, 1, 2])
+            self.assertEqual([item["requested_z_um"] for item in metadata], positions)
+            self.assertEqual([item["measured_z_um"] for item in metadata], [z + 0.01 for z in positions])
+            self.assertEqual([item["is_best"] for item in metadata], [True, False, False])
+            self.assertEqual([float(row["requested_z_um"]) for row in rows], positions)
+            self.assertEqual([float(row["measured_z_um"]) for row in rows], [z + 0.01 for z in positions])
+            self.assertEqual([float(row["sml_score"]) for row in rows], [4.0, 4.0, 1.0])
+            self.assertEqual([row["is_best"] for row in rows], ["True", "False", "False"])
+
     def test_focus_paths_must_be_distinct_after_resolution(self) -> None:
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "same.tif"

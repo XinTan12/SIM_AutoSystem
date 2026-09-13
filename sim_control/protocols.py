@@ -37,8 +37,24 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
-from .models import CameraConfig, PatternPreparationResult
+from .models import CameraConfig, LedPowerConfig, PatternPreparationResult
 from .waveform import WaveformPlan
+
+
+@runtime_checkable
+class LedPowerAdapter(Protocol):
+    """LED 单路电源接口；由独立 worker 串行拥有连接和输出操作。"""
+
+    @property
+    def is_connected(self) -> bool: ...
+
+    def connect(self, config: LedPowerConfig) -> None: ...
+
+    def read_output(self) -> bool: ...
+
+    def set_output(self, enabled: bool) -> bool: ...
+
+    def disconnect(self) -> None: ...
 
 
 @runtime_checkable

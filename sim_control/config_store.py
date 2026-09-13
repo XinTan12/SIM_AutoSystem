@@ -37,6 +37,8 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
+import math
+from numbers import Real
 from pathlib import Path
 
 from .models import (
@@ -44,6 +46,7 @@ from .models import (
     BackendConfig,
     CameraConfig,
     DaqLineConfig,
+    LedPowerConfig,
     DEFAULT_RED_LASER_NM,
     RED_EQUIVALENT_WAVELENGTHS,
     RED_LASER_CHOICES,
@@ -51,6 +54,7 @@ from .models import (
     SLM_ENABLE_GUARD_RECOMMENDED_US,
     SUPPORTED_LASERS,
     TimingConfig,
+    Z_SCAN_CENTER_DIRECTIONS,
     Z_SCAN_DIRECTIONS,
     Z_SCAN_EXPOSURE_PRESETS_MS,
     Z_SCAN_FOCUS_METRICS,
@@ -58,6 +62,12 @@ from .models import (
     supported_lasers_for,
 )
 from .sim_camera_presets import DEFAULT_SIM_CAMERA_SIZE
+from .z_stability import (
+    ZAcquisitionPositionSettings,
+    ZStabilitySettings,
+    validate_z_acquisition_position_settings,
+    validate_z_stability_settings,
+)
 
 
 # 仓库根目录（``sim_control/`` 的上一级）。其它路径常量都以它为基准。
@@ -69,7 +79,7 @@ LEGACY_CONFIG_PATH = APP_ROOT / "sim_control_config.json"
 
 # 当前 schema 版本号；新增字段时此值递增并配合 ``_MIGRATIONS`` 增加迁移。
 # 必须与 ``models.AppConfig.config_version`` 默认值保持一致。
-CURRENT_CONFIG_VERSION = 14
+CURRENT_CONFIG_VERSION = 19
 DEFAULT_RECONSTRUCTION_OUTPUT_DIR = "data/reconstruction"
 RECONSTRUCTION_SAVED_PARAMS_FALLBACKS = {"fail", "estimate"}
 
@@ -413,6 +423,136 @@ def _migrate_v13_to_v14(payload: dict) -> dict:
     return payload
 
 
+def _migrate_v14_to_v15(payload: dict) -> dict:
+    """v14 -> v15 migration: add opt-out return-to-initial-Z behavior.
+
+    The removed ``return_to_start_on_cancel`` flag had different cancellation
+    semantics and must not seed the new normal-completion return option.
+    """
+    z_scan = dict(payload.get("z_scan") or {})
+    z_scan.pop("return_to_start_on_cancel", None)
+    z_scan.setdefault("return_to_initial_z", True)
+    payload["z_scan"] = z_scan
+    payload["config_version"] = 15
+    return payload
+
+
+def _parse_z_stability_payload(payload: object) -> ZStabilitySettings:
+    """Keep explicit settings intact and reject malformed stability objects."""
+    if not isinstance(payload, dict):
+        raise ValueError("z_scan.stability must be an object.")
+    unknown_fields = set(payload) - set(asdict(ZStabilitySettings()))
+    if unknown_fields:
+        names = ", ".join(sorted(str(name) for name in unknown_fields))
+        raise ValueError(f"z_scan.stability contains unknown fields: {names}.")
+    return ZStabilitySettings(**payload)
+
+
+def _migrate_v15_to_v16(payload: dict) -> dict:
+    """v15 -> v16: persist readback stability thresholds before Z imaging."""
+    z_scan_payload = payload.get("z_scan", {})
+    if not isinstance(z_scan_payload, dict):
+        raise ValueError("z_scan must be an object.")
+    z_scan = dict(z_scan_payload)
+    stability = _parse_z_stability_payload(z_scan.get("stability", {}))
+    z_scan["stability"] = asdict(stability)
+    payload["z_scan"] = z_scan
+    payload["config_version"] = 16
+    return payload
+
+
+def validate_z_scan_test_observation_ms(value: object) -> float:
+    """Return a finite positive test observation time without coercing strings or bools."""
+    message = "z_scan.test_observation_ms must be a finite number greater than 0."
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(message)
+    try:
+        observation_ms = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if not math.isfinite(observation_ms) or observation_ms <= 0.0:
+        raise ValueError(message)
+    return observation_ms
+
+
+def _migrate_v16_to_v17(payload: dict) -> dict:
+    """v16 -> v17: add position-test observation time without changing calibrated thresholds."""
+    z_scan_payload = payload.get("z_scan", {})
+    if not isinstance(z_scan_payload, dict):
+        raise ValueError("z_scan must be an object.")
+    z_scan = dict(z_scan_payload)
+    z_scan.setdefault("test_observation_ms", ZScanConfig().test_observation_ms)
+    payload["z_scan"] = z_scan
+    payload["config_version"] = 17
+    return payload
+
+
+def _parse_z_acquisition_position_payload(payload: object) -> ZAcquisitionPositionSettings:
+    """Parse the formal acquisition gate without borrowing legacy stability values."""
+    if not isinstance(payload, dict):
+        raise ValueError("z_scan.acquisition_position_check must be an object.")
+    unknown_fields = set(payload) - set(asdict(ZAcquisitionPositionSettings()))
+    if unknown_fields:
+        names = ", ".join(sorted(str(name) for name in unknown_fields))
+        raise ValueError(f"z_scan.acquisition_position_check contains unknown fields: {names}.")
+    settings = ZAcquisitionPositionSettings(**payload)
+    validate_z_acquisition_position_settings(settings)
+    return settings
+
+
+def _migrate_v17_to_v18(payload: dict) -> dict:
+    """Add pre/post-capture single-read gates; preserve legacy and custom settings."""
+    z_scan_payload = payload.get("z_scan", {})
+    if not isinstance(z_scan_payload, dict):
+        raise ValueError("z_scan must be an object.")
+    z_scan = dict(z_scan_payload)
+    settings = _parse_z_acquisition_position_payload(z_scan.get("acquisition_position_check", {}))
+    z_scan["acquisition_position_check"] = asdict(settings)
+    payload["z_scan"] = z_scan
+    payload["config_version"] = 18
+    return payload
+
+
+def validate_led_power_config(config: LedPowerConfig) -> None:
+    """校验可选 LED 外设参数；由解析/连接边界调用，不参与 SIM 采集门禁。"""
+    if not isinstance(config.port, str):
+        raise ValueError("led_power.port must be a string.")
+    for field_name in ("baud_rate", "timeout_ms"):
+        value = getattr(config, field_name)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"led_power.{field_name} must be a positive integer.")
+    for field_name in ("usb_vid", "usb_pid"):
+        value = getattr(config, field_name)
+        if type(value) is not int or not 0 <= value <= 0xFFFF:
+            raise ValueError(f"led_power.{field_name} must be an integer between 0 and 65535.")
+
+
+def _parse_led_power_payload(payload: object) -> LedPowerConfig:
+    if not isinstance(payload, dict):
+        raise ValueError("led_power must be an object.")
+    unknown = set(payload) - set(LedPowerConfig.__dataclass_fields__)
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise ValueError(f"led_power contains unknown fields: {names}.")
+    config = LedPowerConfig(**payload)
+    validate_led_power_config(config)
+    config.port = config.port.strip()
+    return config
+
+
+def _migrate_v18_to_v19(payload: dict) -> dict:
+    """补齐 LED 连接参数，保留已有自定义值及其它配置段。"""
+    led_payload = payload.get("led_power", {})
+    if not isinstance(led_payload, dict):
+        raise ValueError("led_power must be an object.")
+    led_power = dict(led_payload)
+    for name, value in asdict(LedPowerConfig()).items():
+        led_power.setdefault(name, value)
+    payload["led_power"] = led_power
+    payload["config_version"] = 19
+    return payload
+
+
 # 迁移链表：(适用起始版本, 迁移函数)；按顺序串联，逐版本前进。
 _MIGRATIONS: list[tuple[int, callable]] = [
     (0, _migrate_v0_to_v1),
@@ -429,6 +569,11 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (11, _migrate_v11_to_v12),
     (12, _migrate_v12_to_v13),
     (13, _migrate_v13_to_v14),
+    (14, _migrate_v14_to_v15),
+    (15, _migrate_v15_to_v16),
+    (16, _migrate_v16_to_v17),
+    (17, _migrate_v17_to_v18),
+    (18, _migrate_v18_to_v19),
 ]
 
 
@@ -501,7 +646,10 @@ def app_config_from_dict(payload: dict) -> AppConfig:
         ti2_sdk_module_path=str(backend_payload.get("ti2_sdk_module_path", "")),
         simulation_mode=bool(backend_payload.get("simulation_mode", False)),
     )
-    z_scan_payload = payload.get("z_scan") or {}
+    led_power = _parse_led_power_payload(payload.get("led_power", {}))
+    z_scan_payload = payload.get("z_scan", {})
+    if not isinstance(z_scan_payload, dict):
+        raise ValueError("z_scan must be an object.")
     z_scan = ZScanConfig(
         enabled=_parse_bool_field(z_scan_payload.get("enabled", True), "z_scan.enabled"),
         start_um=(
@@ -513,11 +661,22 @@ def app_config_from_dict(payload: dict) -> AppConfig:
             z_scan_payload.get("select_focus_plane", True),
             "z_scan.select_focus_plane",
         ),
+        return_to_initial_z=_parse_bool_field(
+            z_scan_payload.get("return_to_initial_z", True),
+            "z_scan.return_to_initial_z",
+        ),
         direction=str(z_scan_payload.get("direction", "positive_z")),
         step_um=float(z_scan_payload.get("step_um", 0.3)),
         num_steps=int(z_scan_payload.get("num_steps", 10)),
         exposure_preset_ms=int(z_scan_payload.get("exposure_preset_ms", 8)),
         focus_metric=str(z_scan_payload.get("focus_metric", "sml")),
+        stability=_parse_z_stability_payload(z_scan_payload.get("stability", {})),
+        test_observation_ms=validate_z_scan_test_observation_ms(
+            z_scan_payload.get("test_observation_ms", ZScanConfig().test_observation_ms)
+        ),
+        acquisition_position_check=_parse_z_acquisition_position_payload(
+            z_scan_payload.get("acquisition_position_check", {})
+        ),
     )
     reconstruction_payload = payload.get("reconstruction") or {}
     theta_values = tuple(int(value) for value in reconstruction_payload.get("theta_ratio", (1, 1, 1)))
@@ -565,6 +724,7 @@ def app_config_from_dict(payload: dict) -> AppConfig:
         camera=camera,
         timing=timing,
         backend=backend,
+        led_power=led_power,
         z_scan=z_scan,
         reconstruction=reconstruction,
         pattern_files=pattern_files,
@@ -623,12 +783,26 @@ def validate_app_config(config: AppConfig) -> list[str]:
         errors.append("timing.inter_frame_gap_us must be >= 0.")
 
     z_scan = config.z_scan
+    try:
+        validate_z_acquisition_position_settings(z_scan.acquisition_position_check)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"z_scan.acquisition_position_check: {exc}")
+    try:
+        validate_z_stability_settings(z_scan.stability)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"z_scan.stability: {exc}")
+    try:
+        validate_z_scan_test_observation_ms(z_scan.test_observation_ms)
+    except (TypeError, ValueError) as exc:
+        errors.append(str(exc))
     if z_scan.direction not in Z_SCAN_DIRECTIONS:
         errors.append(f"z_scan.direction must be one of {Z_SCAN_DIRECTIONS}.")
     if z_scan.step_um <= 0:
         errors.append("z_scan.step_um must be greater than 0.")
-    if z_scan.num_steps < 1:
-        errors.append("z_scan.num_steps must be >= 1.")
+    if not 1 <= z_scan.num_steps <= 1000:
+        errors.append("z_scan.num_steps must be between 1 and 1000.")
+    elif z_scan.direction in Z_SCAN_CENTER_DIRECTIONS and z_scan.num_steps % 2 != 0:
+        errors.append("z_scan.num_steps must be even for center directions.")
     if int(z_scan.exposure_preset_ms) not in Z_SCAN_EXPOSURE_PRESETS_MS:
         errors.append(f"z_scan.exposure_preset_ms must be one of {Z_SCAN_EXPOSURE_PRESETS_MS}.")
     if z_scan.focus_metric not in Z_SCAN_FOCUS_METRICS:

@@ -10,7 +10,7 @@ import statistics
 from pathlib import Path
 from typing import Sequence
 
-from .models import DaqLineConfig, TimingConfig, ZScanConfig
+from .models import DaqLineConfig, TimingConfig, ZScanConfig, Z_SCAN_CENTER_DIRECTIONS
 from .waveform import NIDaqWaveformBuilder
 
 
@@ -36,6 +36,7 @@ class ZScanTimingRecord:
     distance_um: float
     move_ms: float
     cycle_ms: float | None = None
+    return_to_initial_z: bool = False
     success: bool = True
 
     @classmethod
@@ -62,6 +63,7 @@ class ZScanTimingRecord:
             distance_um=abs(float(scan_gap_nm) / 1000.0),
             move_ms=float(move_ms),
             cycle_ms=None if cycle_ms is None else float(cycle_ms),
+            return_to_initial_z=False,
             success=True,
         )
 
@@ -82,6 +84,7 @@ class ZScanTimingRecord:
             distance_um=abs(float(payload.get("distance_um", 0.0))),
             move_ms=float(payload.get("move_ms", 0.0)),
             cycle_ms=None if cycle_value is None else float(cycle_value),
+            return_to_initial_z=payload.get("return_to_initial_z", False) is True,
             success=bool(payload.get("success", True)),
         )
 
@@ -110,6 +113,7 @@ class ZScanTimingRunRecord:
     capture_nonmove_ms_mean: float | None = None
     best_focus_move_ms: float = 0.0
     tiff_write_ms: float = 0.0
+    return_to_initial_z: bool = False
     success: bool = True
 
     @classmethod
@@ -132,6 +136,7 @@ class ZScanTimingRunRecord:
         capture_nonmove_ms_mean: float | None = None,
         best_focus_move_ms: float = 0.0,
         tiff_write_ms: float = 0.0,
+        return_to_initial_z: bool = False,
         success: bool = True,
     ) -> "ZScanTimingRunRecord":
         move_count = int(num_steps) if scan_move_count is None else int(scan_move_count)
@@ -156,6 +161,7 @@ class ZScanTimingRunRecord:
             ),
             best_focus_move_ms=float(best_focus_move_ms),
             tiff_write_ms=float(tiff_write_ms),
+            return_to_initial_z=bool(return_to_initial_z),
             success=bool(success),
         )
 
@@ -181,6 +187,9 @@ class ZScanTimingRunRecord:
             capture_nonmove_ms_mean=None if capture_mean is None else float(capture_mean),
             best_focus_move_ms=float(payload.get("best_focus_move_ms", 0.0)),
             tiff_write_ms=float(payload.get("tiff_write_ms", 0.0)),
+            # Old run records predate the Return option and therefore describe
+            # the legacy no-return workflow.
+            return_to_initial_z=payload.get("return_to_initial_z", False) is True,
             success=bool(payload.get("success", True)),
         )
 
@@ -253,6 +262,8 @@ def _successful_run_records(
     *,
     mode: str | None = None,
     exposure_preset_ms: int | None = None,
+    direction: str | None = None,
+    return_to_initial_z: bool | None = None,
 ) -> list[ZScanTimingRunRecord]:
     result: list[ZScanTimingRunRecord] = []
     for record in records or ():
@@ -261,6 +272,13 @@ def _successful_run_records(
         if mode is not None and str(record.mode) != str(mode):
             continue
         if exposure_preset_ms is not None and int(record.exposure_preset_ms) != int(exposure_preset_ms):
+            continue
+        if direction is not None and str(record.direction) != str(direction):
+            continue
+        if (
+            return_to_initial_z is not None
+            and bool(record.return_to_initial_z) is not bool(return_to_initial_z)
+        ):
             continue
         result.append(record)
     return result
@@ -309,8 +327,15 @@ def _run_median_by_gap(records: Sequence[ZScanTimingRunRecord]) -> dict[float, f
 def _estimate_scan_move_ms_from_runs(
     scan_gap_nm: float,
     records: Sequence[ZScanTimingEntry] | None,
+    *,
+    direction: str | None = None,
+    return_to_initial_z: bool | None = None,
 ) -> float | None:
-    run_records = _successful_run_records(records)
+    run_records = _successful_run_records(
+        records,
+        direction=direction,
+        return_to_initial_z=return_to_initial_z,
+    )
     exact_values = [
         float(record.scan_move_ms_mean)
         for record in run_records
@@ -333,14 +358,20 @@ def _estimate_total_distance_component_ms(
     records: Sequence[ZScanTimingEntry] | None,
     *,
     mode: str | None,
+    distance_nm: float,
     default_ms: float,
 ) -> float:
-    total_distance_nm = abs(float(z_scan_config.step_um) * 1000.0 * int(z_scan_config.num_steps))
-    run_records = _successful_run_records(records, mode=mode)
+    total_distance_nm = abs(float(distance_nm))
+    run_records = _successful_run_records(
+        records,
+        mode=mode,
+        direction=str(z_scan_config.direction),
+        return_to_initial_z=bool(z_scan_config.return_to_initial_z),
+    )
     exact_values = [
         float(getattr(record, attr_name))
         for record in run_records
-        if _gap_matches(float(record.scan_gap_nm) * int(record.num_steps), total_distance_nm)
+        if _gap_matches(_run_component_distance_nm(record, attr_name), total_distance_nm)
         and float(getattr(record, attr_name)) > 0.0
     ]
     if exact_values:
@@ -351,9 +382,31 @@ def _estimate_total_distance_component_ms(
         component = float(getattr(record, attr_name))
         if component <= 0.0:
             continue
-        points.setdefault(float(record.scan_gap_nm) * int(record.num_steps), []).append(component)
+        points.setdefault(_run_component_distance_nm(record, attr_name), []).append(component)
     medians = {distance_nm: float(statistics.median(values)) for distance_nm, values in points.items()}
     return _linear_estimate_from_points(medians, total_distance_nm, default_ms) if medians else float(default_ms)
+
+
+def _run_component_distance_nm(record: ZScanTimingRunRecord, attr_name: str) -> float:
+    """Infer the physical distance represented by a run-level move component."""
+
+    scan_steps = max(0, int(record.num_steps))
+    if str(record.direction) in Z_SCAN_CENTER_DIRECTIONS:
+        half_span_steps = scan_steps // 2
+        if attr_name == "initial_position_ms":
+            component_steps = half_span_steps
+        elif attr_name == "restore_ms":
+            component_steps = half_span_steps if bool(record.return_to_initial_z) else 0
+        else:
+            component_steps = scan_steps
+    else:
+        if attr_name == "initial_position_ms":
+            component_steps = 0
+        elif attr_name == "restore_ms":
+            component_steps = scan_steps if bool(record.return_to_initial_z) else 0
+        else:
+            component_steps = scan_steps
+    return abs(float(record.scan_gap_nm) * component_steps)
 
 
 def _estimate_run_component_ms(
@@ -363,10 +416,18 @@ def _estimate_run_component_ms(
     mode: str | None,
     default_ms: float,
     exposure_preset_ms: int | None = None,
+    direction: str | None = None,
+    return_to_initial_z: bool | None = None,
 ) -> float:
     values = [
         float(getattr(record, attr_name))
-        for record in _successful_run_records(records, mode=mode, exposure_preset_ms=exposure_preset_ms)
+        for record in _successful_run_records(
+            records,
+            mode=mode,
+            exposure_preset_ms=exposure_preset_ms,
+            direction=direction,
+            return_to_initial_z=return_to_initial_z,
+        )
         if getattr(record, attr_name) is not None and math.isfinite(float(getattr(record, attr_name)))
     ]
     return _median(values, default_ms)
@@ -384,8 +445,15 @@ def estimate_z_scan_move_ms(
     records: Sequence[ZScanTimingEntry] | None,
     *,
     default_ms: float = DEFAULT_Z_SCAN_MOVE_MS,
+    direction: str | None = None,
+    return_to_initial_z: bool | None = None,
 ) -> float:
-    run_estimate = _estimate_scan_move_ms_from_runs(scan_gap_nm, records)
+    run_estimate = _estimate_scan_move_ms_from_runs(
+        scan_gap_nm,
+        records,
+        direction=direction,
+        return_to_initial_z=return_to_initial_z,
+    )
     if run_estimate is not None:
         return run_estimate
 
@@ -459,7 +527,17 @@ def estimate_z_scan_total_time_ms(
     image_layers = int(z_scan_config.num_steps) + 1
     exact_cycle_ms = _estimate_exact_cycle_ms(z_scan_config, records)
     if exact_cycle_ms is not None and image_layers > 0:
-        return float(exact_cycle_ms) * image_layers
+        initial_steps, _scan_steps, return_steps = _movement_step_counts(z_scan_config)
+        scan_gap_nm = abs(float(z_scan_config.step_um) * 1000.0)
+        move_ms = estimate_z_scan_move_ms(
+            scan_gap_nm,
+            records,
+            direction=str(z_scan_config.direction),
+            return_to_initial_z=bool(z_scan_config.return_to_initial_z),
+        )
+        return (float(exact_cycle_ms) * image_layers) + (
+            move_ms * (initial_steps + return_steps)
+        )
     return estimate_z_scan_capture_test_total_time_ms(
         z_scan_config,
         daq_config=daq_config,
@@ -469,6 +547,28 @@ def estimate_z_scan_total_time_ms(
     )
 
 
+def _movement_step_counts(z_scan_config: ZScanConfig) -> tuple[int, int, int]:
+    """Return equivalent step distances for pre-position, scan and Return.
+
+    ``num_steps`` remains the number of inter-image moves.  Both Center modes add one
+    half-span move before the first image and, when requested, one half-span
+    Return after the last image.  Up/Down start at the current position and a
+    Return covers the full image span.
+    """
+
+    scan_steps = max(0, int(z_scan_config.num_steps))
+    direction = str(z_scan_config.direction)
+    if direction in Z_SCAN_CENTER_DIRECTIONS:
+        initial_steps = scan_steps // 2
+        return_steps = initial_steps if bool(z_scan_config.return_to_initial_z) else 0
+    elif direction in {"positive_z", "negative_z"}:
+        initial_steps = 0
+        return_steps = scan_steps if bool(z_scan_config.return_to_initial_z) else 0
+    else:
+        raise ValueError(f"Unsupported z_scan.direction: {direction!r}")
+    return initial_steps, scan_steps, return_steps
+
+
 def estimate_z_scan_move_only_total_time_ms(
     z_scan_config: ZScanConfig,
     *,
@@ -476,29 +576,47 @@ def estimate_z_scan_move_only_total_time_ms(
 ) -> float:
     if not z_scan_config.enabled:
         return 0.0
-    move_count = max(0, int(z_scan_config.num_steps))
+    initial_steps, scan_steps, return_steps = _movement_step_counts(z_scan_config)
     scan_gap_nm = abs(float(z_scan_config.step_um) * 1000.0)
-    move_ms = estimate_z_scan_move_ms(scan_gap_nm, records)
-    initial_ms = _estimate_run_component_ms(
-        "initial_position_ms",
+    move_ms = estimate_z_scan_move_ms(
+        scan_gap_nm,
         records,
-        mode="zscan_stage_only",
-        default_ms=0.0,
+        direction=str(z_scan_config.direction),
+        return_to_initial_z=bool(z_scan_config.return_to_initial_z),
     )
-    restore_ms = _estimate_total_distance_component_ms(
-        "restore_ms",
+    initial_ms = _estimate_total_distance_component_ms(
+        "initial_position_ms",
         z_scan_config,
         records,
         mode="zscan_stage_only",
-        default_ms=DEFAULT_Z_SCAN_MOVE_MS if move_count > 0 else 0.0,
+        distance_nm=scan_gap_nm * initial_steps,
+        default_ms=move_ms * initial_steps,
     )
+    restore_ms = 0.0
+    if return_steps > 0:
+        restore_ms = _estimate_total_distance_component_ms(
+            "restore_ms",
+            z_scan_config,
+            records,
+            mode="zscan_stage_only",
+            distance_nm=scan_gap_nm * return_steps,
+            default_ms=move_ms * return_steps,
+        )
     fixed_ms = _estimate_run_component_ms(
         "fixed_overhead_ms",
         records,
         mode="zscan_stage_only",
         default_ms=0.0,
+        direction=str(z_scan_config.direction),
+        return_to_initial_z=bool(z_scan_config.return_to_initial_z),
     )
-    return max(0.0, float(fixed_ms) + float(initial_ms) + (move_ms * move_count) + float(restore_ms))
+    return max(
+        0.0,
+        float(fixed_ms)
+        + float(initial_ms)
+        + (move_ms * scan_steps)
+        + float(restore_ms),
+    )
 
 
 def _estimate_capture_nonmove_ms(
@@ -516,6 +634,8 @@ def _estimate_capture_nonmove_ms(
             records,
             mode="zscan_stage_plus_capture",
             exposure_preset_ms=exposure_preset_ms,
+            direction=str(z_scan_config.direction),
+            return_to_initial_z=bool(z_scan_config.return_to_initial_z),
         )
         if record.capture_nonmove_ms_mean is not None and float(record.capture_nonmove_ms_mean) > 0.0
     ]
@@ -557,9 +677,14 @@ def estimate_z_scan_capture_test_total_time_ms(
     image_layers = int(z_scan_config.num_steps) + 1
     if image_layers <= 0:
         return 0.0
-    move_count = max(0, int(z_scan_config.num_steps))
+    initial_steps, scan_steps, return_steps = _movement_step_counts(z_scan_config)
     scan_gap_nm = abs(float(z_scan_config.step_um) * 1000.0)
-    move_ms = estimate_z_scan_move_ms(scan_gap_nm, records)
+    move_ms = estimate_z_scan_move_ms(
+        scan_gap_nm,
+        records,
+        direction=str(z_scan_config.direction),
+        return_to_initial_z=bool(z_scan_config.return_to_initial_z),
+    )
     capture_nonmove_ms = _estimate_capture_nonmove_ms(
         z_scan_config,
         daq_config=daq_config,
@@ -574,27 +699,35 @@ def estimate_z_scan_capture_test_total_time_ms(
         mode="zscan_stage_plus_capture",
         default_ms=0.0,
         exposure_preset_ms=exposure_preset_ms,
+        direction=str(z_scan_config.direction),
+        return_to_initial_z=bool(z_scan_config.return_to_initial_z),
     )
-    initial_ms = _estimate_run_component_ms(
+    initial_ms = _estimate_total_distance_component_ms(
         "initial_position_ms",
-        records,
-        mode="zscan_stage_plus_capture",
-        default_ms=0.0,
-        exposure_preset_ms=exposure_preset_ms,
-    )
-    restore_ms = _estimate_total_distance_component_ms(
-        "restore_ms",
         z_scan_config,
         records,
         mode="zscan_stage_plus_capture",
-        default_ms=DEFAULT_Z_SCAN_MOVE_MS if move_count > 0 else 0.0,
+        distance_nm=scan_gap_nm * initial_steps,
+        default_ms=move_ms * initial_steps,
     )
+    restore_ms = 0.0
+    if return_steps > 0:
+        restore_ms = _estimate_total_distance_component_ms(
+            "restore_ms",
+            z_scan_config,
+            records,
+            mode="zscan_stage_plus_capture",
+            distance_nm=scan_gap_nm * return_steps,
+            default_ms=move_ms * return_steps,
+        )
     best_focus_move_ms = _estimate_run_component_ms(
         "best_focus_move_ms",
         records,
         mode="zscan_stage_plus_capture",
         default_ms=0.0,
         exposure_preset_ms=exposure_preset_ms,
+        direction=str(z_scan_config.direction),
+        return_to_initial_z=bool(z_scan_config.return_to_initial_z),
     )
     tiff_write_ms = _estimate_run_component_ms(
         "tiff_write_ms",
@@ -602,12 +735,14 @@ def estimate_z_scan_capture_test_total_time_ms(
         mode="zscan_stage_plus_capture",
         default_ms=0.0,
         exposure_preset_ms=exposure_preset_ms,
+        direction=str(z_scan_config.direction),
+        return_to_initial_z=bool(z_scan_config.return_to_initial_z),
     )
     return max(
         0.0,
         float(fixed_ms)
         + float(initial_ms)
-        + (move_ms * move_count)
+        + (move_ms * scan_steps)
         + (capture_nonmove_ms * image_layers)
         + float(best_focus_move_ms)
         + float(restore_ms)
@@ -663,6 +798,7 @@ def build_z_scan_run_timing_record(
         capture_nonmove_ms_mean=float(statistics.mean(capture_nonmoves)) if capture_nonmoves else None,
         best_focus_move_ms=float(best_focus_move_ms),
         tiff_write_ms=float(tiff_write_ms),
+        return_to_initial_z=bool(z_scan_config.return_to_initial_z),
         success=bool(success),
     )
 
@@ -707,6 +843,7 @@ def build_z_scan_timing_records(
                 distance_um=abs(to_z_um - from_z_um),
                 move_ms=float(move_latencies_ms[index]),
                 cycle_ms=cycle_ms,
+                return_to_initial_z=bool(z_scan_config.return_to_initial_z),
                 success=bool(success),
             )
         )

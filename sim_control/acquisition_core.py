@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Literal, Protocol
 
@@ -49,13 +50,21 @@ from .models import (
     new_task_id,
 )
 from .protocols import CameraAdapter, DaqAdapter, SlmAdapter
+from .z_acquisition_monitor import ZAcquisitionMonitor
 from .waveform import NIDaqWaveformBuilder, validate_daq_line_config
 from .z_scan_core import (
     FocusFrameCallback,
+    ZReturnOutcome,
     ZScanCancelled,
+    ZScanPlan,
     ZScanResult,
-    preflight_z_scan_positions,
+    attach_z_return_outcome,
+    move_z_and_wait,
+    finish_position_record,
+    perform_z_return,
+    preflight_z_scan_plan,
     run_z_scan,
+    z_return_requested,
 )
 
 # 状态回调签名：``(status_name, payload_dict) -> None``。
@@ -89,6 +98,7 @@ class ZStackAcquisitionResult:
     status: Literal["complete", "cancelled", "failed"]
     output_paths: tuple[str, ...] = ()
     message: str = ""
+    return_outcome: ZReturnOutcome = ZReturnOutcome()
 
 
 class ZStackAcquisitionCancelled(AcquisitionCancelled):
@@ -119,6 +129,7 @@ class ZStackLayerSink(Protocol):
         measured_z_um: float,
         batch_id: str,
         stop_event: Any | None = None,
+        diagnostics: dict[str, Any] | None = None,
     ) -> None: ...
 
 
@@ -191,6 +202,66 @@ def run_single_acquisition(
     z_scan_pattern_result: PatternPreparationResult | None = None,
     formal_running_order_restore: Callable[[str], None] | None = None,
     on_focus_frame: FocusFrameCallback | None = None,
+    z_scan_plan: ZScanPlan | None = None,
+    position_record_sink: Any | None = None,
+    position_monitor: Any | None = None,
+) -> AcquisitionBatch:
+    """Capture SIM9, owning a position session when autofocus is enabled."""
+    kwargs = dict(
+        task=task, daq_config=daq_config, pattern_result=pattern_result,
+        camera=camera, slm=slm, daq=daq, waveform_builder=waveform_builder,
+        task_id=task_id, on_status=on_status, stop_event=stop_event,
+        stage_adapter=stage_adapter, z_scan_config=z_scan_config,
+        z_scan_pattern_result=z_scan_pattern_result,
+        formal_running_order_restore=formal_running_order_restore,
+        on_focus_frame=on_focus_frame, z_scan_plan=z_scan_plan,
+        position_record_sink=position_record_sink, position_monitor=position_monitor,
+    )
+    if position_monitor is None and z_scan_config is not None and z_scan_config.enabled:
+        if stage_adapter is None:
+            raise HardwareError("Z-scan is enabled but no Z stage adapter is available.")
+        plan = z_scan_plan or preflight_z_scan_plan(stage_adapter, z_scan_config)
+        identifier = str(task_id or new_task_id())
+        monitor = ZAcquisitionMonitor(
+            stage_adapter, z_scan_config.acquisition_position_check,
+            task_id=identifier, targets_um=[*plan.positions, plan.anchor_z_um],
+            stop_event=stop_event, record_sink=position_record_sink, on_status=on_status,
+        )
+        batch = None
+        try:
+            with monitor:
+                kwargs.update(stage_adapter=monitor.session, task_id=identifier,
+                              z_scan_plan=plan, position_monitor=monitor)
+                batch = _run_single_acquisition_impl(**kwargs)
+            return batch
+        except Exception as error:
+            if batch is not None:
+                error.completed_batch = batch
+            raise
+        finally:
+            monitor.handoff_report_state()
+    return _run_single_acquisition_impl(**kwargs)
+
+
+def _run_single_acquisition_impl(
+    task: SimTaskConfig,
+    daq_config: DaqLineConfig,
+    pattern_result: PatternPreparationResult,
+    camera: CameraAdapter,
+    slm: SlmAdapter,
+    daq: DaqAdapter,
+    waveform_builder: NIDaqWaveformBuilder | None = None,
+    task_id: str | None = None,
+    on_status: StatusCallback = _noop_status,
+    stop_event: Any | None = None,
+    stage_adapter: Any | None = None,
+    z_scan_config: ZScanConfig | None = None,
+    z_scan_pattern_result: PatternPreparationResult | None = None,
+    formal_running_order_restore: Callable[[str], None] | None = None,
+    on_focus_frame: FocusFrameCallback | None = None,
+    z_scan_plan: ZScanPlan | None = None,
+    position_record_sink: Any | None = None,
+    position_monitor: Any | None = None,
 ) -> AcquisitionBatch:
     """同步运行一次 9 帧 SIM 采集；不依赖 Qt。
 
@@ -238,6 +309,9 @@ def run_single_acquisition(
     # 5) 记录"已上报的帧索引"集合，避免 finally 路径补发已发过的 frame_captured 事件。
     emitted_frames: set[int] = set()
     z_scan_result: ZScanResult | None = None
+    z_scan_initial_z_um: float | None = None
+    z_scan_motion_started = False
+    z_return_outcome = ZReturnOutcome()
 
     def emit_frame_captured(frame_index: int, timestamp: float) -> None:
         emitted_frames.add(int(frame_index))
@@ -270,6 +344,18 @@ def run_single_acquisition(
                 event,
                 exc_info=True,
             )
+
+    def make_capture_hardware_safe_for_return() -> None:
+        """Best-effort camera/DAQ cleanup which must precede any Return move."""
+
+        try:
+            camera.disarm()
+        except Exception:
+            logger.warning("Failed to disarm camera before Z-scan Return.", exc_info=True)
+        try:
+            daq.set_all_low(daq_config.device_name)
+        except Exception:
+            logger.warning("Failed to set DAQ outputs low before Z-scan Return.", exc_info=True)
 
     def restore_formal_state_after_z_scan(
         *,
@@ -326,8 +412,10 @@ def run_single_acquisition(
         )
         z_scan_invoked = False
         try:
-            preflight_z_scan_positions(stage_adapter, z_scan_config)
+            autofocus_plan = z_scan_plan or preflight_z_scan_plan(stage_adapter, z_scan_config)
+            z_scan_initial_z_um = float(autofocus_plan.anchor_z_um)
             z_scan_invoked = True
+            z_scan_motion_started = True
             z_scan_result = run_z_scan(
                 stage_adapter=stage_adapter,
                 camera_adapter=camera,
@@ -343,43 +431,150 @@ def run_single_acquisition(
                 on_status=on_status,
                 task_id=task_id,
                 on_focus_frame=on_focus_frame,
+                z_scan_plan=autofocus_plan,
+                position_monitor=position_monitor,
+                defer_best_position=position_monitor is not None,
             )
         except ZScanCancelled as exc:
+            make_capture_hardware_safe_for_return()
             restore_errors = restore_formal_state_after_z_scan(
                 running_order_status="running_order_restored_after_z_scan_failure",
                 restore_camera_config=z_scan_invoked,
             )
+            if z_scan_initial_z_um is not None:
+                z_return_outcome = perform_z_return(
+                    stage_adapter=stage_adapter,
+                    target_z_um=z_scan_initial_z_um,
+                    requested=z_return_requested(z_scan_config),
+                    motion_started=z_scan_motion_started,
+                    on_status=on_status,
+                    task_id=task_id,
+                    z_scan_config=z_scan_config,
+                    position_monitor=position_monitor,
+                )
             if restore_errors:
                 messages = "\n".join(message for message, _error in restore_errors)
-                raise HardwareError(f"Acquisition cancelled.\n{messages}") from exc
-            raise AcquisitionCancelled("Acquisition cancelled.") from exc
+                combined = HardwareError(f"Acquisition cancelled.\n{messages}")
+                attach_z_return_outcome(combined, z_return_outcome)
+                raise combined from exc
+            cancelled = AcquisitionCancelled("Acquisition cancelled.")
+            attach_z_return_outcome(cancelled, z_return_outcome)
+            raise cancelled from exc
         except Exception as exc:
+            make_capture_hardware_safe_for_return()
             restore_errors = restore_formal_state_after_z_scan(
                 running_order_status="running_order_restored_after_z_scan_failure",
                 restore_camera_config=z_scan_invoked,
             )
+            if z_scan_initial_z_um is not None:
+                z_return_outcome = perform_z_return(
+                    stage_adapter=stage_adapter,
+                    target_z_um=z_scan_initial_z_um,
+                    requested=z_return_requested(z_scan_config),
+                    motion_started=z_scan_motion_started,
+                    on_status=on_status,
+                    task_id=task_id,
+                    z_scan_config=z_scan_config,
+                    position_monitor=position_monitor,
+                )
+            attach_z_return_outcome(exc, z_return_outcome)
             if restore_errors:
                 messages = "\n".join(message for message, _error in restore_errors)
-                raise HardwareError(f"{exc}\n{messages}") from exc
+                combined = HardwareError(f"{exc}\n{messages}")
+                attach_z_return_outcome(combined, z_return_outcome)
+                raise combined from exc
             raise
 
+        make_capture_hardware_safe_for_return()
         restore_errors = restore_formal_state_after_z_scan(
             running_order_status="running_order_restored",
             restore_camera_config=True,
         )
         if restore_errors:
+            if z_scan_initial_z_um is not None:
+                z_return_outcome = perform_z_return(
+                    stage_adapter=stage_adapter,
+                    target_z_um=z_scan_initial_z_um,
+                    requested=z_return_requested(z_scan_config),
+                    motion_started=z_scan_motion_started,
+                    on_status=on_status,
+                    task_id=task_id,
+                    z_scan_config=z_scan_config,
+                    position_monitor=position_monitor,
+                )
             messages = "\n".join(message for message, _error in restore_errors)
-            raise HardwareError(messages) from restore_errors[0][1]
+            combined = HardwareError(messages)
+            attach_z_return_outcome(combined, z_return_outcome)
+            raise combined from restore_errors[0][1]
         formal_camera_config_applied = True
 
     # 6) 主流程：arm → 激活 → 播波形 → 读帧。任何阶段抛错或取消都要走 finally 收尾。
+    formal_acquisition_error: Exception | None = None
+    daq_call_started_s: float | None = None
+    daq_call_finished_s: float | None = None
+    validated_stack: np.ndarray | None = None
+    position_diagnostics: dict[str, Any] | None = None
+    capture_stop_event = (position_monitor.combined_stop_event
+                          if position_monitor is not None else stop_event)
+    def make_completed_batch() -> AcquisitionBatch:
+        metadata = {
+            "pattern_handles": list(pattern_result.handles),
+            "pattern_mode": pattern_result.metadata.get("mode", ""),
+            "running_order_name": task.running_order_name
+            or str(pattern_result.metadata.get("running_order_name", "")),
+            "waveform": plan.metadata,
+            "daq_device": daq_config.device_name,
+            "waveform_duration_s": float(plan.duration_s),
+            "daq_call_started_monotonic_s": daq_call_started_s,
+            "daq_call_finished_monotonic_s": daq_call_finished_s,
+            "daq_call_time_basis": "time.perf_counter",
+        }
+        if position_diagnostics is not None:
+            metadata["z_position"] = dict(position_diagnostics)
+        hardware_timestamp_reader = getattr(camera, "get_last_hardware_timestamps", None)
+        if callable(hardware_timestamp_reader):
+            try:
+                values = hardware_timestamp_reader()
+                if values is not None and len(values) == 9 and all(np.isfinite(float(v)) for v in values):
+                    metadata["frame_hardware_timestamps_s"] = [float(v) for v in values]
+            except Exception:
+                logger.warning("Could not obtain optional DCAM hardware timestamps.", exc_info=True)
+        if z_scan_result is not None:
+            metadata["z_scan"] = {
+                "best_z_um": z_scan_result.best_z_um,
+                "focus_curve": [(point.z_um, point.focus_score) for point in z_scan_result.focus_curve],
+                "exposure_actual_us": z_scan_result.exposure_actual_us,
+                "exposure_preset_ms": int(z_scan_config.exposure_preset_ms) if z_scan_config else None,
+                "return_outcome": z_scan_result.return_outcome.as_dict(),
+            }
+
+        return AcquisitionBatch(
+            task_id=task_id,
+            stack=validated_stack,
+            timestamps=timestamps,
+            laser_wavelength_nm=task.laser_wavelength_nm,
+            exposure_us=task.camera.exposure_us,
+            pattern_files=list(pattern_result.pattern_files),
+            metadata=metadata,
+        )
+
     try:
         _raise_if_cancelled(stop_event)
+        if position_monitor is not None:
+            if z_scan_result is not None:
+                position_monitor.move_and_check(z_scan_result.best_z_um, capture_kind="best_focus_sim9")
+                on_status("z_scan_best_focus_positioned", {
+                    "task_id": task_id, "z_um": z_scan_result.best_z_um,
+                    "position_um": position_monitor.latest_position_um,
+                })
+            position_monitor.check_health()
         # 6a) 把 task.camera 参数下发给相机（曝光、ROI、bit depth、超时）。
         if not formal_camera_config_applied:
             camera.apply_config(task.camera)
         _raise_if_cancelled(stop_event)
         # 6b) arm：相机进入"等待外触发"状态，frame_count 必须与 9 一致。
+        if position_monitor is not None:
+            position_monitor.start_capture()
         camera.arm(frame_count=9)
         _raise_if_cancelled(stop_event)
         # 6c) 激活 SLM 图案或 Running Order。
@@ -405,7 +600,13 @@ def run_single_acquisition(
         _raise_if_cancelled(stop_event)
         # 6d) 播放 DAQ 波形：USB-6423 输出同步 TTL；播放期间相机/SLM 协同工作。
         try:
-            daq.play_waveform(daq_config.device_name, plan, stop_event=stop_event)
+            daq_call_started_s = time.perf_counter()
+            if position_monitor is not None:
+                position_monitor.mark_event("daq_call_started", daq_call_started_s)
+            daq.play_waveform(daq_config.device_name, plan, stop_event=capture_stop_event)
+            daq_call_finished_s = time.perf_counter()
+            if position_monitor is not None:
+                position_monitor.mark_event("daq_call_finished", daq_call_finished_s)
         except Exception as exc:
             # stop_event 已置位时，把任意异常都视为取消（DAQ 抛 TaskAbort 等情况）。
             if _stop_requested(stop_event):
@@ -419,26 +620,69 @@ def run_single_acquisition(
                 pattern_files=pattern_result.pattern_files,
                 laser_wavelength_nm=task.laser_wavelength_nm,
                 frame_callback=emit_frame_captured,
-                stop_event=stop_event,
+                stop_event=capture_stop_event,
             )
+            if position_monitor is not None:
+                position_monitor.mark_event("frames_returned")
+            validated_stack = _validate_acquisition_result(stack, timestamps, expected_frames=9)
         except Exception as exc:
             if _stop_requested(stop_event):
                 raise AcquisitionCancelled("Acquisition cancelled.") from exc
             raise
+        if position_monitor is not None:
+            position_monitor.complete_capture(9)
+            position_diagnostics = finish_position_record(position_monitor)
         _raise_if_cancelled(stop_event)
+    except Exception as exc:
+        formal_acquisition_error = exc
     finally:
-        # 7) 不论是否异常都执行 disarm + set_all_low：避免相机停在 arm、DAQ 停在高电平。
-        try:
-            camera.disarm()
-        except Exception:
-            logger.warning("Failed to disarm camera during acquisition cleanup.", exc_info=True)
-        try:
-            daq.set_all_low(daq_config.device_name)
-        except Exception:
-            logger.warning("Failed to set DAQ outputs low during acquisition cleanup.", exc_info=True)
+        # Camera/DAQ cleanup cannot wait behind an uninterruptible Z read.
+        make_capture_hardware_safe_for_return()
+        if position_monitor is not None:
+            position_monitor.pause()
+            try:
+                position_monitor.check_health()
+            except ZScanCancelled as cancellation:
+                if formal_acquisition_error is None or isinstance(formal_acquisition_error, ZScanCancelled):
+                    formal_acquisition_error = AcquisitionCancelled(str(cancellation))
+            except Exception as monitor_error:
+                formal_acquisition_error = monitor_error
+            if isinstance(formal_acquisition_error, ZScanCancelled):
+                formal_acquisition_error = AcquisitionCancelled(str(formal_acquisition_error))
+            if position_monitor.active_record:
+                try:
+                    position_diagnostics = finish_position_record(position_monitor, formal_acquisition_error)
+                except Exception as record_error:
+                    formal_acquisition_error = record_error
+                    position_diagnostics = position_monitor.record_summary()
+        if z_scan_initial_z_um is not None and z_scan_config is not None:
+            z_return_outcome = perform_z_return(
+                stage_adapter=stage_adapter,
+                target_z_um=z_scan_initial_z_um,
+                requested=z_return_requested(z_scan_config),
+                motion_started=z_scan_motion_started,
+                on_status=on_status,
+                task_id=task_id,
+                z_scan_config=z_scan_config,
+                position_monitor=position_monitor,
+            )
+            if z_scan_result is not None:
+                z_scan_result = replace(z_scan_result, return_outcome=z_return_outcome)
+            if formal_acquisition_error is not None:
+                attach_z_return_outcome(formal_acquisition_error, z_return_outcome)
+
+    if formal_acquisition_error is not None:
+        if validated_stack is not None:
+            formal_acquisition_error.completed_batch = make_completed_batch()
+        raise formal_acquisition_error
 
     # 8) stack/timestamps 必须满足项目协议；任意不符立即抛 HardwareError。
-    stack = _validate_acquisition_result(stack, timestamps, expected_frames=9)
+    try:
+        validated_stack = _validate_acquisition_result(stack, timestamps, expected_frames=9)
+    except Exception as exc:
+        if z_scan_initial_z_um is not None:
+            attach_z_return_outcome(exc, z_return_outcome)
+        raise
 
     # 9) 部分相机 SDK 不会逐帧回调 frame_callback，这里"补发"缺漏的事件，
     #    保证 GUI 永远收到 9 个 frame_captured 信号。
@@ -449,31 +693,7 @@ def run_single_acquisition(
     # 10) 广播"采集完成"事件，并返回打包好的 AcquisitionBatch。
     on_status("acquisition_complete", {"task_id": task_id, "stack_shape": list(stack.shape)})
 
-    metadata = {
-        "pattern_handles": list(pattern_result.handles),
-        "pattern_mode": pattern_result.metadata.get("mode", ""),
-        "running_order_name": task.running_order_name
-        or str(pattern_result.metadata.get("running_order_name", "")),
-        "waveform": plan.metadata,
-        "daq_device": daq_config.device_name,
-    }
-    if z_scan_result is not None:
-        metadata["z_scan"] = {
-            "best_z_um": z_scan_result.best_z_um,
-            "focus_curve": [(point.z_um, point.focus_score) for point in z_scan_result.focus_curve],
-            "exposure_actual_us": z_scan_result.exposure_actual_us,
-            "exposure_preset_ms": int(z_scan_config.exposure_preset_ms) if z_scan_config else None,
-        }
-
-    return AcquisitionBatch(
-        task_id=task_id,
-        stack=stack,
-        timestamps=timestamps,
-        laser_wavelength_nm=task.laser_wavelength_nm,
-        exposure_us=task.camera.exposure_us,
-        pattern_files=list(pattern_result.pattern_files),
-        metadata=metadata,
-    )
+    return make_completed_batch()
 
 
 def run_z_stack_acquisition(
@@ -491,20 +711,73 @@ def run_z_stack_acquisition(
     task_id: str | None = None,
     on_status: StatusCallback = _noop_status,
     stop_event: Any | None = None,
+    z_scan_plan: ZScanPlan | None = None,
+    position_record_sink: Any | None = None,
+) -> ZStackAcquisitionResult:
+    """Own one exclusive position session for the complete formal Z-stack."""
+    config = replace(z_scan_config, start_um=None)
+    plan = z_scan_plan or preflight_z_scan_plan(stage_adapter, config)
+    identifier = str(task_id or new_task_id())
+    monitor = ZAcquisitionMonitor(
+        stage_adapter, config.acquisition_position_check,
+        task_id=identifier, targets_um=[*plan.positions, plan.anchor_z_um],
+        stop_event=stop_event, record_sink=position_record_sink, on_status=on_status,
+    )
+    try:
+        with monitor:
+            return _run_z_stack_acquisition_impl(
+                task=task, daq_config=daq_config, pattern_result=pattern_result,
+                camera=camera, slm=slm, daq=daq, stage_adapter=monitor.session,
+                z_scan_config=config, layer_sink=layer_sink, waveform_builder=waveform_builder,
+                task_id=identifier, on_status=on_status, stop_event=stop_event,
+                z_scan_plan=plan, position_record_sink=position_record_sink,
+                position_monitor=monitor,
+            )
+    finally:
+        monitor.handoff_report_state()
+
+
+def _run_z_stack_acquisition_impl(
+    *,
+    task: SimTaskConfig,
+    daq_config: DaqLineConfig,
+    pattern_result: PatternPreparationResult,
+    camera: CameraAdapter,
+    slm: SlmAdapter,
+    daq: DaqAdapter,
+    stage_adapter: Any,
+    z_scan_config: ZScanConfig,
+    layer_sink: ZStackLayerSink,
+    waveform_builder: NIDaqWaveformBuilder | None = None,
+    task_id: str | None = None,
+    on_status: StatusCallback = _noop_status,
+    stop_event: Any | None = None,
+    z_scan_plan: ZScanPlan | None = None,
+    position_record_sink: Any | None = None,
+    position_monitor: Any,
 ) -> ZStackAcquisitionResult:
     """Capture one complete formal SIM9 batch at each preflighted Z position.
 
-    The current stage position is always the first layer. Each accepted layer is
-    handed synchronously to ``layer_sink`` so its bounded queue provides natural
-    backpressure without adding disk I/O to this acquisition thread.
+    Up/Down begin at the current stage position. Center (Up/Down) starts at the
+    lower/higher endpoint of a plan symmetric around that task-initial position;
+    layer and frame order is always the acquisition order, including descent.
+    Each accepted layer is handed synchronously to ``layer_sink`` so its bounded
+    queue provides natural backpressure without adding disk I/O here.
     """
     parent_task_id = str(task_id or new_task_id())
     stack_config = replace(z_scan_config, start_um=None)
-    requested_positions = tuple(preflight_z_scan_positions(stage_adapter, stack_config))
+    stack_plan = z_scan_plan or preflight_z_scan_plan(stage_adapter, stack_config)
+    requested_positions = tuple(stack_plan.positions)
+    initial_z_um = float(stack_plan.anchor_z_um)
     total_layers = len(requested_positions)
     measured_positions: list[float] = []
     completed_layers = 0
     layer_shape: tuple[int, int, int] | None = None
+    return_outcome = ZReturnOutcome(
+        requested=z_return_requested(stack_config),
+        target_z_um=initial_z_um,
+        final_z_um=initial_z_um,
+    )
 
     def terminal_result(
         status: Literal["complete", "cancelled", "failed"],
@@ -519,6 +792,7 @@ def run_z_stack_acquisition(
             layer_shape=layer_shape,
             status=status,
             message=message,
+            return_outcome=return_outcome,
         )
 
     def emit_child_status(event: str, payload: dict[str, Any]) -> None:
@@ -535,30 +809,48 @@ def run_z_stack_acquisition(
         },
     )
 
+    operation_error: Exception | None = None
+    terminal_status: Literal["complete", "cancelled", "failed"] = "complete"
+    terminal_message = ""
+    motion_started = False
     try:
         for plane_index, requested_z_um in enumerate(requested_positions):
             _raise_if_cancelled(stop_event)
             check_sink_health = getattr(layer_sink, "check_health", None)
             if callable(check_sink_health):
                 check_sink_health()
-            stage_adapter.move_z_um(float(requested_z_um))
-            measured_z_um = float(stage_adapter.get_position_um())
+            motion_started = True
+            try:
+                diagnostics = position_monitor.move_and_check(
+                    float(requested_z_um), capture_kind="z_stack_sim9", plane_index=plane_index,
+                )
+            except ZScanCancelled as exc:
+                raise AcquisitionCancelled(str(exc)) from exc
+            measured_z_um = float(diagnostics["measured_z_um"])
             _raise_if_cancelled(stop_event)
 
             child_task_id = f"{parent_task_id}:z{plane_index:04d}"
-            batch = run_single_acquisition(
-                task=task,
-                daq_config=daq_config,
-                pattern_result=pattern_result,
-                camera=camera,
-                slm=slm,
-                daq=daq,
-                waveform_builder=waveform_builder,
-                task_id=child_task_id,
-                on_status=emit_child_status,
-                stop_event=stop_event,
-                z_scan_config=None,
-            )
+            layer_error: Exception | None = None
+            try:
+                batch = run_single_acquisition(
+                    task=task,
+                    daq_config=daq_config,
+                    pattern_result=pattern_result,
+                    camera=camera,
+                    slm=slm,
+                    daq=daq,
+                    waveform_builder=waveform_builder,
+                    task_id=child_task_id,
+                    on_status=emit_child_status,
+                    stop_event=stop_event,
+                    z_scan_config=None,
+                    position_monitor=position_monitor,
+                )
+            except Exception as exc:
+                layer_error = exc
+                batch = getattr(exc, "completed_batch", None)
+                if batch is None:
+                    raise
             frames = _validate_acquisition_result(batch.stack, batch.timestamps, expected_frames=9)
             current_shape = tuple(int(value) for value in frames.shape)
             if layer_shape is None:
@@ -567,18 +859,37 @@ def run_z_stack_acquisition(
                 raise HardwareError(
                     f"Z-stack layer shape changed from {layer_shape!r} to {current_shape!r}."
                 )
-            _raise_if_cancelled(stop_event)
+            if position_monitor.active_record:
+                # An injected capture implementation still closes its position record.
+                diagnostics.update(finish_position_record(position_monitor, layer_error))
+            diagnostics.update(batch.metadata.get("z_position", {}))
 
+            diagnostics.update({
+                "anchor_z_um": initial_z_um,
+                "direction": str(stack_config.direction),
+                "step_um": float(stack_config.step_um),
+                "frame_software_timestamps_s": [float(v) for v in batch.timestamps],
+                "frame_hardware_timestamps_s": batch.metadata.get("frame_hardware_timestamps_s"),
+                "waveform": batch.metadata.get("waveform"),
+                "waveform_duration_s": batch.metadata.get("waveform_duration_s"),
+                "daq_call_started_monotonic_s": batch.metadata.get("daq_call_started_monotonic_s"),
+                "daq_call_finished_monotonic_s": batch.metadata.get("daq_call_finished_monotonic_s"),
+                "daq_call_time_basis": batch.metadata.get("daq_call_time_basis"),
+            })
             layer_sink.submit_z_layer(
                 plane_index=int(plane_index),
                 frames=frames,
                 requested_z_um=float(requested_z_um),
                 measured_z_um=measured_z_um,
                 batch_id=child_task_id,
-                stop_event=stop_event,
+                stop_event=None,  # Preserve a complete layer even after a late cancellation.
+                diagnostics=diagnostics,
             )
             measured_positions.append(measured_z_um)
             completed_layers += 1
+            if layer_error is not None:
+                raise layer_error
+            _raise_if_cancelled(stop_event)
             on_status(
                 "z_stack_layer_accepted",
                 {
@@ -592,26 +903,14 @@ def run_z_stack_acquisition(
                 },
             )
 
-        result = terminal_result("complete")
-        on_status(
-            "z_stack_complete",
-            {
-                "parent_task_id": parent_task_id,
-                "completed_layers": result.completed_layers,
-                "total_layers": result.total_layers,
-                "layer_shape": list(result.layer_shape) if result.layer_shape is not None else None,
-            },
-        )
-        return result
     except AcquisitionCancelled as exc:
-        partial = terminal_result("cancelled", str(exc))
-        raise ZStackAcquisitionCancelled(str(exc), partial) from exc
+        operation_error = exc
+        terminal_status = "cancelled"
+        terminal_message = str(exc)
     except Exception as exc:
-        if _stop_requested(stop_event):
-            partial = terminal_result("cancelled", str(exc))
-            raise ZStackAcquisitionCancelled(str(exc), partial) from exc
-        partial = terminal_result("failed", str(exc))
-        raise ZStackAcquisitionFailed(str(exc), partial) from exc
+        operation_error = exc
+        terminal_message = str(exc)
+        terminal_status = "failed"
     finally:
         try:
             camera.disarm()
@@ -621,3 +920,44 @@ def run_z_stack_acquisition(
             daq.set_all_low(daq_config.device_name)
         except Exception:
             logger.warning("Failed to set DAQ outputs low during Z-stack cleanup.", exc_info=True)
+        try:
+            finish_position_record(position_monitor, operation_error)
+        except Exception as record_error:
+            operation_error = record_error
+            terminal_status = "failed"
+            terminal_message = str(record_error)
+
+        return_outcome = perform_z_return(
+            stage_adapter=stage_adapter,
+            target_z_um=initial_z_um,
+            requested=z_return_requested(stack_config),
+            motion_started=motion_started,
+            on_status=on_status,
+            task_id=parent_task_id,
+            z_scan_config=stack_config,
+            position_monitor=position_monitor,
+        )
+        if operation_error is not None:
+            attach_z_return_outcome(operation_error, return_outcome)
+
+    if operation_error is not None:
+        partial = terminal_result(terminal_status, terminal_message)
+        if terminal_status == "cancelled":
+            terminal_error = ZStackAcquisitionCancelled(terminal_message, partial)
+        else:
+            terminal_error = ZStackAcquisitionFailed(terminal_message, partial)
+        attach_z_return_outcome(terminal_error, return_outcome)
+        raise terminal_error from operation_error
+
+    result = terminal_result("complete")
+    on_status(
+        "z_stack_complete",
+        {
+            "parent_task_id": parent_task_id,
+            "completed_layers": result.completed_layers,
+            "total_layers": result.total_layers,
+            "layer_shape": list(result.layer_shape) if result.layer_shape is not None else None,
+            "return_outcome": result.return_outcome.as_dict(),
+        },
+    )
+    return result

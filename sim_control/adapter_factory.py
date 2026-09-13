@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .adapters import FusionBtCameraAdapter, KopinSlmAdapter, NIDaqAdapter
+from .adapters import FusionBtCameraAdapter, KopinSlmAdapter, KoradLedPowerAdapter, NIDaqAdapter
 from .models import BackendConfig
-from .sim_adapters import SimulatedCameraAdapter, SimulatedDaqAdapter, SimulatedSlmAdapter
+from .sim_adapters import SimulatedCameraAdapter, SimulatedDaqAdapter, SimulatedLedPowerAdapter, SimulatedSlmAdapter
+from .protocols import LedPowerAdapter
 from .stage_adapter import SimulatedZStageAdapter, Ti2ZStageAdapter
 
 
@@ -37,6 +38,12 @@ def create_daq_adapter_for_backend(backend: BackendConfig) -> Any:
     return NIDaqAdapter()
 
 
+def create_led_power_adapter_for_backend(backend: BackendConfig) -> LedPowerAdapter:
+    if backend.simulation_mode:
+        return SimulatedLedPowerAdapter()
+    return KoradLedPowerAdapter()
+
+
 def create_stage_adapter_for_backend(backend: BackendConfig) -> Any:
     if backend.simulation_mode:
         return SimulatedZStageAdapter()
@@ -61,6 +68,7 @@ __all__ = [
     "create_adapter_bundle",
     "create_camera_adapter_for_backend",
     "create_daq_adapter_for_backend",
+    "create_led_power_adapter_for_backend",
     "create_slm_adapter_for_backend",
     "create_stage_adapter_for_backend",
 ]

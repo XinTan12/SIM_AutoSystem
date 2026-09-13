@@ -43,6 +43,7 @@ from __future__ import annotations
 import ctypes
 import importlib
 import logging
+import math
 import os
 import re
 import struct
@@ -50,13 +51,14 @@ import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterable
 
 import numpy as np
 
 from .camera_timing import calculate_camera_trigger_gap
 from .models import (
     CameraConfig,
+    LedPowerConfig,
     PatternPreparationResult,
     RED_EQUIVALENT_WAVELENGTHS,
     Z_SCAN_EXPOSURE_PRESETS_MS,
@@ -68,6 +70,218 @@ from .waveform import WaveformPlan
 from .errors import HardwareError
 
 logger = logging.getLogger(__name__)
+
+
+class KoradLedPowerAdapter:
+    """KA 单路电源输出控制；所有方法须在同一个持久 worker 线程调用。
+
+    不改电压、电流或保存槽。连接只验证身份；启动/退出的 OFF 策略由
+    controller 调用 ``set_output(False)`` 执行，断开本身只释放串口。
+    """
+
+    _COMMAND_INTERVAL_S = 0.1
+    _RESPONSE_QUIET_MS = 100
+    # KA3305 等多路机型不能使用本适配器的单路 OUT/STATUS 合同。
+    _IDENTITY_RE = re.compile(
+        r"KORAD[ ,]*KA(?:3003|3005|3010|6003|6005)[DP][ ,]*"
+        r"V\d+(?:\.\d+)*(?:[ ,]+SN:[A-Z0-9_-]+)?",
+        re.IGNORECASE,
+    )
+
+    def __init__(
+        self,
+        *,
+        serial_factory: Callable[[], Any] | None = None,
+        port_provider: Callable[[], Iterable[Any]] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._serial_factory = serial_factory
+        self._port_provider = port_provider
+        self._monotonic = monotonic
+        self._sleep = sleep
+        self._serial: Any | None = None
+        self._connected = False
+        self._timeout_ms = 1000
+        self._next_command_at = 0.0
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected and self._serial is not None and self._serial.isOpen()
+
+    def connect(self, config: LedPowerConfig) -> None:
+        try:
+            from .config_store import validate_led_power_config
+
+            validate_led_power_config(config)
+            self.disconnect()
+            port_name = config.port.strip()
+            # 延迟 import 与实例化：仿真路径不加载 QtSerialPort，真实 QObject
+            # 则在调用 connect 的 worker 线程创建并最终在同一线程销毁。
+            if self._serial_factory is None or (not port_name and self._port_provider is None):
+                from PyQt5.QtSerialPort import QSerialPort, QSerialPortInfo
+            factory = self._serial_factory or QSerialPort
+            if not port_name:
+                provider = self._port_provider or QSerialPortInfo.availablePorts
+                candidates = [
+                    info.portName()
+                    for info in provider()
+                    if info.hasVendorIdentifier() and info.hasProductIdentifier()
+                    and info.vendorIdentifier() == config.usb_vid
+                    and info.productIdentifier() == config.usb_pid
+                ]
+                if not candidates:
+                    raise HardwareError("未找到匹配的 LED 电源串口，请检查电源 USB 连接。")
+                if len(candidates) != 1:
+                    raise HardwareError(
+                        "检测到多个 LED 电源串口，请在 led_power.port 配置中指定端口："
+                        + ", ".join(candidates)
+                    )
+                port_name = candidates[0]
+            self._timeout_ms = config.timeout_ms
+            port = self._serial = factory()
+            port.setPortName(port_name)
+            settings = (
+                port.setBaudRate(config.baud_rate),
+                port.setDataBits(port.Data8),
+                port.setParity(port.NoParity),
+                port.setStopBits(port.OneStop),
+                port.setFlowControl(port.NoFlowControl),
+            )
+            if not all(settings):
+                raise HardwareError("LED 电源串口参数设置失败：" + port.errorString())
+            if not port.open(port.ReadWrite):
+                raise HardwareError(f"无法打开 LED 电源串口 {port_name}：{port.errorString()}")
+            if not port.clear():
+                raise HardwareError("LED 电源串口缓冲区清理失败：" + port.errorString())
+            self._next_command_at = 0.0
+            deadline = self._deadline()
+            self._write_command(b"*IDN?", deadline)
+            raw = self._read_response(deadline, max_bytes=128)
+            try:
+                identity = raw.decode("ascii").strip(" \t\r\n\x00")
+            except UnicodeDecodeError as exc:
+                raise HardwareError("LED 电源身份响应不是 ASCII 文本。") from exc
+            if self._IDENTITY_RE.fullmatch(identity) is None:
+                raise HardwareError(f"LED 电源身份不匹配（要求 KORAD KA 单路电源）：{identity!r}")
+            self._connected = True
+        except Exception as exc:
+            self._abort_connection()
+            if isinstance(exc, HardwareError):
+                raise
+            raise HardwareError(f"LED 电源连接失败：{exc}") from exc
+
+    def read_output(self) -> bool:
+        try:
+            self._require_connected()
+            return self._read_output(self._deadline())
+        except Exception as exc:
+            self._abort_connection()
+            if isinstance(exc, HardwareError):
+                raise
+            raise HardwareError(f"LED 电源状态读取失败：{exc}") from exc
+
+    def set_output(self, enabled: bool) -> bool:
+        try:
+            self._require_connected()
+            if type(enabled) is not bool:
+                raise HardwareError("LED 电源输出状态必须为布尔值。")
+            # 输出命令、必要间隔和状态回读共用一个截止时间。
+            deadline = self._deadline()
+            self._write_command(b"OUT1" if enabled else b"OUT0", deadline)
+            actual = self._read_output(deadline)
+            if actual != enabled:
+                raise HardwareError(
+                    f"LED 电源状态回读不一致：请求 {'ON' if enabled else 'OFF'}，"
+                    f"实际 {'ON' if actual else 'OFF'}。"
+                )
+            return actual
+        except Exception as exc:
+            self._abort_connection()
+            if isinstance(exc, HardwareError):
+                raise
+            raise HardwareError(f"LED 电源输出切换失败：{exc}") from exc
+
+    def disconnect(self) -> None:
+        port, self._serial = self._serial, None
+        self._connected = False
+        self._next_command_at = 0.0
+        if port is not None:
+            try:
+                port.close()
+            except Exception as exc:
+                raise HardwareError(f"LED 电源串口关闭失败：{exc}") from exc
+
+    def _abort_connection(self) -> None:
+        try:
+            self.disconnect()
+        except HardwareError:
+            logger.exception("LED power serial cleanup failed")
+
+    def _require_connected(self) -> None:
+        if not self.is_connected:
+            raise HardwareError("LED 电源未连接，请重新连接并确认关闭状态。")
+
+    def _deadline(self) -> float:
+        return self._monotonic() + self._timeout_ms / 1000.0
+
+    def _remaining_ms(self, deadline: float) -> int:
+        remaining = deadline - self._monotonic()
+        if remaining <= 0:
+            raise HardwareError("LED 电源通讯超时。")
+        return max(1, math.ceil(remaining * 1000))
+
+    def _check_serial_error(self) -> None:
+        port = self._serial
+        # waitForReadyRead 的静默结束会留下 TimeoutError，它不是设备故障。
+        if port.error() not in (port.NoError, port.TimeoutError):
+            raise HardwareError("LED 电源串口错误：" + port.errorString())
+
+    def _write_command(self, command: bytes, deadline: float) -> None:
+        port = self._serial
+        delay = self._next_command_at - self._monotonic()
+        if delay > 0:
+            self._sleep(min(delay, self._remaining_ms(deadline) / 1000.0))
+        self._remaining_ms(deadline)
+        # 检查静默期后才到达的残留，防止把身份响应尾字节误当 STATUS。
+        if not port.bytesAvailable():
+            port.waitForReadyRead(min(1, self._remaining_ms(deadline)))
+        self._check_serial_error()
+        if bytes(port.readAll()):
+            raise HardwareError("LED 电源存在未预期的残留响应，请重新连接。")
+        accepted = port.write(command)
+        self._check_serial_error()
+        if accepted != len(command):
+            raise HardwareError(f"LED 电源命令写入不完整：{accepted}/{len(command)} 字节。")
+        while port.bytesToWrite() > 0:
+            if not port.waitForBytesWritten(self._remaining_ms(deadline)):
+                self._check_serial_error()
+                raise HardwareError("LED 电源命令发送超时。")
+            self._check_serial_error()
+        self._next_command_at = self._monotonic() + self._COMMAND_INTERVAL_S
+
+    def _read_response(self, deadline: float, *, max_bytes: int) -> bytes:
+        port = self._serial
+        response = bytearray()
+        while True:
+            response.extend(bytes(port.readAll()))
+            if len(response) > max_bytes:
+                raise HardwareError("LED 电源响应长度异常。")
+            remaining_ms = self._remaining_ms(deadline)
+            wait_ms = min(self._RESPONSE_QUIET_MS, remaining_ms) if response else remaining_ms
+            if port.waitForReadyRead(wait_ms):
+                self._check_serial_error()
+                continue
+            self._check_serial_error()
+            if response and wait_ms == self._RESPONSE_QUIET_MS:
+                return bytes(response)
+            raise HardwareError("LED 电源响应超时或响应未完整接收。")
+
+    def _read_output(self, deadline: float) -> bool:
+        self._write_command(b"STATUS?", deadline)
+        raw = self._read_response(deadline, max_bytes=1)
+        # 协议返回原始单字节；0x00、0x20 等合法 OFF 状态不能 strip/decode。
+        return bool(raw[0] & 0x40)
 
 # nidaqmx 在没有 NI runtime 的开发机器上可能 import 失败；用 try/except 兜底，让本模块仍可加载。
 # 真正调用 NI 时会通过 ``self._available`` 显式拒绝并抛 HardwareError。

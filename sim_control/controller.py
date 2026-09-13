@@ -41,7 +41,8 @@ import logging
 import re
 import threading
 import traceback
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -80,7 +81,14 @@ from .models import (
     new_task_id,
 )
 from .waveform import NIDaqWaveformBuilder, parse_line_name, validate_daq_line_config
-from .z_scan_core import FocusFrameRecord, preflight_z_scan_positions, scan_positions
+from .z_scan_core import (
+    FocusFrameRecord,
+    ZReturnOutcome,
+    ZScanPlan,
+    preflight_z_scan_plan,
+    scan_positions,
+)
+from .z_position_records import ZPositionAsyncWriter, ZPositionSaveError, position_summary
 from .z_stack_io import (
     SeriesWriteJob,
     SeriesWriteResult,
@@ -136,7 +144,7 @@ def _acquisition_summary_payload(batch: Any) -> dict[str, Any]:
         "task_id": str(getattr(batch, "task_id", "")),
         "stack_shape": list(shape),
         "stack_dtype": str(dtype),
-        "metadata": dict(metadata),
+        "metadata": position_summary(metadata),
     }
 
 
@@ -252,18 +260,22 @@ class SimAcquisitionWorker(QObject):
         z_scan_config: ZScanConfig | None = payload.get("z_scan_config")
         z_scan_enabled = bool(payload.get("z_scan_enabled")) and z_scan_config is not None
         z_scan_pattern_result: PatternPreparationResult | None = None
+        z_scan_plan: ZScanPlan | None = None
         stop_event = payload.get("stop_event")
         acquisition_mode = str(payload.get("acquisition_mode", "single"))
         is_z_stack = acquisition_mode == "z_stack"
         series_writer = payload.get("series_writer")
         z_stack_writer_started = False
         z_stack_requested_positions: tuple[float, ...] = ()
+        z_stack_anchor_z_um: float | None = None
         z_stack_terminal_emitted = False
         focus_writer_started = False
         focus_writer_terminal = False
         focus_diagnostics_enabled = False
         focus_diagnostics_failed = False
         focus_records: list[FocusFrameRecord] = []
+        position_writer: ZPositionAsyncWriter | None = None
+        position_report: dict[str, Any] | None = None
         formal_restore_pending = False
         formal_ro_index: int | None = None
         formal_ro_name = ""
@@ -284,6 +296,59 @@ class SimAcquisitionWorker(QObject):
                 )
             elif status == "z_stack_layer_accepted":
                 self.signal_z_stack_progress.emit(dict(data))
+
+        def finalize_position_records(outcome: str, message: str = "", **details: Any) -> dict[str, Any] | None:
+            nonlocal position_report
+            if position_writer is None:
+                return None
+            if position_report is None:
+                position_report = position_writer.finalize({"status": outcome, "error": message, **details})
+            if not position_report.get("writer_finished", False):
+                emit_status("z_position_report_finalizing", {
+                    "task_id": task_id, "message": "Waiting for the position report writer to finish.",
+                })
+                # Remain in the acquisition worker: a timeout is not permission
+                # to release the task or let GUI shutdown outlive its writer.
+                while not position_writer.wait_for_terminal(timeout_s=0.25):
+                    pass
+                position_report = position_writer.report()
+            emit_status(
+                "z_position_report_saved" if position_report["save_status"] == "saved" else "z_position_report_failed",
+                {"task_id": task_id, **position_report},
+            )
+            if position_report["save_status"] != "saved":
+                raise ZPositionSaveError("; ".join(position_report.get("errors", [])) or "Position report incomplete")
+            return position_report
+
+        def preserve_completed_batch(error: Exception) -> str:
+            nonlocal position_report
+            batch = getattr(error, "completed_batch", None)
+            if batch is None or position_writer is None:
+                return ""
+            try:
+                position_writer.save_completed_batch(batch, payload.get("raw_output_path"))
+                if position_report is not None:
+                    position_report = position_writer.report()
+            except Exception as save_error:
+                return f"Completed SIM9 preservation failed: {save_error}"
+            return ""
+
+        def finish_position_error(error: Exception, outcome: str) -> str:
+            message = str(error)
+            preservation_error = preserve_completed_batch(error)
+            if preservation_error:
+                message += "\n" + preservation_error
+            try:
+                report = finalize_position_records(outcome, message)
+            except Exception as save_error:
+                message += f"\nPosition report failure: {save_error}"
+                report = position_report
+            if report is not None and report.get("saved_image_paths"):
+                emit_status("z_position_completed_batch_preserved", {
+                    "task_id": task_id, "output_paths": report["saved_image_paths"],
+                    "message": "Completed SIM9 preserved; acquisition terminated without reconstruction.",
+                })
+            return message
 
         def restore_formal_running_order(status: str = "running_order_restored") -> None:
             """Fulfil the worker-owned restore obligation exactly once."""
@@ -371,6 +436,11 @@ class SimAcquisitionWorker(QObject):
                 emit_focus_warning(f"Focus diagnostics finalization failed: {diagnostic_error}")
                 return None
             focus_diagnostics_enabled = False
+            if position_writer is not None:
+                position_writer.update_run_metadata({
+                    "focus_image_outputs": [str(path) for path in writer_result.output_paths],
+                    "focus_images_status": writer_result.outcome,
+                })
             if (
                 effective_outcome == "complete"
                 and writer_result.outcome == "complete"
@@ -412,6 +482,16 @@ class SimAcquisitionWorker(QObject):
                 layer_shape=None,
                 status=status,
                 message=str(message),
+                return_outcome=ZReturnOutcome(
+                    requested=bool(
+                        z_scan_config is not None
+                        and getattr(z_scan_config, "return_to_initial_z", False)
+                    ),
+                    attempted=False,
+                    succeeded=False,
+                    target_z_um=z_stack_anchor_z_um,
+                    final_z_um=z_stack_anchor_z_um,
+                ),
             )
 
         def finalize_z_stack_result(
@@ -448,11 +528,36 @@ class SimAcquisitionWorker(QObject):
                         failure_message += "\n"
                     failure_message += f"Series writer finalization failed: {writer_error}"
                     merged = replace(merged, status="failed", message=failure_message)
+            try:
+                finalize_position_records(
+                    merged.status, merged.message, return_outcome=merged.return_outcome.as_dict(),
+                    actual_image_outputs=list(merged.output_paths),
+                )
+            except Exception as record_error:
+                terminal_error = record_error
+                merged = replace(merged, status="failed", message=f"{merged.message}\n{record_error}".strip())
             self.signal_z_stack_result_ready.emit(merged)
             z_stack_terminal_emitted = True
             return merged, terminal_error
 
         try:
+            if z_scan_enabled and not payload.get("prepare_only"):
+                base = payload.get("position_output_directory")
+                if base is None:
+                    image_path = payload.get("raw_output_path") or payload.get("z_stack_output_path") or payload.get("focus_output_path")
+                    base = Path(image_path).parent if image_path else Path(__file__).resolve().parents[1] / "data"
+                report_dir = Path(base) / "z_position_records" / f"{datetime.now():%Y%m%d_%H%M%S_%f}_{task_id}"
+                factory = payload.get("position_writer_factory") or ZPositionAsyncWriter
+                position_writer = factory(report_dir, {
+                    "task_id": task_id, "acquisition_mode": acquisition_mode,
+                    "z_scan_config": asdict(z_scan_config),
+                    "raw_output_path": str(payload.get("raw_output_path") or ""),
+                    "z_stack_output_path": str(payload.get("z_stack_output_path") or ""),
+                    "focus_output_path": str(payload.get("focus_output_path") or ""),
+                    "focus_diagnostics_enabled": False,
+                })
+                position_writer.start()
+                emit_status("z_position_report_ready", {"task_id": task_id, "output_directory": str(report_dir)})
             _raise_if_cancelled(stop_event)
             # 2) 可选阶段 1：硬件初始化。仅当 controller 显式请求时执行；多次启动可跳过。
             if payload.get("initialize_hardware") or z_scan_enabled:
@@ -537,13 +642,18 @@ class SimAcquisitionWorker(QObject):
                     emit_status("z_stage_connected", dict(info or {}))
                 _raise_if_cancelled(stop_event)
                 stack_config = replace(z_scan_config, start_um=None)
+                z_stack_anchor_z_um = float(stage.get_position_um())
                 z_stack_requested_positions = tuple(
                     scan_positions(
                         stack_config,
-                        stage_position_um=float(stage.get_position_um()),
+                        stage_position_um=z_stack_anchor_z_um,
                     )
                 )
-                preflight_z_scan_positions(stage, stack_config)
+                z_scan_plan = preflight_z_scan_plan(
+                    stage,
+                    stack_config,
+                    stage_position_um=z_stack_anchor_z_um,
+                )
                 output_path = payload.get("z_stack_output_path")
                 if output_path is None or not str(output_path).strip():
                     raise ValueError("Z-stack output_path must not be empty.")
@@ -581,8 +691,10 @@ class SimAcquisitionWorker(QObject):
                         slm=slm,
                         daq=daq,
                         stage_adapter=stage,
-                        z_scan_config=z_scan_config,
+                        z_scan_config=stack_config,
+                        z_scan_plan=z_scan_plan,
                         layer_sink=series_writer,
+                        position_record_sink=position_writer,
                         waveform_builder=waveform_builder,
                         task_id=task_id,
                         on_status=emit_status,
@@ -636,7 +748,7 @@ class SimAcquisitionWorker(QObject):
                 if not getattr(stage, "is_connected", False):
                     info = stage.connect()
                     emit_status("z_stage_connected", dict(info or {}))
-                preflight_z_scan_positions(stage, z_scan_config)
+                z_scan_plan = preflight_z_scan_plan(stage, z_scan_config)
                 running_orders = slm.list_running_orders()
                 z_ro_index, z_ro_name, z_warnings = find_z_scan_running_order(
                     running_orders,
@@ -694,6 +806,8 @@ class SimAcquisitionWorker(QObject):
                         else:
                             focus_writer_started = True
                             focus_diagnostics_enabled = True
+                            if position_writer is not None:
+                                position_writer.update_run_metadata({"focus_diagnostics_enabled": True})
                             emit_status(
                                 "focus_diagnostics_ready",
                                 {
@@ -733,15 +847,26 @@ class SimAcquisitionWorker(QObject):
                 z_scan_pattern_result=z_scan_pattern_result,
                 formal_running_order_restore=restore_formal_running_order,
                 on_focus_frame=on_focus_frame if focus_writer_started else None,
+                position_record_sink=position_writer,
+                z_scan_plan=z_scan_plan,
             )
             restore_formal_running_order()
             finalize_focus_diagnostics("complete")
+            try:
+                report = finalize_position_records("complete")
+            except Exception as record_error:
+                # A report finalization failure must not discard a completed SIM9.
+                setattr(record_error, "completed_batch", batch)
+                raise
+            if report is not None:
+                batch.metadata["z_position_report"] = report
             self.signal_acquisition_ready.emit(batch)
             self.signal_acquisition_summary_ready.emit(_acquisition_summary_payload(batch))
         except AcquisitionCancelled as exc:
             # 8a) 取消路径：广播 ``acquisition_cancelled``，不发 failed 信号，
             #     便于 GUI 区分"用户主动停"和"硬件出错"。
             finalize_focus_diagnostics("cancelled", str(exc))
+            terminal_message = finish_position_error(exc, "cancelled")
             if is_z_stack and not z_stack_terminal_emitted:
                 base = make_empty_z_stack_result("cancelled", str(exc))
                 merged, writer_error = finalize_z_stack_result(base, "cancelled", str(exc))
@@ -754,13 +879,17 @@ class SimAcquisitionWorker(QObject):
                 message = f"{exc}\n{restore_exc}"
                 self.signal_acquisition_failed.emit(task_id, message)
                 return
-            message = str(exc) or "Acquisition cancelled."
+            if position_report is not None and position_report["save_status"] == "failed":
+                self.signal_acquisition_failed.emit(task_id, terminal_message)
+                return
+            message = terminal_message or "Acquisition cancelled."
             emit_status("acquisition_cancelled", {"task_id": task_id, "message": message})
             self.signal_acquisition_cancelled.emit(task_id, message)
         except Exception as exc:
             # 8b) 失败路径：附上完整 traceback，让 GUI 弹错误对话框时可让用户复制。
             original_traceback = traceback.format_exc()
             finalize_focus_diagnostics("failed", str(exc))
+            terminal_message = finish_position_error(exc, "failed")
             if is_z_stack and not z_stack_terminal_emitted:
                 base = make_empty_z_stack_result("failed", str(exc))
                 merged, _writer_error = finalize_z_stack_result(base, "failed", str(exc))
@@ -777,8 +906,13 @@ class SimAcquisitionWorker(QObject):
                     f"{exc}\n{restore_exc}\n{original_traceback}",
                 )
                 return
-            self.signal_acquisition_failed.emit(task_id, f"{exc}\n{original_traceback}")
+            self.signal_acquisition_failed.emit(task_id, f"{terminal_message}\n{original_traceback}")
         finally:
+            if position_writer is not None and position_report is None:
+                try:
+                    finalize_position_records("failed", "Acquisition ended before normal report finalization")
+                except Exception:
+                    logger.warning("Position report finalization failed.", exc_info=True)
             if is_z_stack:
                 try:
                     camera.disarm()
@@ -916,6 +1050,7 @@ class SimAcquisitionController(QObject):
         red_laser_nm: int = DEFAULT_RED_LASER_NM,
         z_stack_writer: Any | None = None,
         z_stack_writer_factory: Callable[[], Any] | None = None,
+        position_writer_factory: Callable[..., Any] | None = None,
     ):
         # 1) 调父类构造；让 controller 挂在 parent 上便于自动清理。
         super().__init__(parent)
@@ -948,6 +1083,7 @@ class SimAcquisitionController(QObject):
         self._current_stop_event: threading.Event | None = None
         self._series_writer = z_stack_writer
         self._series_writer_factory = z_stack_writer_factory or ZStackAsyncWriter
+        self._position_writer_factory = position_writer_factory or ZPositionAsyncWriter
         # 7a) immediate-live（找样品）运行态——仅 controller 私有，不落盘（见决策）。
         #     `_immediate_ro_scan` 缓存连接时一次性扫描的全部 RO+激活类型；
         #     `_immediate_ro_indices` 是其中 ACT_IMMEDIATE 的索引集合，供正式选择排除；
@@ -1472,6 +1608,8 @@ class SimAcquisitionController(QObject):
         reconstruction_config: ReconstructionConfig | None = None,
         focus_output_path: str | Path | None = None,
         focus_csv_path: str | Path | None = None,
+        position_output_directory: str | Path | None = None,
+        raw_output_path: str | Path | None = None,
     ) -> str:
         """启动单次 SIM9 正式采集；返回新分配的 ``task_id``。"""
         selected_z_scan_config = z_scan_config or self.z_scan_config
@@ -1508,6 +1646,8 @@ class SimAcquisitionController(QObject):
             reconstruction_config=reconstruction_config,
             focus_output_path=focus_output_path,
             focus_csv_path=focus_csv_path,
+            position_output_directory=position_output_directory,
+            raw_output_path=raw_output_path,
         )
 
     def start_z_stack_acquisition(
@@ -1516,6 +1656,8 @@ class SimAcquisitionController(QObject):
         *,
         output_path: str | Path,
         z_scan_config: ZScanConfig,
+        position_output_directory: str | Path | None = None,
+        raw_output_path: str | Path | None = None,
         prepare_running_order: bool = True,
         initialize_hardware: bool = True,
         apply_daq_config: bool = True,
@@ -1549,6 +1691,8 @@ class SimAcquisitionController(QObject):
             reconstruction_config=ReconstructionConfig(enabled=False),
             acquisition_mode="z_stack",
             z_stack_output_path=output_path,
+            position_output_directory=position_output_directory,
+            raw_output_path=raw_output_path,
         )
 
     def start_prepare_experiment(
@@ -1586,6 +1730,8 @@ class SimAcquisitionController(QObject):
         z_stack_output_path: str | Path | None = None,
         focus_output_path: str | Path | None = None,
         focus_csv_path: str | Path | None = None,
+        position_output_directory: str | Path | None = None,
+        raw_output_path: str | Path | None = None,
     ) -> str:
         """``start_*`` 系列的统一实现：组装 payload、做配置校验、生成 task_id、投递信号。"""
         # 1) 只有完整配置签名匹配时才复用缓存；preview 的固定 1 ms timing、旧 ROI
@@ -1708,6 +1854,9 @@ class SimAcquisitionController(QObject):
             ),
             "focus_csv_path": Path(focus_csv_path) if focus_csv_path is not None else None,
             "series_writer": series_writer,
+            "position_output_directory": Path(position_output_directory) if position_output_directory is not None else None,
+            "raw_output_path": Path(raw_output_path) if raw_output_path is not None else None,
+            "position_writer_factory": self._position_writer_factory,
             # immediate（找样品）RO 索引快照：worker 正式选 FINISH RO 时据此排除。
             "immediate_ro_indices": set(self._immediate_ro_indices),
         }

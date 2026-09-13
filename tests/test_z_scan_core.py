@@ -3,6 +3,7 @@ import unittest
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -10,6 +11,12 @@ import numpy as np
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+
+def _returning(config):
+    """Enable the pending config field without coupling this core test to migrations."""
+    config.return_to_initial_z = True
+    return config
 
 
 class _SyntheticFocusCamera:
@@ -98,6 +105,68 @@ class ZScanCoreTests(unittest.TestCase):
         self.assertAlmostEqual(positive[-1], 4.0)
         self.assertAlmostEqual(negative[-1], -2.0)
 
+    def test_scan_positions_center_uses_even_move_count_around_initial_focus(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import scan_positions
+
+        positions = scan_positions(
+            ZScanConfig(start_um=None, direction="center", step_um=0.5, num_steps=4),
+            stage_position_um=7.25,
+        )
+
+        self.assertEqual(positions, [6.25, 6.75, 7.25, 7.75, 8.25])
+
+    def test_scan_positions_center_rejects_odd_move_count(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import scan_positions
+
+        for direction in ("center", "center_down"):
+            with self.subTest(direction=direction):
+                with self.assertRaisesRegex(ValueError, "even"):
+                    scan_positions(
+                        ZScanConfig(start_um=None, direction=direction, step_um=0.5, num_steps=3),
+                        stage_position_um=7.25,
+                    )
+
+    def test_scan_positions_center_down_runs_from_high_z_through_anchor_to_low_z(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import scan_positions
+
+        positions = scan_positions(
+            ZScanConfig(start_um=None, direction="center_down", step_um=0.5, num_steps=4),
+            stage_position_um=7.25,
+        )
+
+        self.assertEqual(positions, [8.25, 7.75, 7.25, 6.75, 6.25])
+
+    def test_center_positions_cover_both_single_side_layer_boundaries(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import scan_positions
+
+        for direction, sign in (("center", 1), ("center_down", -1)):
+            for side_layers in (1, 500):
+                with self.subTest(direction=direction, side_layers=side_layers):
+                    positions = scan_positions(
+                        ZScanConfig(direction=direction, step_um=0.5, num_steps=2 * side_layers),
+                        stage_position_um=7.25,
+                    )
+
+                    self.assertEqual(len(positions), 2 * side_layers + 1)
+                    self.assertEqual(positions[0], 7.25 - sign * side_layers * 0.5)
+                    self.assertEqual(positions[side_layers], 7.25)
+                    self.assertEqual(positions[-1], 7.25 + sign * side_layers * 0.5)
+                    self.assertTrue(all(b - a == sign * 0.5 for a, b in zip(positions, positions[1:])))
+
+    def test_scan_positions_rejects_unknown_direction(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import scan_positions
+
+        with self.assertRaisesRegex(ValueError, "direction"):
+            scan_positions(
+                ZScanConfig(start_um=None, direction="sideways", step_um=0.5, num_steps=4),
+                stage_position_um=7.25,
+            )
+
     def test_run_z_scan_selects_best_focus_from_single_frame_per_step(self):
         from sim_control.models import CameraConfig, DaqLineConfig, TimingConfig, ZScanConfig
         from sim_control.stage_adapter import SimulatedZStageAdapter
@@ -145,6 +214,42 @@ class ZScanCoreTests(unittest.TestCase):
         self.assertIn("move_ms", best_focus_events[0])
         self.assertEqual(statuses[-1][0], "z_scan_complete")
 
+    def test_run_z_scan_uses_one_anchor_read_before_first_stage_move(self):
+        from sim_control.models import CameraConfig, DaqLineConfig, TimingConfig, ZScanConfig
+        from sim_control.z_scan_core import run_z_scan
+
+        class CountingStage(_RecordingStage):
+            def __init__(self) -> None:
+                super().__init__(start_um=0.0)
+                self.pre_move_reads = 0
+
+            def get_position_um(self) -> float:
+                if not self.moves:
+                    self.pre_move_reads += 1
+                return super().get_position_um()
+
+        stage = CountingStage()
+        stage.connect()
+        camera = _SyntheticFocusCamera(stage, best_z=0.0)
+
+        run_z_scan(
+            stage_adapter=stage,
+            camera_adapter=camera,
+            slm_adapter=_FakeSlm(),
+            daq_adapter=_FakeDaq(),
+            daq_config=DaqLineConfig(),
+            camera_config=CameraConfig(),
+            timing=TimingConfig(),
+            z_scan_config=ZScanConfig(
+                start_um=None,
+                step_um=1.0,
+                num_steps=1,
+                return_to_initial_z=False,
+            ),
+        )
+
+        self.assertEqual(stage.pre_move_reads, 1)
+
     def test_run_z_scan_forwards_requested_wavelength_to_waveform_and_camera(self):
         from sim_control.models import CameraConfig, DaqLineConfig, TimingConfig, ZScanConfig
         from sim_control.stage_adapter import SimulatedZStageAdapter
@@ -182,7 +287,9 @@ class ZScanCoreTests(unittest.TestCase):
         from sim_control.z_scan_core import run_z_scan
 
         stage = mock.Mock()
+        stage.is_connected = True
         stage.get_position_um.return_value = 5.0
+        stage.get_z_ranges_um.return_value = (-100.0, 100.0)
         camera = mock.Mock()
         builder = mock.Mock()
         builder.build_z_scan.side_effect = RuntimeError("invalid z-scan waveform")
@@ -470,13 +577,98 @@ class _RoSlm(_ConnectableCamera):
 
 
 class RunZScanStageOnlyTests(unittest.TestCase):
+    def test_center_directions_preflight_both_endpoints_before_any_move(self):
+        from sim_control.errors import HardwareError
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import run_z_scan_stage_only
+
+        for direction in ("center", "center_down"):
+            for min_um, max_um in ((6.5, 10.0), (0.0, 8.0)):
+                with self.subTest(direction=direction, min_um=min_um, max_um=max_um):
+                    stage = _RecordingStage(start_um=7.25, min_um=min_um, max_um=max_um)
+                    config = ZScanConfig(direction=direction, step_um=0.5, num_steps=4)
+
+                    with self.assertRaises(HardwareError):
+                        run_z_scan_stage_only(stage_adapter=stage, z_scan_config=config)
+
+                    self.assertEqual(stage.moves, [])
+
+            stage = _RecordingStage(start_um=7.25, min_um=6.25, max_um=8.25)
+            config = ZScanConfig(direction=direction, step_um=0.5, num_steps=4)
+            result = run_z_scan_stage_only(stage_adapter=stage, z_scan_config=config)
+            self.assertEqual(min(result.positions_visited), 6.25)
+            self.assertEqual(max(result.positions_visited), 8.25)
+
+    def test_center_down_stage_only_respects_return_on_success_and_cancel(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import ZScanCancelled, run_z_scan_stage_only
+
+        for return_enabled in (False, True):
+            for cancelled in (False, True):
+                with self.subTest(return_enabled=return_enabled, cancelled=cancelled):
+                    stage = _RecordingStage(start_um=7.25)
+                    config = ZScanConfig(
+                        direction="center_down", step_um=0.5, num_steps=4,
+                        return_to_initial_z=return_enabled,
+                    )
+                    kwargs = dict(stage_adapter=stage, z_scan_config=config)
+                    if cancelled:
+                        with self.assertRaises(ZScanCancelled) as caught:
+                            run_z_scan_stage_only(**kwargs, stop_event=SimpleNamespace(is_set=lambda: len(stage.moves) >= 2))
+                        outcome = caught.exception.z_return_outcome
+                        visited = [8.25, 7.75]
+                    else:
+                        result = run_z_scan_stage_only(**kwargs)
+                        outcome = result.return_outcome
+                        visited = [8.25, 7.75, 7.25, 6.75, 6.25]
+                        self.assertEqual(result.positions_visited, visited)
+
+                    self.assertEqual(stage.moves, visited + ([7.25] if return_enabled else []))
+                    self.assertEqual(stage.get_position_um(), 7.25 if return_enabled else visited[-1])
+                    self.assertIs(outcome.requested, return_enabled)
+                    self.assertIs(outcome.attempted, return_enabled)
+                    self.assertIs(outcome.succeeded, return_enabled)
+
+    def test_center_down_stage_failure_preserves_primary_error_and_return_policy(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import run_z_scan_stage_only
+
+        for return_enabled in (False, True):
+            with self.subTest(return_enabled=return_enabled):
+                original = RuntimeError("scan motor fault")
+
+                class FailingStage(_RecordingStage):
+                    def move_z_um(self, target_um: float) -> None:
+                        if len(self.moves) == 1:
+                            self.moves.append(float(target_um))
+                            raise original
+                        super().move_z_um(target_um)
+
+                stage = FailingStage(start_um=7.25)
+                config = ZScanConfig(
+                    direction="center_down", step_um=0.5, num_steps=4,
+                    return_to_initial_z=return_enabled,
+                )
+                with self.assertRaises(RuntimeError) as caught:
+                    run_z_scan_stage_only(stage_adapter=stage, z_scan_config=config)
+
+                self.assertIs(caught.exception, original)
+                self.assertEqual(stage.moves, [8.25, 7.75] + ([7.25] if return_enabled else []))
+                self.assertIs(caught.exception.z_return_outcome.succeeded, return_enabled)
+
     def test_positive_direction_moves_match_scan_positions(self):
         from sim_control.models import ZScanConfig
         from sim_control.z_scan_core import run_z_scan_stage_only, scan_positions
 
         stage = _RecordingStage(start_um=5.0, min_um=-100.0, max_um=100.0)
         stage.connect()
-        cfg = ZScanConfig(start_um=None, direction="positive_z", step_um=0.5, num_steps=4)
+        cfg = ZScanConfig(
+            start_um=None,
+            direction="positive_z",
+            step_um=0.5,
+            num_steps=4,
+            return_to_initial_z=False,
+        )
         expected = scan_positions(cfg, stage_position_um=5.0)
 
         result = run_z_scan_stage_only(stage_adapter=stage, z_scan_config=cfg)
@@ -492,7 +684,13 @@ class RunZScanStageOnlyTests(unittest.TestCase):
 
         stage = _RecordingStage(start_um=5.0)
         stage.connect()
-        cfg = ZScanConfig(start_um=None, direction="negative_z", step_um=0.5, num_steps=4)
+        cfg = ZScanConfig(
+            start_um=None,
+            direction="negative_z",
+            step_um=0.5,
+            num_steps=4,
+            return_to_initial_z=False,
+        )
         expected = scan_positions(cfg, stage_position_um=5.0)
 
         result = run_z_scan_stage_only(stage_adapter=stage, z_scan_config=cfg)
@@ -506,7 +704,13 @@ class RunZScanStageOnlyTests(unittest.TestCase):
 
         stage = _RecordingStage(start_um=0.0)
         self.assertFalse(stage.is_connected)
-        cfg = ZScanConfig(start_um=0.0, direction="positive_z", step_um=1.0, num_steps=3)
+        cfg = ZScanConfig(
+            start_um=0.0,
+            direction="positive_z",
+            step_um=1.0,
+            num_steps=3,
+            return_to_initial_z=False,
+        )
 
         run_z_scan_stage_only(stage_adapter=stage, z_scan_config=cfg)
 
@@ -520,7 +724,13 @@ class RunZScanStageOnlyTests(unittest.TestCase):
 
         stage = _RecordingStage(start_um=0.0, min_um=0.0, max_um=1.0)
         stage.connect()
-        cfg = ZScanConfig(start_um=0.0, direction="positive_z", step_um=1.0, num_steps=5)
+        cfg = ZScanConfig(
+            start_um=0.0,
+            direction="positive_z",
+            step_um=1.0,
+            num_steps=5,
+            return_to_initial_z=False,
+        )
 
         with self.assertRaises(HardwareError):
             run_z_scan_stage_only(stage_adapter=stage, z_scan_config=cfg)
@@ -533,7 +743,13 @@ class RunZScanStageOnlyTests(unittest.TestCase):
 
         stage = _RecordingStage(start_um=0.0)
         stage.connect()
-        cfg = ZScanConfig(start_um=0.0, direction="positive_z", step_um=1.0, num_steps=0)
+        cfg = ZScanConfig(
+            start_um=0.0,
+            direction="positive_z",
+            step_um=1.0,
+            num_steps=0,
+            return_to_initial_z=False,
+        )
 
         with self.assertRaises(ValueError):
             run_z_scan_stage_only(stage_adapter=stage, z_scan_config=cfg)
@@ -545,7 +761,13 @@ class RunZScanStageOnlyTests(unittest.TestCase):
         from sim_control.models import ZScanConfig
         from sim_control.z_scan_core import run_z_scan_stage_only
 
-        cfg = ZScanConfig(start_um=0.0, direction="positive_z", step_um=1.0, num_steps=3)
+        cfg = ZScanConfig(
+            start_um=0.0,
+            direction="positive_z",
+            step_um=1.0,
+            num_steps=3,
+            return_to_initial_z=False,
+        )
         with self.assertRaises(HardwareError):
             run_z_scan_stage_only(stage_adapter=None, z_scan_config=cfg)
 
@@ -555,9 +777,15 @@ class RunZScanStageOnlyTests(unittest.TestCase):
 
         stage = _RecordingStage(start_um=0.0)
         stage.connect()
-        cfg = ZScanConfig(start_um=0.0, direction="positive_z", step_um=1.0, num_steps=5)
-        # positions = [0,1,2,3,4,5]; cancel-check passes for index 0 and 1, trips at index 2.
-        stop_event = _CountingStopEvent(trip_after=2)
+        cfg = ZScanConfig(
+            start_um=0.0,
+            direction="positive_z",
+            step_um=1.0,
+            num_steps=5,
+            return_to_initial_z=False,
+        )
+        # Cancellation follows two actual moves, independent of polling frequency.
+        stop_event = SimpleNamespace(is_set=lambda: len(stage.moves) >= 2)
 
         with self.assertRaises(ZScanCancelled):
             run_z_scan_stage_only(stage_adapter=stage, z_scan_config=cfg, stop_event=stop_event)
@@ -570,7 +798,13 @@ class RunZScanStageOnlyTests(unittest.TestCase):
 
         stage = _RecordingStage(start_um=0.0)
         stage.connect()
-        cfg = ZScanConfig(start_um=0.0, direction="positive_z", step_um=1.0, num_steps=4)
+        cfg = ZScanConfig(
+            start_um=0.0,
+            direction="positive_z",
+            step_um=1.0,
+            num_steps=4,
+            return_to_initial_z=False,
+        )
         positions = scan_positions(cfg, stage_position_um=0.0)
         statuses = []
 
@@ -580,6 +814,7 @@ class RunZScanStageOnlyTests(unittest.TestCase):
             on_status=lambda event, payload: statuses.append((event, payload)),
         )
 
+        statuses = [(event, payload) for event, payload in statuses if event == "z_scan_stage_positioned"]
         self.assertEqual(len(statuses), len(positions))
         self.assertTrue(all(event == "z_scan_stage_positioned" for event, _ in statuses))
         first_payload = statuses[0][1]
@@ -596,7 +831,13 @@ class RunZScanStageOnlyTests(unittest.TestCase):
 
         stage = _RecordingStage(start_um=0.0)
         stage.connect()
-        cfg = ZScanConfig(start_um=0.0, direction="positive_z", step_um=1.0, num_steps=4)
+        cfg = ZScanConfig(
+            start_um=0.0,
+            direction="positive_z",
+            step_um=1.0,
+            num_steps=4,
+            return_to_initial_z=False,
+        )
         positions = scan_positions(cfg, stage_position_um=0.0)
 
         run_z_scan_stage_only(stage_adapter=stage, z_scan_config=cfg)
@@ -605,12 +846,141 @@ class RunZScanStageOnlyTests(unittest.TestCase):
         self.assertNotEqual(stage.moves[-1], positions[0])
         self.assertEqual(stage.get_position_um(), positions[-1])
 
+    def test_return_enabled_restores_task_initial_z_after_success(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import run_z_scan_stage_only
+
+        stage = _RecordingStage(start_um=5.0)
+        stage.connect()
+        cfg = _returning(
+            ZScanConfig(start_um=None, direction="positive_z", step_um=1.0, num_steps=2)
+        )
+
+        result = run_z_scan_stage_only(stage_adapter=stage, z_scan_config=cfg)
+
+        self.assertEqual(stage.moves, [5.0, 6.0, 7.0, 5.0])
+        self.assertEqual(stage.get_position_um(), 5.0)
+        self.assertTrue(result.return_outcome.requested)
+        self.assertTrue(result.return_outcome.attempted)
+        self.assertTrue(result.return_outcome.succeeded)
+        self.assertEqual(result.return_outcome.target_z_um, 5.0)
+        self.assertEqual(result.return_outcome.final_z_um, 5.0)
+        self.assertEqual(result.return_outcome.error, "")
+
+    def test_return_enabled_ignores_set_stop_event_after_cancel(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import ZScanCancelled, run_z_scan_stage_only
+
+        stage = _RecordingStage(start_um=0.0)
+        stage.connect()
+        cfg = _returning(
+            ZScanConfig(start_um=None, direction="positive_z", step_um=1.0, num_steps=5)
+        )
+        stop_event = SimpleNamespace(is_set=lambda: len(stage.moves) >= 2)
+
+        with self.assertRaises(ZScanCancelled) as caught:
+            run_z_scan_stage_only(
+                stage_adapter=stage,
+                z_scan_config=cfg,
+                stop_event=stop_event,
+            )
+
+        self.assertEqual(stage.moves, [0.0, 1.0, 0.0])
+        outcome = caught.exception.z_return_outcome
+        self.assertTrue(outcome.requested)
+        self.assertTrue(outcome.attempted)
+        self.assertTrue(outcome.succeeded)
+        self.assertEqual(outcome.final_z_um, 0.0)
+
+    def test_return_failure_keeps_success_result_and_records_outcome(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import run_z_scan_stage_only
+
+        class ReturnFailStage(_RecordingStage):
+            def move_z_um(self, target_um: float) -> None:
+                if len(self.moves) >= 3 and float(target_um) == 5.0:
+                    self.moves.append(float(target_um))
+                    raise RuntimeError("return motor fault")
+                super().move_z_um(target_um)
+
+        for direction, positions in (
+            ("positive_z", [5.0, 6.0, 7.0]),
+            ("center", [4.0, 5.0, 6.0]),
+            ("center_down", [6.0, 5.0, 4.0]),
+        ):
+            with self.subTest(direction=direction):
+                stage = ReturnFailStage(start_um=5.0)
+                stage.connect()
+                cfg = _returning(
+                    ZScanConfig(start_um=None, direction=direction, step_um=1.0, num_steps=2)
+                )
+                statuses = []
+
+                result = run_z_scan_stage_only(
+                    stage_adapter=stage,
+                    z_scan_config=cfg,
+                    on_status=lambda event, payload: statuses.append((event, payload)),
+                )
+
+                self.assertEqual(result.positions_visited, positions)
+                self.assertEqual(stage.moves, positions + [5.0])
+                self.assertFalse(result.return_outcome.succeeded)
+                self.assertIn("return motor fault", result.return_outcome.error)
+                failure_payload = next(
+                    payload for event, payload in statuses if event == "z_scan_return_failed"
+                )
+                self.assertTrue(failure_payload["task_id"])
+                self.assertEqual(failure_payload["target_z_um"], 5.0)
+                self.assertEqual(failure_payload["final_z_um"], positions[-1])
+                self.assertIn("return motor fault", failure_payload["error"])
+
+    def test_center_uses_one_initial_snapshot_for_positions_anchor_and_return(self):
+        from sim_control.models import ZScanConfig
+        from sim_control.z_scan_core import run_z_scan_stage_only
+
+        class SequencedReadStage(_RecordingStage):
+            def __init__(self) -> None:
+                super().__init__(start_um=10.0)
+                self.pre_move_reads = 0
+
+            def get_position_um(self) -> float:
+                if not self.moves:
+                    self.pre_move_reads += 1
+                    return 10.0 if self.pre_move_reads == 1 else 20.0
+                return super().get_position_um()
+
+        for direction, positions in (
+            ("center", [8.0, 9.0, 10.0, 11.0, 12.0]),
+            ("center_down", [12.0, 11.0, 10.0, 9.0, 8.0]),
+        ):
+            with self.subTest(direction=direction):
+                stage = SequencedReadStage()
+                stage.connect()
+                cfg = _returning(
+                    ZScanConfig(start_um=None, direction=direction, step_um=1.0, num_steps=4)
+                )
+
+                result = run_z_scan_stage_only(stage_adapter=stage, z_scan_config=cfg)
+
+                self.assertEqual(stage.pre_move_reads, 1)
+                self.assertEqual(result.started_from_um, 10.0)
+                self.assertEqual(result.positions_visited, positions)
+                self.assertEqual(stage.moves, positions + [10.0])
+                self.assertEqual(result.return_outcome.target_z_um, 10.0)
+
 
 class RunZScanAutofocusTests(unittest.TestCase):
     def _cfg(self):
         from sim_control.models import ZScanConfig
 
-        return ZScanConfig(start_um=0.0, direction="positive_z", step_um=1.0, num_steps=3, exposure_preset_ms=8)
+        return ZScanConfig(
+            start_um=0.0,
+            direction="positive_z",
+            step_um=1.0,
+            num_steps=3,
+            exposure_preset_ms=8,
+            return_to_initial_z=False,
+        )
 
     def _common_kwargs(self, stage, camera, slm):
         from sim_control.models import CameraConfig, DaqLineConfig, TimingConfig
@@ -690,7 +1060,11 @@ class RunZScanAutofocusTests(unittest.TestCase):
                 try:
                     kwargs = self._common_kwargs(stage, _ConnectableCamera(True), slm)
                     kwargs["z_scan_config"] = ZScanConfig(
-                        start_um=0.0, step_um=1.0, num_steps=1, exposure_preset_ms=8
+                        start_um=0.0,
+                        step_um=1.0,
+                        num_steps=1,
+                        exposure_preset_ms=8,
+                        return_to_initial_z=False,
                     )
                     with self.assertRaises(type(error)):
                         run_z_scan_autofocus(**kwargs)
@@ -838,6 +1212,129 @@ class RunZScanAutofocusTests(unittest.TestCase):
 
         self.assertEqual(stage.moves, [])
         self.assertEqual(slm.selected, [])
+
+    def test_return_enabled_runs_after_capture_safety_and_formal_state_restore(self):
+        from sim_control.models import CameraConfig, DaqLineConfig, TimingConfig, ZScanConfig
+        from sim_control.z_scan_core import ZScanResult, run_z_scan_autofocus
+
+        order = []
+
+        class OrderedStage(_RecordingStage):
+            def move_z_um(self, target_um: float) -> None:
+                order.append(f"stage-{float(target_um):.1f}")
+                super().move_z_um(target_um)
+
+        class OrderedCamera(_ConnectableCamera):
+            def disarm(self) -> None:
+                order.append("camera-disarm")
+
+            def apply_config(self, config):
+                order.append(f"camera-config-{int(config.exposure_us)}")
+                return super().apply_config(config)
+
+        class OrderedSlm(_RoSlm):
+            def select_running_order(self, ro_index: int):
+                order.append(f"ro-{int(ro_index)}")
+                return super().select_running_order(ro_index)
+
+        class OrderedDaq(_FakeDaq):
+            def set_all_low(self, device_name) -> None:
+                order.append("daq-low")
+                super().set_all_low(device_name)
+
+        stage = OrderedStage(start_um=4.0)
+        stage.connect()
+        camera = OrderedCamera(True)
+        slm = OrderedSlm(
+            running_orders=[
+                (3, "488_3.5_2d_10ms"),
+                (7, "488_3.5_2d_zscan3p_8ms"),
+            ]
+        )
+        daq = OrderedDaq()
+        config = _returning(
+            ZScanConfig(
+                start_um=None,
+                direction="positive_z",
+                step_um=1.0,
+                num_steps=2,
+                exposure_preset_ms=8,
+            )
+        )
+
+        def fake_scan(**_kwargs):
+            order.append("focus-scan")
+            stage.move_z_um(6.0)
+            return ZScanResult(best_z_um=6.0, focus_curve=[], exposure_actual_us=7_884)
+
+        with (
+            mock.patch("sim_control.adapters.find_best_running_order", return_value=(3, "formal", [])),
+            mock.patch("sim_control.adapters.find_z_scan_running_order", return_value=(7, "focus", [])),
+            mock.patch("sim_control.z_scan_core.run_z_scan", side_effect=fake_scan),
+        ):
+            result = run_z_scan_autofocus(
+                stage_adapter=stage,
+                camera_adapter=camera,
+                slm_adapter=slm,
+                daq_adapter=daq,
+                daq_config=DaqLineConfig(),
+                camera_config=CameraConfig(exposure_us=10_000),
+                timing=TimingConfig(),
+                z_scan_config=config,
+            )
+
+        return_index = order.index("stage-4.0")
+        self.assertLess(order.index("camera-disarm"), return_index)
+        self.assertLess(order.index("daq-low"), return_index)
+        self.assertLess(order.index("ro-3"), return_index)
+        self.assertLess(order.index("camera-config-10000"), return_index)
+        self.assertEqual(stage.get_position_um(), 4.0)
+        self.assertTrue(result.return_outcome.succeeded)
+
+    def test_return_enabled_preserves_scan_error_and_attaches_outcome(self):
+        from sim_control.models import CameraConfig, DaqLineConfig, TimingConfig, ZScanConfig
+        from sim_control.z_scan_core import run_z_scan_autofocus
+
+        stage = _RecordingStage(start_um=4.0)
+        stage.connect()
+        camera = mock.Mock()
+        camera.is_connected.return_value = True
+        slm = _RoSlm(
+            running_orders=[
+                (3, "488_3.5_2d_10ms"),
+                (7, "488_3.5_2d_zscan3p_8ms"),
+            ]
+        )
+        daq = _FakeDaq()
+        config = _returning(
+            ZScanConfig(start_um=None, step_um=1.0, num_steps=2, exposure_preset_ms=8)
+        )
+        original = RuntimeError("focus failed")
+
+        def fail_scan(**_kwargs):
+            stage.move_z_um(5.0)
+            raise original
+
+        with (
+            mock.patch("sim_control.adapters.find_best_running_order", return_value=(3, "formal", [])),
+            mock.patch("sim_control.adapters.find_z_scan_running_order", return_value=(7, "focus", [])),
+            mock.patch("sim_control.z_scan_core.run_z_scan", side_effect=fail_scan),
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                run_z_scan_autofocus(
+                    stage_adapter=stage,
+                    camera_adapter=camera,
+                    slm_adapter=slm,
+                    daq_adapter=daq,
+                    daq_config=DaqLineConfig(),
+                    camera_config=CameraConfig(),
+                    timing=TimingConfig(),
+                    z_scan_config=config,
+                )
+
+        self.assertIs(caught.exception, original)
+        self.assertEqual(stage.moves, [5.0, 4.0])
+        self.assertTrue(caught.exception.z_return_outcome.succeeded)
 
 
 if __name__ == "__main__":

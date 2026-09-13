@@ -173,6 +173,7 @@ ui_sim_settings_dialog.py  pyuic5 生成代码，勿手动修改
 
 ## 硬件接入
 
+- LED 电源：KORAD KA 单路电源通过独立 USB 虚拟串口控制输出，`AppConfig.led_power` 配置端口、USB VID/PID、波特率与超时；默认按 `0416:5011` 自动匹配唯一设备。主 GUI 的 LED 按钮使用独立 worker/串口，启动与正常退出均发送 `OUT0` 并回读确认，只有 `STATUS?` 原始字节 bit 6 确认后显示 ON/OFF；通讯失败显示未知。仅开关输出，不设置电压、电流，不恢复上次 ON，也不与 MCU/DAQ 共享控制路径。
 - 相机：Hamamatsu ORCA-Fusion BT，通过 `DCAM-API` / `DCAM-SDK4` 控制。`FusionBtCameraAdapter` 已包含仿真模式和真实 SDK 绑定扩展点；真实 DLL/模块名、路径和函数签名通过 `sim_control/adapters.py` 集成。
 - SLM：Kopin / Forth Dimension Displays `QXGA-R11-STR`，通过 `R11CommLib` over WinUSB 厂商栈控制。`KopinSlmAdapter` 已包含仿真模式、Running Order 枚举/选择和真实 SDK 扩展点。
 - DAQ：当前 SIM9 采集只使用 NI USB-6423 输出同步 TTL，驱动 `slm_enable_line`、`slm_trigger_line`、`slm_finish_line`、`camera_trigger_line` 和各激光触发线。

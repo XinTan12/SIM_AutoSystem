@@ -1687,7 +1687,8 @@ class SimAcquisitionControllerTests(unittest.TestCase):
         self.assertIn("z_scan_running_order_selected", status_names)
         self.assertIn("z_scan_complete", status_names)
         self.assertIn("running_order_restored", status_names)
-        self.assertEqual(status_names[-1], "acquisition_complete")
+        self.assertLess(status_names.index("acquisition_complete"), status_names.index("z_position_report_saved"))
+        self.assertEqual(status_names[-1], "z_position_report_saved")
         self.assertEqual(len(ready_batches), 1)
         self.assertEqual(ready_batches[0].stack.shape, (9, 32, 32))
         self.assertEqual(ready_batches[0].metadata["running_order_name"], "561_3.5_2d_10ms")
@@ -1778,6 +1779,17 @@ class SimAcquisitionControllerTests(unittest.TestCase):
                 ready = []
                 failed = []
                 cancelled = []
+                stage_position_reads = []
+
+                def read_stage_position():
+                    stage_position_reads.append(0.0)
+                    return 0.0
+
+                stage = SimpleNamespace(
+                    is_connected=True,
+                    get_position_um=read_stage_position,
+                    get_z_ranges_um=lambda: (-5.0, 5.0),
+                )
                 worker.signal_acquisition_ready.connect(ready.append)
                 worker.signal_acquisition_failed.connect(lambda task_id, message: failed.append(message))
                 worker.signal_acquisition_cancelled.connect(
@@ -1794,11 +1806,7 @@ class SimAcquisitionControllerTests(unittest.TestCase):
                         apply_config=mock.Mock(return_value={}),
                     ),
                     "slm_adapter": slm,
-                    "stage_adapter": SimpleNamespace(
-                        is_connected=True,
-                        get_position_um=lambda: 0.0,
-                        get_z_ranges_um=lambda: (-5.0, 5.0),
-                    ),
+                    "stage_adapter": stage,
                     "z_scan_config": ZScanConfig(
                         enabled=True,
                         start_um=0.0,
@@ -1811,10 +1819,17 @@ class SimAcquisitionControllerTests(unittest.TestCase):
                     "prepare_running_order": True,
                 }
                 run_effect = scan_error if scan_error is not None else success_batch
-                with mock.patch("sim_control.controller.run_single_acquisition", side_effect=[run_effect]):
+                with mock.patch(
+                    "sim_control.controller.run_single_acquisition",
+                    side_effect=[run_effect],
+                ) as run_single:
                     worker.slot_start(payload)
 
                 self.assertEqual(slm.selected, [3, 7, 3])
+                self.assertEqual(stage_position_reads, [0.0])
+                if not cancel_after_zscan:
+                    self.assertEqual(run_single.call_args.kwargs["z_scan_plan"].anchor_z_um, 0.0)
+                    self.assertEqual(run_single.call_args.kwargs["z_scan_plan"].positions, (0.0, 0.1))
                 if name == "success":
                     self.assertEqual(len(ready), 1)
                     self.assertEqual(failed, [])
@@ -2043,6 +2058,16 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         injected_writer.shutdown.assert_called_once()
 
     def test_worker_z_stack_preflights_actual_roi_uses_only_formal_ro_and_dedicated_result(self):
+        for direction, positions in (
+            ("positive_z", (10.0, 10.5, 11.0)),
+            ("negative_z", (10.0, 9.5, 9.0)),
+            ("center", (9.5, 10.0, 10.5)),
+            ("center_down", (10.5, 10.0, 9.5)),
+        ):
+            with self.subTest(direction=direction):
+                self._assert_worker_z_stack_plan_and_result(direction, positions)
+
+    def _assert_worker_z_stack_plan_and_result(self, direction, positions):
         from sim_control.acquisition_core import ZStackAcquisitionResult
         from sim_control.controller import SimAcquisitionWorker
         from sim_control.models import CameraConfig, DaqLineConfig, PatternPreparationResult, SimTaskConfig, ZScanConfig
@@ -2079,27 +2104,30 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         )
         builder = mock.Mock()
         builder.build.return_value = SimpleNamespace(metadata={})
+        measured_positions = tuple(position + 0.1 for position in positions)
 
         def run_stack(**kwargs):
             self.assertTrue(writer.begin_job.called)
             self.assertTrue(builder.build.called)
             self.assertEqual(stage.move_z_um.call_count, 0)
             self.assertIs(kwargs["layer_sink"], writer)
+            self.assertEqual(kwargs["z_scan_plan"].anchor_z_um, 10.0)
+            self.assertEqual(kwargs["z_scan_plan"].positions, positions)
             kwargs["on_status"](
                 "z_stack_layer_accepted",
                 {
                     "parent_task_id": "stack-task",
                     "plane_index": 0,
                     "total_layers": 3,
-                    "requested_z_um": 10.0,
-                    "measured_z_um": 10.1,
+                    "requested_z_um": positions[0],
+                    "measured_z_um": measured_positions[0],
                     "layer_shape": [9, 4, 6],
                 },
             )
             return ZStackAcquisitionResult(
                 task_id="stack-task",
-                requested_z_um=(10.0, 10.5, 11.0),
-                measured_z_um=(10.1, 10.6, 11.1),
+                requested_z_um=positions,
+                measured_z_um=measured_positions,
                 completed_layers=3,
                 total_layers=3,
                 layer_shape=(9, 4, 6),
@@ -2122,6 +2150,7 @@ class ZStackControllerWorkerTests(unittest.TestCase):
                         enabled=True,
                         select_focus_plane=False,
                         start_um=None,
+                        direction=direction,
                         step_um=0.5,
                         num_steps=2,
                     ),
@@ -2148,12 +2177,32 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         self.assertEqual(summaries, [])
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].output_paths, ("stack.tif",))
-        self.assertEqual(results[0].measured_z_um, (10.1, 10.6, 11.1))
+        self.assertEqual(results[0].requested_z_um, positions)
+        self.assertEqual(results[0].measured_z_um, measured_positions)
         self.assertEqual(progress[0]["plane_index"], 0)
+        self.assertEqual(stage.get_position_um.call_count, 1)
         camera.disarm.assert_called()
         daq.set_all_low.assert_called()
 
     def test_worker_z_stack_range_preflight_fails_before_move_capture_or_writer_begin(self):
+        self._assert_worker_z_stack_range_preflight_failure(
+            direction="positive_z", anchor=0.0, limits=(0.0, 0.5), num_steps=1,
+            requested_positions=(0.0, 1.0),
+        )
+        for direction, positions in (
+            ("center", (9.0, 10.0, 11.0)),
+            ("center_down", (11.0, 10.0, 9.0)),
+        ):
+            for limits in ((9.0, 10.5), (9.5, 11.0)):
+                with self.subTest(direction=direction, limits=limits):
+                    self._assert_worker_z_stack_range_preflight_failure(
+                        direction=direction, anchor=10.0, limits=limits, num_steps=2,
+                        requested_positions=positions,
+                    )
+
+    def _assert_worker_z_stack_range_preflight_failure(
+        self, *, direction, anchor, limits, num_steps, requested_positions
+    ):
         from sim_control.controller import SimAcquisitionWorker
         from sim_control.models import DaqLineConfig, PatternPreparationResult, SimTaskConfig, ZScanConfig
         import sim_control.controller as controller_module
@@ -2164,8 +2213,8 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         worker.signal_z_stack_result_ready.connect(results.append)
         worker.signal_acquisition_failed.connect(lambda task_id, message: failures.append(message))
         stage = self._stage()
-        stage.get_position_um.return_value = 0.0
-        stage.get_z_ranges_um.return_value = (0.0, 0.5)
+        stage.get_position_um.return_value = anchor
+        stage.get_z_ranges_um.return_value = limits
         camera = mock.Mock()
         camera.apply_config.return_value = {}
         daq = mock.Mock()
@@ -2187,8 +2236,9 @@ class ZStackControllerWorkerTests(unittest.TestCase):
                     "z_scan_config": ZScanConfig(
                         enabled=True,
                         select_focus_plane=False,
+                        direction=direction,
                         step_um=1.0,
-                        num_steps=1,
+                        num_steps=num_steps,
                     ),
                     "z_scan_enabled": True,
                     "prepare_running_order": True,
@@ -2205,7 +2255,12 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         daq.play_waveform.assert_not_called()
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].status, "failed")
-        self.assertEqual(results[0].requested_z_um, (0.0, 1.0))
+        self.assertEqual(results[0].requested_z_um, requested_positions)
+        self.assertTrue(results[0].return_outcome.requested)
+        self.assertFalse(results[0].return_outcome.attempted)
+        self.assertEqual(results[0].return_outcome.target_z_um, anchor)
+        self.assertEqual(results[0].return_outcome.final_z_um, anchor)
+        self.assertEqual(stage.get_position_um.call_count, 1)
         self.assertEqual(len(failures), 1)
 
     def test_worker_z_stack_writer_terminal_failure_never_reports_success(self):

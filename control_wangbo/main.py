@@ -7,7 +7,7 @@ import copy
 import html
 import sys
 from PyQt5.QtCore import QEvent, QMetaObject, QObject, QRegExp, QThread, Qt, pyqtSlot,pyqtSignal,QTimer
-from PyQt5.QtGui import QFont, QFontMetrics, QImage, QPixmap, QRegExpValidator
+from PyQt5.QtGui import QFont, QFontMetrics, QImage, QPixmap, QRegExpValidator, QTextLayout, QTextOption
 import PyQt5.QtWidgets as qw
 import CellSorting_ui
 from PyQt5.QtSerialPort import QSerialPortInfo
@@ -19,6 +19,7 @@ import cv2
 import math
 import json
 import logging
+from dataclasses import asdict
 from datetime import datetime
 import os
 import time
@@ -44,7 +45,8 @@ from sim_control.config_store import (
     save_app_config,
 )
 from sim_control.controller import SimAcquisitionController, immediate_live_wavelength_matches
-from sim_control.daq_testing import DaqTestRunner, _PulseTestWorker, build_daq_test_target_items
+from sim_control.led_power_controller import LedPowerController
+from sim_control.daq_testing import TEST_CAPTURE_ROOT, DaqTestRunner, _PulseTestWorker, build_daq_test_target_items
 from sim_control.gui import (
     create_camera_adapter_for_backend,
     create_daq_adapter_for_backend,
@@ -56,14 +58,19 @@ from sim_control.models import (
     RED_LASER_CHOICES,
     SUPPORTED_LASERS,
     SimTaskConfig,
+    Z_SCAN_CENTER_DIRECTIONS,
+    Z_SCAN_DIRECTIONS,
     Z_SCAN_EXPOSURE_PRESETS_MS,
+    new_task_id,
     supported_lasers_for,
 )
 from sim_control.pipeline import RawStackSaveWorker, ReconstructionWorker, _safe_filename_token
 from sim_control.preview import SimPreviewController
 from sim_control.preview_contrast import AutoContrastState, fast_preview_uint16_to_uint8
 from sim_control.summary import build_sim_settings_summary
-from sim_control.z_scan_core import ZScanCancelled, run_z_scan_autofocus, run_z_scan_stage_only
+from sim_control.z_scan_stability_test import run_z_scan_stability_test
+from sim_control.z_stability import test_z_position_check_settings
+from sim_control.z_stability_test_io import ZStabilityTestWriter
 from sim_control.z_scan_timing_history import DEFAULT_Z_SCAN_TIMING_HISTORY_PATH, load_z_scan_timing_records
 from sim_control.sim_camera_presets import (
     DEFAULT_SIM_CAMERA_SIZE,
@@ -96,6 +103,34 @@ SIM_RUNTIME_LED_GRAY_STYLE = (
 SIM_RAW_STACK_DEFAULT_FOLDER = PROJECT_ROOT / "data" / "sim_9frames"
 SIM_RAW_STACK_DEFAULT_PREFIX = "SIM9_"
 SIM_RAW_STACK_NUMBER_WIDTH = 4
+
+
+def _two_line_save_preview_text(text, font, width, paint_device):
+    """Wrap using the label's actual font metrics, eliding only the second line."""
+    if width <= 0:
+        return text
+    layout = QTextLayout(text, font, paint_device)
+    option = QTextOption()
+    option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+    layout.setTextOption(option)
+    layout.beginLayout()
+    lines = []
+    try:
+        for _ in range(3):
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(width)
+            lines.append((line.textStart(), line.textLength()))
+    finally:
+        layout.endLayout()
+    if len(lines) <= 2:
+        return text
+    first_start, first_length = lines[0]
+    second_start = lines[1][0]
+    metrics = QFontMetrics(font, paint_device)
+    second = metrics.elidedText(text[second_start:], Qt.ElideMiddle, width)
+    return text[first_start:first_start + first_length].rstrip() + "\n" + second
 
 
 # 旧 CellSorting UI 是固定尺寸生成界面，这里外包一层滚动区以适配较小显示器。
@@ -151,6 +186,57 @@ def classify_sim_z_scan_acquisition(z_scan_config, *, raw_only):
     return "z_stack" if bool(raw_only) else "blocked_z_stack"
 
 
+def _zscan_return_outcome_payload(source):
+    """Normalize a return outcome from a result attribute or acquisition metadata."""
+    if source is None:
+        return {}
+    if isinstance(source, dict):
+        outcome = source.get("return_outcome")
+        metadata = source.get("metadata", source)
+    else:
+        outcome = getattr(source, "return_outcome", None)
+        metadata = getattr(source, "metadata", None)
+    if outcome is None and isinstance(metadata, dict):
+        z_scan_metadata = metadata.get("z_scan", {})
+        if isinstance(z_scan_metadata, dict):
+            outcome = z_scan_metadata.get("return_outcome")
+        if outcome is None:
+            outcome = metadata.get("return_outcome")
+    if outcome is None:
+        return {}
+
+    def read(name, default=None):
+        if isinstance(outcome, dict):
+            return outcome.get(name, default)
+        return getattr(outcome, name, default)
+
+    return {
+        "requested": bool(read("requested", False)),
+        "attempted": bool(read("attempted", False)),
+        "succeeded": bool(read("succeeded", False)),
+        "target_z_um": read("target_z_um"),
+        "final_z_um": read("final_z_um"),
+        "error": str(read("error", "") or ""),
+    }
+
+
+def _zscan_return_message(source):
+    """Build a concise user-facing return summary without changing scan status."""
+    outcome = _zscan_return_outcome_payload(source)
+    if not outcome or not outcome["requested"]:
+        return ""
+    if outcome["succeeded"]:
+        final_z_um = outcome.get("final_z_um")
+        try:
+            return f"Returned to initial Z ({float(final_z_um):.2f} um)."
+        except (TypeError, ValueError):
+            return "Returned to initial Z."
+    if outcome["attempted"]:
+        error = outcome.get("error")
+        return f"Return failed: {error}." if error else "Return failed."
+    return "Return was requested but not attempted."
+
+
 def merge_legacy_sim_control_payload(base_config, legacy_payload):
     """把旧配置文件中的 SIM 片段合并到当前默认配置，同时保留当前配置路径。"""
     merged = clone_sim_app_config(base_config)
@@ -168,6 +254,7 @@ def merge_legacy_sim_control_payload(base_config, legacy_payload):
     merged.selected_laser_nm = legacy_config.selected_laser_nm
     # 机器红光身份必须随配置一起合并，否则加载 647 机器配置会回落默认 638。
     merged.red_laser_nm = legacy_config.red_laser_nm
+    # LED 串口与 backend 一样属于本机连接参数，旧实验配置不覆盖它。
     merged.config_path = base_config.config_path
     return merged
 
@@ -489,12 +576,94 @@ class MainWindow(qw.QWidget):
         self.refresh_sim_settings_summary()
         self.refresh_sim_camera_devices()
         self.refresh_sim_slm_devices()
-        
+        self.setup_led_power_control()
+
+    def setup_led_power_control(self):
+        """只接线静态按钮；串口创建、查询和关闭由独立 worker 完成。"""
+        if getattr(self, "led_power_controller", None) is not None:
+            return
+        self._led_close_pending = False
+        controller = LedPowerController(
+            self.sim_app_config.led_power, self.sim_app_config.backend, self,
+        )
+        self.led_power_controller = controller
+        self.ui.btn_led_power.setEnabled(False)
+        self.ui.btn_led_power.setToolTip("正在连接 LED 电源并确认关闭。")
+        self.ui.btn_led_power.clicked.connect(lambda _checked=False: controller.toggle())
+        controller.state_changed.connect(self._on_led_power_state_changed)
+        controller.busy_changed.connect(self._on_led_power_busy_changed)
+        controller.error.connect(self._on_led_power_error)
+        controller.shutdown_finished.connect(self._on_led_power_shutdown_finished)
+        QTimer.singleShot(0, controller.initialize)
+
+    def _on_led_power_state_changed(self, enabled):
+        self.ui.btn_led_power.setText(
+            "LED：未知" if enabled is None else ("LED：ON" if enabled else "LED：OFF")
+        )
+        self.ui.btn_led_power.setToolTip(
+            "电源输出状态未确认；点击重新连接并关闭输出。" if enabled is None
+            else "已确认电源输出状态；点击切换 LED，电压和电流设定保持不变。"
+        )
+
+    def _on_led_power_busy_changed(self, busy):
+        controller = self.led_power_controller
+        self.ui.btn_led_power.setEnabled(not (busy or controller.is_closing))
+
+    def _on_led_power_error(self, message):
+        logger.error("%s", message)
+        self.ui.btn_led_power.setToolTip(message)
+        qw.QMessageBox.warning(self, "LED 电源", message)
+
+    def _on_led_power_shutdown_finished(self):
+        if getattr(self, "_led_close_pending", False):
+            QTimer.singleShot(0, self.close)
+
     # 关闭界面
     def closeEvent(self, event):
         """
         重写关闭事件，清理资源
         """
+        # LED 关灯与采集取消并行开始；所有关闭重试共用一次 shutdown，不能排入新的 ON。
+        led = getattr(self, "led_power_controller", None)
+        if led is not None and not led.is_shutdown:
+            self._led_close_pending = True
+            self.ui.btn_led_power.setEnabled(False)
+            led.shutdown()
+        # Let the position test finish cancellation, Return and report flushing
+        # before controller shutdown can disconnect its shared stage adapter.
+        if getattr(self, "_zscan_move_thread", None) is not None:
+            self._zscan_close_pending = True
+            stop_event = getattr(self, "_zscan_move_stop_event", None)
+            if stop_event is not None:
+                stop_event.set()
+            self.ui.btn_main_zscan_run.setEnabled(False)
+            self.ui.lbl_main_zscan_status.setText("Cancelling Z test and saving before closing...")
+            event.ignore()
+            return
+        controller = getattr(self, "sim_acquisition_controller", None)
+        stage = getattr(controller, "stage_adapter", None)
+        if bool(getattr(controller, "is_busy", False)) or bool(
+            getattr(stage, "position_session_active", False)
+        ):
+            # Do not join a live SDK call on the GUI thread. The worker's terminal
+            # event follows reader shutdown, Return and position-report flushing.
+            if not getattr(self, "_sim_formal_close_pending", False):
+                self._sim_formal_close_pending = True
+                self.sim_resume_preview_after_acquisition = False
+                self.sim_preview_requested = False
+                self.sim_preview_restart_requested = False
+                restart_timer = getattr(self, "sim_preview_restart_timer", None)
+                if restart_timer is not None:
+                    restart_timer.stop()
+                if controller is not None:
+                    controller.stop()
+            label = getattr(self.ui, "lbl_main_zscan_status", None)
+            if label is not None:
+                label.setText("Cancelling acquisition, Return and saving before closing...")
+            QTimer.singleShot(50, self.close)
+            event.ignore()
+            return
+        self._sim_formal_close_pending = False
         # 关找样品激光要 best-effort 且尽量靠前：绝不能依赖后续保存配置成功，否则保存异常
         # 会让激光线停在高电平。stop_immediate_live_mode 在未激活时安全 no-op。
         try:
@@ -502,6 +671,9 @@ class MainWindow(qw.QWidget):
             self.stop_immediate_live_mode(reset_dropdown=False)
         except Exception as e:
             print(f"stop_immediate_live_mode on close failed: {str(e)}")
+        if led is not None and not led.is_shutdown:
+            event.ignore()
+            return
         # 自动保存当前配置
         self.persist_sim_app_config_from_ui()
         self.save_current_settings_to_default()  # 新增
@@ -1323,7 +1495,8 @@ class MainWindow(qw.QWidget):
 
     def update_sim_camera_action_buttons(self):
         has_devices = bool(self.sim_available_cameras)
-        connect_enabled = (self.sim_camera_connected or has_devices) and not self.sim_acquisition_in_progress
+        busy = self.sim_acquisition_in_progress or getattr(self, "_zscan_move_in_progress", False)
+        connect_enabled = (self.sim_camera_connected or has_devices) and not busy
         live_button_active = bool(
             getattr(self, "sim_preview_requested", False)
             or self.sim_preview_active
@@ -1336,14 +1509,14 @@ class MainWindow(qw.QWidget):
         self.ui.btn_sCMOS_connection.setStyleSheet(
             "background-color: #4EEE94" if self.sim_camera_connected else "background-color: #E1E1E1"
         )
-        self.ui.btn_sCMOS_live.setEnabled(self.sim_camera_connected and not self.sim_acquisition_in_progress)
+        self.ui.btn_sCMOS_live.setEnabled(self.sim_camera_connected and not busy)
         self.ui.btn_sCMOS_live.setText("Abort" if live_button_active else "Live")
         self.ui.btn_sCMOS_live.setStyleSheet(
             "background-color: #4EEE94" if live_button_active else "background-color: #E1E1E1"
         )
-        self.ui.btn_sCMOS_refresh.setEnabled((not self.sim_camera_connected) and not self.sim_acquisition_in_progress)
+        self.ui.btn_sCMOS_refresh.setEnabled((not self.sim_camera_connected) and not busy)
         self.ui.cmb_sCMOS_camera.setEnabled(
-            (not self.sim_camera_connected) and has_devices and not self.sim_acquisition_in_progress
+            (not self.sim_camera_connected) and has_devices and not busy
         )
         update_slm = getattr(self, "update_sim_slm_controls", None)
         if callable(update_slm):
@@ -1461,7 +1634,10 @@ class MainWindow(qw.QWidget):
         if not hasattr(self.ui, "btn_SLM_connection"):
             return
         has_devices = bool(getattr(self, "sim_available_slms", []))
-        busy = bool(getattr(self, "sim_acquisition_in_progress", False))
+        busy = bool(
+            getattr(self, "sim_acquisition_in_progress", False)
+            or getattr(self, "_zscan_move_in_progress", False)
+        )
         self.ui.cmb_SLM_device.setEnabled((not self.sim_slm_connected) and has_devices and not busy)
         self.ui.btn_SLM_refresh.setEnabled((not self.sim_slm_connected) and not busy)
         self.ui.btn_SLM_connection.setEnabled((self.sim_slm_connected or has_devices) and not busy)
@@ -1473,6 +1649,8 @@ class MainWindow(qw.QWidget):
             immediate_combo.setEnabled(self.sim_slm_connected and not busy and not stopping)
 
     def toggle_sim_slm_connection(self):
+        if getattr(self, "_zscan_move_in_progress", False):
+            return
         self.ensure_sim_runtime()
         if self.sim_slm_connected:
             # 断开前先关找样品激光（best-effort，尽早），再清缓存的 immediate 列表。
@@ -1655,6 +1833,8 @@ class MainWindow(qw.QWidget):
 
     def on_immediate_ro_changed(self, _index=None):
         """immediate-RO 下拉变更：选 RO → 确保有效预览后开激光；选「(none)」→ 关激光。"""
+        if getattr(self, "_zscan_move_in_progress", False):
+            return
         combo = getattr(self.ui, "cmb_SLM_immediateRO", None)
         if combo is None:
             return
@@ -1694,6 +1874,8 @@ class MainWindow(qw.QWidget):
 
     def _activate_immediate_now(self, ro_index, wavelength):
         """已确认预览后真正激活 immediate RO + 拉高激光；失败则关激光并复位下拉。"""
+        if getattr(self, "_zscan_move_in_progress", False):
+            return
         try:
             self.sim_acquisition_controller.activate_immediate_running_order(int(ro_index), int(wavelength))
         except Exception as e:
@@ -2138,6 +2320,9 @@ class MainWindow(qw.QWidget):
         prefix_edit = getattr(self.ui, "edit_main_savePath_prefix", None)
         if prefix_edit is not None:
             prefix_edit.setValidator(QRegExpValidator(QRegExp("[A-Za-z0-9_.-]+"), prefix_edit))
+        preview_label = getattr(self.ui, "lbl_main_savePath_preview", None)
+        if preview_label is not None:
+            preview_label.installEventFilter(self)
         self._set_sim_save_path_controls(
             folder=str(SIM_RAW_STACK_DEFAULT_FOLDER),
             prefix=SIM_RAW_STACK_DEFAULT_PREFIX,
@@ -2250,7 +2435,12 @@ class MainWindow(qw.QWidget):
             raise ValueError(f"Unsupported Z-Scan series kind: {kind!r}")
         config = app_config if app_config is not None else self.sim_app_config
         z_scan = config.z_scan
-        direction_token = "P" if str(z_scan.direction) == "positive_z" else "N"
+        direction_token = {
+            "positive_z": "P",
+            "negative_z": "N",
+            "center": "C",
+            "center_down": "CD",
+        }.get(str(z_scan.direction), "P")
         step_nm = int(round(float(z_scan.step_um) * 1000.0))
         layers = int(z_scan.num_steps) + 1
         exposure_us = (
@@ -2286,6 +2476,18 @@ class MainWindow(qw.QWidget):
             raise ValueError(f"Invalid SIM raw stack filename: {filename}")
         return Path(folder) / filename
 
+    def _sim_raw_output_path_for_spec(self, save_spec, app_config):
+        """Reserve the final SIM9 filename before any Z-enabled hardware work."""
+        filename = self._sim_save_filename_for_number(
+            save_spec.get("number", 1),
+            prefix=save_spec.get("prefix"),
+            wavelength_nm=int(app_config.selected_laser_nm),
+            exposure_us=int(app_config.camera.exposure_us),
+            roi_width=int(app_config.camera.roi_width),
+            roi_height=int(app_config.camera.roi_height),
+        )
+        return Path(self._normal_sim_save_folder(save_spec.get("folder"))) / filename
+
     def _set_sim_save_path_controls(self, folder=None, prefix=None, start_number=None, next_number=None):
         folder_edit = getattr(self.ui, "edit_main_savePath_folder", None)
         prefix_edit = getattr(self.ui, "edit_main_savePath_prefix", None)
@@ -2319,14 +2521,28 @@ class MainWindow(qw.QWidget):
 
     def _refresh_sim_save_path_preview(self, *_args):
         label = getattr(self.ui, "lbl_main_savePath_preview", None)
-        if label is None:
+        if label is None or getattr(self, "_sim_save_preview_refreshing", False):
             return
-        filename = self._sim_save_filename_for_number(getattr(self, "sim_save_next_number", 1))
-        label.setText(f"Next: {filename}")
+        # Changing the two-line height may synchronously trigger another Resize.
+        self._sim_save_preview_refreshing = True
         try:
-            label.setToolTip(str(self._current_sim_raw_save_path()))
-        except Exception:
-            label.setToolTip("")
+            metrics = label.fontMetrics()
+            height = 2 * max(metrics.height(), metrics.lineSpacing()) + 2 * label.margin()
+            if label.minimumHeight() != height or label.maximumHeight() != height:
+                label.setFixedHeight(height)
+            filename = self._sim_save_filename_for_number(getattr(self, "sim_save_next_number", 1))
+            text = _two_line_save_preview_text(
+                f"Next: {filename}", label.font(),
+                label.contentsRect().width() - 2 * label.margin(), label,
+            )
+            if label.text() != text:
+                label.setText(text)
+            try:
+                label.setToolTip(str(self._current_sim_raw_save_path()))
+            except Exception:
+                label.setToolTip("")
+        finally:
+            self._sim_save_preview_refreshing = False
 
     def _normalize_main_save_path_prefix(self):
         edit = getattr(self.ui, "edit_main_savePath_prefix", None)
@@ -2406,14 +2622,20 @@ class MainWindow(qw.QWidget):
         label = getattr(self.ui, "lbl_z_position_value", None)
         if label is None:
             return
-        # 采集期间 / 手动 Z-Scan 运行期间跳过定时器轮询，避免 GUI 线程与后台 worker 并发访问
-        # Ti2 SDK；运行结束等明确时机用 force=True 主动刷新（adapter 内已有锁串行化）。
+        controller = getattr(self, "sim_acquisition_controller", None)
+        stage = getattr(controller, "stage_adapter", None)
+        # A forced refresh must also yield to the active position reader. In
+        # particular, focus completion precedes the final best-plane SIM9.
         if (
             getattr(self, "sim_acquisition_in_progress", False)
             or getattr(self, "_zscan_move_in_progress", False)
-        ) and not force:
+            or bool(getattr(controller, "is_busy", False))
+            or bool(getattr(stage, "position_session_active", False))
+        ):
+            MainWindow._update_sim_cached_stage_position(
+                self, getattr(stage, "latest_position_um", None)
+            )
             return
-        controller = getattr(self, "sim_acquisition_controller", None)
         if controller is None:
             label.setText("-- um")
             return
@@ -2424,15 +2646,30 @@ class MainWindow(qw.QWidget):
             logger.debug("SIM stage position poll failed.", exc_info=True)
             label.setText("-- um")
 
+    def _update_sim_cached_stage_position(self, position_um):
+        """Display a worker/adapter snapshot without starting a hardware query."""
+        if position_um is None:
+            position_um = getattr(self, "_sim_cached_z_um", None)
+        try:
+            position_um = float(position_um)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(position_um):
+            return
+        self._sim_cached_z_um = position_um
+        label = getattr(getattr(self, "ui", None), "lbl_z_position_value", None)
+        if label is not None:
+            label.setText(f"{position_um:.2f} um")
+
     # ---- Z-Scan 模块（主 GUI 一级界面，位于 SLM 与 SIM Runtime 之间） ----
     def setup_sim_zscan_module(self):
         """为静态定义的主 GUI Z-Scan 模块填充下拉项并接线。
 
         控件（``*_main_zscan_*`` 前缀）已由 CellSorting_ui 在 SLM 组与 SIM Runtime 组之间
-        静态定义：方向下拉、步进(nm)、总层数、曝光预设下拉、是否开启 Z-Scan 开关、选择焦面开关、
-        测试按钮、状态标签。本方法仅运行时填充带 itemData 的下拉项、
-        从配置初始化并接信号。测试按钮：选择焦面 OFF → 仅移动位移台；ON → 完整 Z-Scan 自动对焦。
-        是否开启开关写入 ``z_scan.enabled``，决定主 GUI「SIM9帧采集」是否先做对焦再采 9 帧。
+        静态定义：方向下拉、步进(nm)、Layers、曝光预设下拉、是否开启 Z-Scan 开关、返程开关、
+        选择焦面开关、测试按钮、状态标签。本方法仅运行时填充带 itemData 的下拉项、
+        从配置初始化并接信号。测试按钮始终逐层检查 SDK Z 位置回读，到位即继续，不拍图。
+        Enable / Select Focus Plane 仅决定正式采集的三态分派，不改变测试按钮行为。
         """
         group = getattr(self.ui, "grp_zscan", None)
         if group is None:
@@ -2449,8 +2686,10 @@ class MainWindow(qw.QWidget):
         # 填充下拉项（带 itemData，无法在 .ui 静态表达）；blockSignals+clear 防重复填充。
         self.ui.cmb_main_zscan_direction.blockSignals(True)
         self.ui.cmb_main_zscan_direction.clear()
-        self.ui.cmb_main_zscan_direction.addItem("+Z", "positive_z")
-        self.ui.cmb_main_zscan_direction.addItem("-Z", "negative_z")
+        self.ui.cmb_main_zscan_direction.addItem("Up", "positive_z")
+        self.ui.cmb_main_zscan_direction.addItem("Down", "negative_z")
+        self.ui.cmb_main_zscan_direction.addItem("Center(Up)", "center")
+        self.ui.cmb_main_zscan_direction.addItem("Center(Down)", "center_down")
         self.ui.cmb_main_zscan_direction.blockSignals(False)
         self.ui.cmb_main_zscan_exposure.blockSignals(True)
         self.ui.cmb_main_zscan_exposure.clear()
@@ -2459,11 +2698,12 @@ class MainWindow(qw.QWidget):
         self.ui.cmb_main_zscan_exposure.blockSignals(False)
 
         self._init_zscan_module_from_config()
-        self.ui.cmb_main_zscan_direction.currentIndexChanged.connect(self.on_main_zscan_setting_changed)
+        self.ui.cmb_main_zscan_direction.currentIndexChanged.connect(self.on_main_zscan_direction_changed)
         self.ui.spb_main_zscan_step_nm.valueChanged.connect(self.on_main_zscan_setting_changed)
         self.ui.spb_main_zscan_num_steps.valueChanged.connect(self.on_main_zscan_setting_changed)
         self.ui.cmb_main_zscan_exposure.currentIndexChanged.connect(self.on_main_zscan_setting_changed)
         self.ui.chk_main_zscan_enabled.toggled.connect(self.on_main_zscan_setting_changed)
+        self.ui.chk_main_zscan_return.toggled.connect(self.on_main_zscan_setting_changed)
         self.ui.chk_main_zscan_capture.toggled.connect(self.on_main_zscan_setting_changed)
         self.ui.btn_main_zscan_run.clicked.connect(lambda _checked=False: self.on_main_zscan_run_clicked())
         self.signal_zscan_status.connect(self._on_zscan_status)
@@ -2474,7 +2714,8 @@ class MainWindow(qw.QWidget):
         """从 ``self.sim_app_config.z_scan`` 填充 Z-Scan 模块控件（blockSignals 防回环）。
 
         start_um / focus_metric 主 GUI 不暴露；start_um=None 表示以运行时当前 Z 为起点。
-        UI 显示总层数，因此从内部移动次数 ``num_steps`` 加一后回填。
+        Up/Down 的 UI 显示总层数（``num_steps + 1``）；两种 Center 的 UI 显示焦面
+        单侧层数 N（内部 ``num_steps == 2N``，实际采集 ``2N + 1`` 层）。
         """
         if not hasattr(self.ui, "chk_main_zscan_enabled"):
             return
@@ -2485,6 +2726,7 @@ class MainWindow(qw.QWidget):
             self.ui.spb_main_zscan_num_steps,
             self.ui.cmb_main_zscan_exposure,
             self.ui.chk_main_zscan_enabled,
+            self.ui.chk_main_zscan_return,
             self.ui.chk_main_zscan_capture,
         )
         previous_signal_states = tuple(widget.blockSignals(True) for widget in widgets)
@@ -2492,30 +2734,53 @@ class MainWindow(qw.QWidget):
             dir_index = self.ui.cmb_main_zscan_direction.findData(str(cfg.direction))
             self.ui.cmb_main_zscan_direction.setCurrentIndex(dir_index if dir_index >= 0 else 0)
             self.ui.spb_main_zscan_step_nm.setValue(float(cfg.step_um) * 1000.0)
-            self.ui.spb_main_zscan_num_steps.setValue(int(cfg.num_steps) + 1)
+            direction = self.ui.cmb_main_zscan_direction.currentData()
+            if direction in Z_SCAN_CENTER_DIRECTIONS:
+                self.ui.spb_main_zscan_num_steps.setRange(1, 500)
+                self.ui.spb_main_zscan_num_steps.setValue(max(1, int(cfg.num_steps) // 2))
+            else:
+                self.ui.spb_main_zscan_num_steps.setRange(2, 1001)
+                self.ui.spb_main_zscan_num_steps.setValue(int(cfg.num_steps) + 1)
             exp_index = self.ui.cmb_main_zscan_exposure.findData(int(cfg.exposure_preset_ms))
             self.ui.cmb_main_zscan_exposure.setCurrentIndex(exp_index if exp_index >= 0 else 0)
             self.ui.chk_main_zscan_enabled.setChecked(bool(cfg.enabled))
+            self.ui.chk_main_zscan_return.setChecked(bool(cfg.return_to_initial_z))
             self.ui.chk_main_zscan_capture.setChecked(bool(cfg.select_focus_plane))
         finally:
             for widget, was_blocked in zip(widgets, previous_signal_states):
                 widget.blockSignals(was_blocked)
 
     def _persist_main_zscan_config_from_ui(self):
-        """把 Z-Scan 控件统一写回配置；UI 总层数换算为内部移动次数。"""
+        """把 Z-Scan 控件统一写回配置，并换算各方向的 Layers 语义。"""
         if not hasattr(self.ui, "chk_main_zscan_enabled"):
             return
         cfg = self.sim_app_config.z_scan
         direction = self.ui.cmb_main_zscan_direction.currentData()
-        cfg.direction = str(direction) if direction in ("positive_z", "negative_z") else "positive_z"
+        cfg.direction = str(direction) if direction in Z_SCAN_DIRECTIONS else "positive_z"
         cfg.step_um = float(self.ui.spb_main_zscan_step_nm.value()) / 1000.0
-        cfg.num_steps = max(1, int(self.ui.spb_main_zscan_num_steps.value()) - 1)
+        layers = int(self.ui.spb_main_zscan_num_steps.value())
+        cfg.num_steps = 2 * layers if cfg.direction in Z_SCAN_CENTER_DIRECTIONS else layers - 1
         cfg.start_um = None
         exposure = self.ui.cmb_main_zscan_exposure.currentData()
         if exposure is not None:
             cfg.exposure_preset_ms = int(exposure)
         cfg.enabled = bool(self.ui.chk_main_zscan_enabled.isChecked())
+        cfg.return_to_initial_z = bool(self.ui.chk_main_zscan_return.isChecked())
         cfg.select_focus_plane = bool(self.ui.chk_main_zscan_capture.isChecked())
+
+    def on_main_zscan_direction_changed(self, *_):
+        """切换方向时先更新 Layers 的范围，再按新方向持久化当前有效值。"""
+        layers = self.ui.spb_main_zscan_num_steps
+        direction = self.ui.cmb_main_zscan_direction.currentData()
+        was_blocked = layers.blockSignals(True)
+        try:
+            if direction in Z_SCAN_CENTER_DIRECTIONS:
+                layers.setRange(1, 500)
+            else:
+                layers.setRange(2, 1001)
+        finally:
+            layers.blockSignals(was_blocked)
+        self.on_main_zscan_setting_changed()
 
     def on_main_zscan_setting_changed(self, *_):
         """Z-Scan 模块控件改值 → 写回 z_scan 配置 + 落盘 + 同步 controller + 刷新摘要。"""
@@ -2541,6 +2806,7 @@ class MainWindow(qw.QWidget):
             "spb_main_zscan_num_steps",
             "cmb_main_zscan_exposure",
             "chk_main_zscan_enabled",
+            "chk_main_zscan_return",
             "chk_main_zscan_capture",
         ):
             widget = getattr(self.ui, name, None)
@@ -2555,44 +2821,79 @@ class MainWindow(qw.QWidget):
             run_button.setEnabled(bool(enabled))
 
     def _run_zscan_blocking(
-        self, capture, stage_adapter, z_scan_config, stop_event, on_status,
-        daq_config=None, camera_config=None, timing=None, selected_laser_nm=None,
+        self, stage_adapter, z_scan_config, stop_event, on_status,
+        *, output_dir, task_id, simulation_mode,
     ):
-        """后台线程内执行 Z-Scan：选择焦面 ON → 完整自动对焦；OFF → 仅移动位移台。
-
-        无 Qt 依赖（不碰控件），便于单元测试直接调用、验证分派与入参；越界预检 / 相机/SLM
-        前置检查 / 移到最佳焦面均在 z_scan_core 的两个函数内完成。daq/camera/timing 由调用方
-        在 GUI 线程预快照传入（避免运行中被改的竞态）；未传时回退实时配置（供单测直接调用）。
-        """
-        if capture:
-            controller = self.sim_acquisition_controller
-            return run_z_scan_autofocus(
+        """Run the stage test and its writer without reading GUI state in a worker."""
+        requested_stability = asdict(z_scan_config.stability)
+        z_scan_config = copy.deepcopy(z_scan_config)
+        effective_position_check = asdict(test_z_position_check_settings())
+        writer = ZStabilityTestWriter(
+            output_dir,
+            {
+                "task_id": task_id,
+                "z_scan": asdict(z_scan_config),
+                "requested_stability": requested_stability,
+                "effective_position_check": effective_position_check,
+                "simulation_mode": bool(simulation_mode),
+                "measurement_source": "simulated Z readback" if simulation_mode else "SDK Z position readback",
+                "created_at": datetime.now().astimezone().isoformat(),
+            },
+        )
+        # Failure to create a fresh report directory must block all motion.
+        writer.start()
+        try:
+            result = run_z_scan_stability_test(
                 stage_adapter=stage_adapter,
-                camera_adapter=controller.camera_adapter,
-                slm_adapter=controller.slm_adapter,
-                daq_adapter=controller.daq_adapter,
-                daq_config=daq_config if daq_config is not None else self.sim_app_config.daq,
-                camera_config=camera_config if camera_config is not None else self.sim_app_config.camera,
-                timing=timing if timing is not None else self.sim_app_config.timing,
                 z_scan_config=z_scan_config,
-                laser_wavelength_nm=(
-                    int(selected_laser_nm)
-                    if selected_laser_nm is not None
-                    else int(self.sim_app_config.selected_laser_nm)
-                ),
                 stop_event=stop_event,
                 on_status=on_status,
-                keep_captured_stack=False,
+                on_record=writer.submit_record,
+                check_health=writer.check_health,
+                task_id=task_id,
             )
-        return run_z_scan_stage_only(
-            stage_adapter=stage_adapter,
-            z_scan_config=z_scan_config,
-            stop_event=stop_event,
-            on_status=on_status,
+            payload = result.as_dict()
+            # Keep formal acquisition settings separate from the fixed test gate.
+            payload["requested_stability"] = requested_stability
+            payload["effective_position_check"] = effective_position_check
+        except Exception as exc:
+            # Preflight/validation errors still receive a terminal report.
+            payload = {"task_id": task_id, "status": "failed", "error": str(exc)}
+        try:
+            payload["report"] = writer.finish(payload)
+        except Exception as exc:
+            payload["report"] = {
+                "output_dir": str(output_dir), "save_status": "failed", "error": str(exc),
+            }
+        return payload
+
+    def _set_zscan_test_interlocks(self, running):
+        """Keep other hardware controls idle while the stage test owns Z."""
+        names = (
+            "btn_main_daq_test", "btn_main_daq_refresh", "cmb_main_daq_test_target",
+            "cmb_main_daq_device", "btn_sCMOS_connection", "btn_sCMOS_live",
+            "btn_sCMOS_refresh", "cmb_sCMOS_camera", "btn_SLM_connection",
+            "btn_SLM_refresh", "cmb_SLM_device", "cmb_SLM_immediateRO",
         )
+        if running:
+            self._zscan_previous_control_states = {}
+            for name in names:
+                widget = getattr(self.ui, name, None)
+                if widget is not None:
+                    self._zscan_previous_control_states[name] = widget.isEnabled()
+                    widget.setEnabled(False)
+        else:
+            for name, enabled in getattr(self, "_zscan_previous_control_states", {}).items():
+                widget = getattr(self.ui, name, None)
+                if widget is not None:
+                    widget.setEnabled(enabled)
+            self._zscan_previous_control_states = {}
+        update_buttons = getattr(self, "update_sim_camera_action_buttons", None)
+        if callable(update_buttons):
+            update_buttons()
 
     def on_main_zscan_run_clicked(self):
-        """测试Z-Scan：选择焦面 OFF 仅移动位移台、ON 执行完整自动对焦；运行中再点为取消。"""
+        """Test SDK Z readback at every configured plane; a second click cancels."""
         # 1) 取消分支：已有 worker 在跑 → 置位 stop_event 请求取消（已发出的单次移动不可中断）。
         if getattr(self, "_zscan_move_thread", None) is not None:
             stop_event = getattr(self, "_zscan_move_stop_event", None)
@@ -2601,14 +2902,30 @@ class MainWindow(qw.QWidget):
             self.ui.btn_main_zscan_run.setEnabled(False)
             self.ui.lbl_main_zscan_status.setText("Cancelling Z-Scan...")
             return
-        # 2) 与 SIM9 采集互斥。
-        if getattr(self, "sim_acquisition_in_progress", False):
-            qw.QMessageBox.information(self, "Z-Scan", "SIM9 acquisition is running. Please test Z-Scan later.")
+        # Reject before changing any hardware state owned by another worker.
+        if any((
+            getattr(self, "sim_acquisition_in_progress", False),
+            getattr(self, "_zscan_move_in_progress", False),
+            getattr(self, "_daq_test_thread", None) is not None,
+            getattr(self, "_slm_connect_thread", None) is not None,
+            getattr(self, "_cam_connect_thread", None) is not None,
+        )):
+            qw.QMessageBox.information(self, "Z-Scan", "Another hardware task is running. Please test Z-Scan later.")
             return
         # 3) 关找样品激光（仅移动也不需要激光；与采集前清光一致）。
         stop_immediate = getattr(self, "stop_immediate_live_mode", None)
         if callable(stop_immediate):
             stop_immediate(reset_dropdown=False)
+        active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
+        if callable(active_or_pending) and active_or_pending():
+            qw.QMessageBox.warning(self, "Z-Scan", "找样品照明未能关闭，已阻止位置测试。请检查 DAQ。")
+            return
+        self.sim_preview_requested = False
+        self.sim_preview_restart_requested = False
+        if self.sim_preview_active or self.sim_preview_stop_in_progress:
+            if not self.stop_sim_preview(wait=True):
+                qw.QMessageBox.warning(self, "Z-Scan", "SIM preview is still stopping. Please try again later.")
+                return
         # 4) 就绪 controller / stage。
         self.ensure_sim_runtime()
         controller = getattr(self, "sim_acquisition_controller", None)
@@ -2616,46 +2933,14 @@ class MainWindow(qw.QWidget):
         if controller is None or stage_adapter is None:
             qw.QMessageBox.warning(self, "Z-Scan", "Z stage is unavailable. Cannot test Z-Scan.")
             return
-        capture = bool(
-            getattr(self.ui, "chk_main_zscan_capture", None) is not None
-            and self.ui.chk_main_zscan_capture.isChecked()
-        )
-        # 5) 选择焦面模式需要相机/SLM：先停预览让出相机、要求 SLM/相机已连接、下发相机配置。
-        if capture:
-            if self.sim_preview_active or self.sim_preview_stop_in_progress:
-                if not self.stop_sim_preview(wait=True):
-                    qw.QMessageBox.warning(self, "Z-Scan", "SIM preview is still stopping. Please try again later.")
-                    return
-            if not getattr(self, "sim_slm_connected", False):
-                qw.QMessageBox.information(self, "Z-Scan", "Select Focus Plane mode requires SLM connection first.")
-                return
-            if not getattr(self, "sim_camera_connected", False):
-                qw.QMessageBox.information(
-                    self,
-                    "Z-Scan",
-                    "Select Focus Plane mode requires the camera to be connected (start preview once first).",
-                )
-                return
-            apply_cam = getattr(self, "apply_connected_sim_camera_config", None)
-            if callable(apply_cam):
-                try:
-                    apply_cam()
-                except Exception as exc:
-                    print(f"Z-Scan camera config apply failed: {exc}")
-        # 6) 连接 stage（仿真即时；真实 Ti2 同步阻塞，adapter 内有锁）。
-        try:
-            if not getattr(stage_adapter, "is_connected", False):
-                controller.connect_stage()
-        except Exception as exc:
-            qw.QMessageBox.warning(self, "Z-Scan", f"Failed to connect Z stage: {exc}")
-            return
-        # 7) 在 GUI 线程预快照配置（避免运行中被改的竞态）+ 取消事件 + 进度回调（强制经信号回主线程）。
-        cfg = copy.copy(self.sim_app_config.z_scan)
+        # Snapshot only on the GUI thread. Stage connection and range checks
+        # belong to the worker; camera, SLM and DAQ are not started by this test.
+        self._persist_main_zscan_config_from_ui()
+        cfg = copy.deepcopy(self.sim_app_config.z_scan)
         cfg.start_um = None
-        daq_snap = copy.copy(self.sim_app_config.daq) if capture else None
-        camera_snap = copy.copy(self.sim_app_config.camera) if capture else None
-        timing_snap = copy.copy(self.sim_app_config.timing) if capture else None
-        selected_laser_nm = int(self.sim_app_config.selected_laser_nm)
+        task_id = new_task_id()
+        output_dir = TEST_CAPTURE_ROOT / "z_stability_tests" / f"{datetime.now():%Y%m%d_%H%M%S_%f}_{task_id}"
+        simulation_mode = bool(self.sim_app_config.backend.simulation_mode)
         stop_event = Event()
 
         def _emit_status(event, payload):
@@ -2664,16 +2949,18 @@ class MainWindow(qw.QWidget):
         def _fn():
             # 核心阻塞调用抽到 _run_zscan_blocking（无 Qt 依赖，便于单测直接验证分派与入参）。
             return self._run_zscan_blocking(
-                capture, stage_adapter, cfg, stop_event, _emit_status,
-                daq_config=daq_snap, camera_config=camera_snap, timing=timing_snap,
-                selected_laser_nm=selected_laser_nm,
+                stage_adapter, cfg, stop_event, _emit_status,
+                output_dir=output_dir, task_id=task_id, simulation_mode=simulation_mode,
             )
 
         # 8) 进入运行态：按钮变取消、禁用输入、状态提示。
+        self._zscan_last_return_failure_message = ""
         self._zscan_move_in_progress = True
         self.ui.btn_main_zscan_run.setText("Cancel")
         self._set_zscan_inputs_enabled(False)
-        self.ui.lbl_main_zscan_status.setText("Z-Scan running...")
+        MainWindow._set_zscan_test_interlocks(self, True)
+        self.ui.lbl_main_zscan_status.setText("Z position test starting...")
+        self.ui.lbl_main_zscan_status.setToolTip(str(output_dir))
 
         # 9) 起后台线程（仿 SLM 连接范式；强引用防 GC）。
         thread = QThread()
@@ -2685,16 +2972,51 @@ class MainWindow(qw.QWidget):
         worker.signal_success.connect(self._on_zscan_move_success)
         worker.signal_error.connect(self._on_zscan_move_error)
         worker.signal_finished.connect(self._on_zscan_move_finished)
+        delete_worker = getattr(worker, "deleteLater", None)
+        if callable(delete_worker):
+            worker.signal_finished.connect(delete_worker)
         thread.started.connect(worker.run)
         thread.start()
 
     def _on_zscan_status(self, event, payload):
         """worker 进度事件（已在主线程）：更新 Z-Scan 状态标签。"""
-        label = getattr(self.ui, "lbl_main_zscan_status", None)
+        ui = getattr(self, "ui", None)
+        label = getattr(ui, "lbl_main_zscan_status", None)
         if label is None:
             return
         payload = payload or {}
-        if event == "z_scan_stage_positioned":
+        MainWindow._update_sim_cached_stage_position(self, payload.get("position_um"))
+        acquisition_phases = {
+            "pre_capture_check": "拍摄前到位检查", "pre_check": "拍摄前到位检查",
+            "capture_monitor": "拍摄中位置回读", "capture": "拍摄中位置回读",
+            "post_capture_check": "拍摄后到位检查", "post_check": "拍摄后到位检查",
+            "position_check_passed": "到位通过", "position_passed": "到位通过",
+        }
+        if event in acquisition_phases:
+            error_nm = payload.get("error_nm")
+            error_text = "--" if error_nm is None else f"{float(error_nm):+.1f}"
+            plane = payload.get("plane_index")
+            position = "Return" if payload.get("capture_kind") == "return" else (
+                "" if plane is None else f" {int(plane) + 1}"
+            )
+            label.setText(f"{acquisition_phases[event]}{position}: {error_text} nm")
+        elif event == "z_stability_test_progress":
+            phase = {
+                "pre_move": "Baseline", "moving": "Move", "command_pending": "Move",
+                "delay_before_check": "等待首次检查", "position_check": "到位检查",
+                "position_passed": "到位通过", "waiting_for_sdk": "Wait SDK",
+            }.get(
+                str(payload.get("phase")), "Checking"
+            )
+            position = "Return" if payload.get("record_kind") == "return" else (
+                f"{int(payload.get('step_index', 0))}/{int(payload.get('total_steps', 0))}"
+            )
+            error_nm = payload.get("error_nm")
+            error_text = "--" if error_nm is None else f"{float(error_nm):+.1f}"
+            label.setText(
+                f"{phase} {position} {error_text} nm; F{int(payload.get('failed_steps', 0))}"
+            )
+        elif event == "z_scan_stage_positioned":
             try:
                 label.setText(
                     f"Moving {int(payload['step_index'])}/{int(payload['total_steps'])}"
@@ -2707,29 +3029,83 @@ class MainWindow(qw.QWidget):
                 label.setText(f"Focus capture {int(payload['step_index'])}/{int(payload['total_steps'])}...")
             except (KeyError, TypeError, ValueError):
                 label.setText("Z-Scan focusing...")
+        elif event == "z_scan_return_starting":
+            self._zscan_last_return_failure_message = ""
+            label.setText("Returning to initial Z...")
+        elif event == "z_scan_returned":
+            self._zscan_last_return_failure_message = ""
+            try:
+                label.setText(f"Returned to initial Z: z={float(payload['final_z_um']):.2f} um")
+            except (KeyError, TypeError, ValueError):
+                label.setText("Returned to initial Z.")
+        elif event == "z_scan_return_failed":
+            error = str(payload.get("error", "") or payload.get("message", "")).strip()
+            warning = f"Return failed: {error}" if error else "Return failed."
+            self._zscan_last_return_failure_message = warning
+            label.setText(warning)
 
     def _on_zscan_move_success(self, result):
         label = getattr(self.ui, "lbl_main_zscan_status", None)
         if label is None:
             return
+        if isinstance(result, dict) and "status" in result:
+            self._zscan_last_test_result = result
+            status = str(result["status"])
+            message = (
+                f"Z position check {status}: {int(result.get('completed_steps', 0))} layers; "
+                f"failed {int(result.get('failed_steps', 0))}."
+            )
+            if result.get("error"):
+                message += f" {result['error']}"
+            return_message = _zscan_return_message(result)
+            if return_message:
+                message += f" {return_message}"
+            report = result.get("report", {})
+            if report.get("save_status") == "saved":
+                message += " Report saved."
+            else:
+                message += f" Report save failed: {report.get('error', 'not confirmed')}."
+            short_status = "saved" if report.get("save_status") == "saved" else "save failed"
+            return_outcome = _zscan_return_outcome_payload(result)
+            outcome_status = status
+            if return_outcome.get("requested") and not return_outcome.get("succeeded"):
+                outcome_status = "Return failed" if return_outcome.get("attempted") else "Return not attempted"
+            label.setText(
+                f"{outcome_status}; {int(result.get('completed_steps', 0))} L, "
+                f"{int(result.get('failed_steps', 0))} failed; {short_status}"
+            )
+            label.setToolTip(f"{message}\n{report.get('output_dir', '')}")
+            return
         best_z = getattr(result, "best_z_um", None)
         if best_z is not None:
-            label.setText(f"Z-Scan complete: best focus z={float(best_z):.2f} um")
-            return
-        positions = getattr(result, "positions_visited", None)
-        count = len(positions) if positions is not None else 0
-        label.setText(f"Z-Scan complete: moved {count} positions.")
+            message = f"Z-Scan complete: best focus z={float(best_z):.2f} um"
+        else:
+            positions = getattr(result, "positions_visited", None)
+            count = len(positions) if positions is not None else 0
+            message = f"Z-Scan complete: moved {count} positions."
+        return_message = _zscan_return_message(result)
+        if return_message:
+            return_message = return_message[:1].lower() + return_message[1:]
+            message = f"{message} {return_message}"
+        label.setText(message)
 
     def _on_zscan_move_error(self, message):
         label = getattr(self.ui, "lbl_main_zscan_status", None)
         if label is not None:
-            label.setText(f"Z-Scan ended: {message}")
+            warning = str(getattr(self, "_zscan_last_return_failure_message", "") or "")
+            suffix = f" {warning}" if warning and warning not in str(message) else ""
+            label.setText(f"Z-Scan ended: {message}{suffix}")
 
     def _on_zscan_move_finished(self):
         thread = getattr(self, "_zscan_move_thread", None)
         if thread is not None:
             thread.quit()
-            thread.wait()
+            if thread.wait(1000) is False:
+                QTimer.singleShot(50, self._on_zscan_move_finished)
+                return
+            delete_thread = getattr(thread, "deleteLater", None)
+            if callable(delete_thread):
+                delete_thread()
         self._zscan_move_thread = None
         self._zscan_move_worker = None
         self._zscan_move_stop_event = None
@@ -2738,7 +3114,11 @@ class MainWindow(qw.QWidget):
             self.ui.btn_main_zscan_run.setText("Test Z-Scan")
             self.ui.btn_main_zscan_run.setEnabled(True)
         self._set_zscan_inputs_enabled(True)
+        MainWindow._set_zscan_test_interlocks(self, False)
         self.poll_sim_stage_position(force=True)
+        if getattr(self, "_zscan_close_pending", False):
+            self._zscan_close_pending = False
+            QTimer.singleShot(0, self.close)
 
     # ===================== DAQ 模块（主 GUI 一级 DAQ 接线 + 诊断测试） =====================
     def setup_sim_daq_module(self):
@@ -2980,6 +3360,9 @@ class MainWindow(qw.QWidget):
                 worker.cancel()
             self.ui.btn_main_daq_test.setEnabled(False)
             self.ui.lbl_main_daq_status.setText("Cancelling DAQ test...")
+            return
+        if getattr(self, "_zscan_move_in_progress", False):
+            qw.QMessageBox.information(self, "DAQ Test", "Z position test is running. Please wait for it to finish.")
             return
         # 2) 与 SIM9 采集互斥。
         if getattr(self, "sim_acquisition_in_progress", False):
@@ -3314,6 +3697,18 @@ class MainWindow(qw.QWidget):
             set_device("reconstruction", "yellow", f"Z-stack partial {completed}/{total}")
         elif status == "z_stack_mcu_blocked":
             set_device("reconstruction", "yellow", "Z-stack blocked")
+        elif status in {
+            "z_scan_return_starting",
+            "z_scan_returned",
+            "z_scan_return_failed",
+            "pre_capture_check", "capture_monitor", "post_capture_check", "position_check_passed",
+            "pre_check", "capture", "post_check", "position_passed",
+            "z_position_report_ready", "z_position_report_saved", "z_position_report_failed",
+            "z_position_report_finalizing", "z_position_completed_batch_preserved",
+        }:
+            # Return reports Z-stage state.  There is no stage LED in this panel,
+            # so do not mislabel camera/SLM/DAQ as failed when only the return move fails.
+            return
         elif status in {"acquisition_failed", "hardware_error"} or str(status).endswith("failed"):
             for device in ("camera", "slm", "daq"):
                 set_device(device, "red", "Error")
@@ -3324,8 +3719,12 @@ class MainWindow(qw.QWidget):
         immediate-live 两阶段据此判断"是否真正发起"（不要用 sim_preview_active——它早于
         真正 preview_started 即被置位）；激光只在收到 preview_started 后才点亮。
         """
-        if self.sim_acquisition_in_progress:
-            print("SIM preview start skipped because acquisition is in progress.")
+        if (
+            self.sim_acquisition_in_progress
+            or getattr(self, "_zscan_move_in_progress", False)
+            or getattr(self, "_sim_formal_close_pending", False)
+        ):
+            print("SIM preview start skipped because acquisition or Z test is in progress.")
             return False
         if not self.sim_camera_connected:
             qw.QMessageBox.information(self, "SIM Camera", "Please connect the SIM camera before starting Live.")
@@ -3688,6 +4087,8 @@ class MainWindow(qw.QWidget):
                 self.sim_current_task_id = self.sim_acquisition_controller.start_z_stack_acquisition(
                     task,
                     output_path=series_paths[0],
+                    position_output_directory=Path(series_paths[0]).parent,
+                    raw_output_path=series_paths[0],
                     z_scan_config=app_config_snapshot.z_scan,
                     prepare_running_order=True,
                     initialize_hardware=True,
@@ -3704,6 +4105,10 @@ class MainWindow(qw.QWidget):
                 if z_scan_mode == "autofocus" and series_paths[0] is not None:
                     start_kwargs["focus_output_path"] = series_paths[0]
                     start_kwargs["focus_csv_path"] = series_paths[1]
+                    start_kwargs["position_output_directory"] = Path(series_paths[0]).parent
+                    start_kwargs["raw_output_path"] = MainWindow._sim_raw_output_path_for_spec(
+                        self, series_save_spec, app_config_snapshot
+                    )
                 self.sim_current_task_id = self.sim_acquisition_controller.start_single_acquisition(
                     task,
                     **start_kwargs,
@@ -3851,6 +4256,7 @@ class MainWindow(qw.QWidget):
         if callable(update_runtime):
             update_runtime(status, payload)
         if status == "acquisition_starting":
+            self._zscan_last_return_failure_message = ""
             task_id = payload.get("task_id", "")
             if task_id:
                 self.sim_current_task_id = task_id
@@ -3869,6 +4275,32 @@ class MainWindow(qw.QWidget):
         elif status in {"acquisition_complete", "acquisition_cancelled", "patterns_prepared", "camera_connected", "frame_captured", "slm_connected", "slm_disconnected", "daq_config_applied"}:
             print(f"SIM acquisition status: {status} {payload}")
         elif status == "running_order_restore_warning":
+            print(f"SIM acquisition status: {status} {payload}")
+        elif status in {
+            "z_scan_return_starting",
+            "z_scan_returned",
+            "z_scan_return_failed",
+            "pre_capture_check", "capture_monitor", "post_capture_check", "position_check_passed",
+            "pre_check", "capture", "post_check", "position_passed",
+        }:
+            MainWindow._on_zscan_status(self, status, payload)
+        elif status in {
+            "z_position_report_ready", "z_position_report_saved", "z_position_report_failed",
+            "z_position_report_finalizing", "z_position_completed_batch_preserved",
+        }:
+            label = getattr(self.ui, "lbl_main_zscan_status", None)
+            if label is not None:
+                details = [str(payload[key]) for key in ("message", "error", "output_directory") if payload.get(key)]
+                for key in ("errors", "output_paths", "saved_image_paths"):
+                    details.extend(str(value) for value in payload.get(key, []) if value)
+                label.setText({
+                    "z_position_report_ready": "Z 位置报告已准备",
+                    "z_position_report_saved": "Z 位置报告已保存",
+                    "z_position_report_failed": "Z 位置报告保存失败",
+                    "z_position_report_finalizing": "正在保存 Z 位置报告…",
+                    "z_position_completed_batch_preserved": "完整 SIM9 已保留；采集已终止",
+                }[status])
+                label.setToolTip("\n".join(dict.fromkeys(details)))
             print(f"SIM acquisition status: {status} {payload}")
         elif status == "camera_timing_fallback_warning":
             # 非阻塞告警：camera_config_applied payload 已让 Summary 显示具体回退原因；
@@ -3889,7 +4321,7 @@ class MainWindow(qw.QWidget):
 
     def slot_handle_sim_z_scan_complete(self, best_z_um, focus_curve):
         print(f"SIM z-scan complete: best_z={float(best_z_um):.3f} um, points={len(focus_curve or [])}")
-        self.poll_sim_stage_position(force=True)
+        MainWindow._update_sim_cached_stage_position(self, best_z_um)
 
     def slot_handle_sim_z_stack_progress(self, payload):
         payload = dict(payload or {})
@@ -3906,6 +4338,7 @@ class MainWindow(qw.QWidget):
         completed_layers = int(getattr(result, "completed_layers", 0))
         total_layers = int(getattr(result, "total_layers", 0))
         output_paths = tuple(str(path) for path in (getattr(result, "output_paths", ()) or ()))
+        return_outcome = _zscan_return_outcome_payload(result)
         self.sim_current_task_id = task_id
         update_runtime = getattr(self, "update_sim_runtime_status_widgets", None)
         if callable(update_runtime):
@@ -3917,6 +4350,7 @@ class MainWindow(qw.QWidget):
                     "total_layers": total_layers,
                     "output_paths": list(output_paths),
                     "message": str(getattr(result, "message", "")),
+                    "return_outcome": return_outcome,
                 },
             )
         self.poll_sim_stage_position(force=True)
@@ -3938,21 +4372,25 @@ class MainWindow(qw.QWidget):
                 elapsed_s = max(0.0, time.perf_counter() - float(pending["start_perf"]))
                 elapsed_text = f"\nTotal time: {elapsed_s:.2f} s"
             saved_text = output_paths[0] if output_paths else "(no output path reported)"
+            return_text = _zscan_return_message(result)
+            return_line = f"\n{return_text}" if return_text else ""
             qw.QMessageBox.information(
                 self,
                 "SIM Z-Stack",
                 f"Z-stack acquisition completed: {completed_layers}/{total_layers} layers."
-                f"{elapsed_text}\nSaved to: {saved_text}",
+                f"{elapsed_text}\nSaved to: {saved_text}{return_line}",
             )
             if self.sim_resume_preview_after_acquisition and self.sim_camera_connected:
                 self.sim_resume_preview_after_acquisition = False
                 self.start_sim_preview()
         elif status == "cancelled" and output_paths:
+            return_text = _zscan_return_message(result)
+            return_line = f"\n{return_text}" if return_text else ""
             qw.QMessageBox.information(
                 self,
                 "SIM Z-Stack Cancelled",
                 f"Cancelled after {completed_layers}/{total_layers} layers.\n"
-                f"Completed layers were saved to: {output_paths[0]}",
+                f"Completed layers were saved to: {output_paths[0]}{return_line}",
             )
 
     def slot_handle_sim_acquisition_ready(self, payload):
@@ -3965,6 +4403,12 @@ class MainWindow(qw.QWidget):
         payload = dict(payload or {})
         task_id = payload.get("task_id", self.sim_current_task_id)
         self.sim_current_task_id = task_id
+        return_text = _zscan_return_message(payload)
+        if return_text:
+            ui = getattr(self, "ui", None)
+            status_label = getattr(ui, "lbl_main_zscan_status", None)
+            if status_label is not None:
+                status_label.setText(f"Z-Scan complete. {return_text}")
         update_runtime = getattr(self, "update_sim_runtime_status_widgets", None)
         raw_only = bool(getattr(self, "sim_current_acquisition_raw_only", False))
         if raw_only:
@@ -4223,11 +4667,17 @@ class MainWindow(qw.QWidget):
                 appended_warning_lines.add(line)
                 display_message = f"{display_message}\n{line}"
         stack_result = getattr(self, "sim_last_z_stack_result", None)
+        return_warning = str(
+            getattr(self, "_zscan_last_return_failure_message", "") or ""
+        )
         if (
             stack_result is not None
             and str(getattr(stack_result, "task_id", "")) == str(task_id)
             and str(getattr(stack_result, "status", "")) != "complete"
         ):
+            stack_return_text = _zscan_return_message(stack_result)
+            if "Return failed" in stack_return_text:
+                return_warning = stack_return_text
             retained_paths = tuple(
                 str(path) for path in (getattr(stack_result, "output_paths", ()) or ())
             )
@@ -4235,6 +4685,8 @@ class MainWindow(qw.QWidget):
                 retained_text = ", ".join(retained_paths)
                 if retained_text not in display_message:
                     display_message += f"\nPartial Z-stack saved to: {retained_text}"
+        if return_warning and return_warning not in display_message:
+            display_message += f"\n{return_warning}"
         qw.QMessageBox.warning(self, "SIM Acquisition Error", display_message)
 
     def slot_handle_sim_acquisition_cancelled(self, task_id, message):
@@ -4254,6 +4706,14 @@ class MainWindow(qw.QWidget):
         if callable(update_runtime):
             update_runtime("acquisition_cancelled", {"task_id": task_id})
         print(f"SIM acquisition cancelled: {task_id} {message}")
+        return_warning = str(
+            getattr(self, "_zscan_last_return_failure_message", "") or ""
+        )
+        if return_warning:
+            ui = getattr(self, "ui", None)
+            status_label = getattr(ui, "lbl_main_zscan_status", None)
+            if status_label is not None:
+                status_label.setText(f"Z-Scan cancelled. {return_warning}")
         if self.sim_resume_preview_after_acquisition and self.sim_camera_connected:
             self.sim_resume_preview_after_acquisition = False
             self.start_sim_preview()
@@ -4973,6 +5433,8 @@ class MainWindow(qw.QWidget):
         self.ui.spb_pixelHeight.setValue(2*(math.floor(self.ui.spb_pixelHeight.value()/2)))
 
     def btn_sCMOS_connection_function(self):
+        if getattr(self, "_zscan_move_in_progress", False):
+            return
         self.ensure_sim_runtime()
         if self.sim_camera_connected:
             self.sim_preview_restart_timer.stop()
@@ -6044,6 +6506,10 @@ class MainWindow(qw.QWidget):
             print(f"SIM preview display error: {str(e)}")
 
     def eventFilter(self, watched, event):
+        if watched is getattr(self.ui, "lbl_main_savePath_preview", None) and event.type() in (
+            QEvent.Resize, QEvent.FontChange, QEvent.ApplicationFontChange,
+        ):
+            self._refresh_sim_save_path_preview()
         if watched is self.ui.lb_sCMOS_cameraView and event.type() == QEvent.Resize and self.sim_last_preview_frame is not None:
             try:
                 self._render_sim_preview_frame(self.sim_last_preview_frame, cache_frame=False)

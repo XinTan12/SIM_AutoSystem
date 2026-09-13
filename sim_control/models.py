@@ -50,6 +50,8 @@ from typing import Any
 import time
 import uuid
 
+from .z_stability import ZAcquisitionPositionSettings, ZStabilitySettings
+
 
 # DAQ 角色名顺序：波形构建、配置文件 schema、UI 摘要都按此顺序枚举 8 路 TTL。
 # 顺序固定为「SLM 三线 + 相机触发 + 四档激光」，与项目接线约定对齐。
@@ -153,7 +155,8 @@ Z_SCAN_EXPOSURE_PRESETS_US = {
     20: 19_884,
 }
 Z_SCAN_EXPOSURE_PRESETS_MS = tuple(Z_SCAN_EXPOSURE_PRESETS_US.keys())
-Z_SCAN_DIRECTIONS = ("positive_z", "negative_z")
+Z_SCAN_CENTER_DIRECTIONS = ("center", "center_down")
+Z_SCAN_DIRECTIONS = ("positive_z", "negative_z", "center", "center_down")
 Z_SCAN_FOCUS_METRICS = ("sml",)
 
 
@@ -315,6 +318,17 @@ class BackendConfig:
 
 
 @dataclass
+class LedPowerConfig:
+    """KA 系列 LED 电源的本机串口参数；不保存输出开关状态。"""
+
+    port: str = ""
+    baud_rate: int = 9600
+    timeout_ms: int = 1000
+    usb_vid: int = 0x0416
+    usb_pid: int = 0x5011
+
+
+@dataclass
 class SimTaskConfig:
     """描述一次 SIM9 采集任务的全部输入参数。
 
@@ -420,16 +434,22 @@ class DecisionResult:
 
 @dataclass
 class ZScanConfig:
-    """Configuration for the pre-SIM z-stack autofocus pass."""
+    """Configuration for Z-stack acquisition, autofocus and position tests."""
 
     enabled: bool = True
     start_um: float | None = None
     select_focus_plane: bool = True
+    return_to_initial_z: bool = True
     direction: str = "positive_z"
     step_um: float = 0.3
     num_steps: int = 10
     exposure_preset_ms: int = 8
     focus_metric: str = "sml"
+    stability: ZStabilitySettings = field(default_factory=ZStabilitySettings)
+    test_observation_ms: float = 1000.0
+    acquisition_position_check: ZAcquisitionPositionSettings = field(
+        default_factory=ZAcquisitionPositionSettings
+    )
 
     @property
     def actual_exposure_us(self) -> int:
@@ -502,6 +522,7 @@ class AppConfig:
     camera: CameraConfig = field(default_factory=CameraConfig)
     timing: TimingConfig = field(default_factory=TimingConfig)
     backend: BackendConfig = field(default_factory=BackendConfig)
+    led_power: LedPowerConfig = field(default_factory=LedPowerConfig)
     z_scan: ZScanConfig = field(default_factory=ZScanConfig)
     reconstruction: ReconstructionConfig = field(default_factory=ReconstructionConfig)
     pattern_files: list[str] = field(default_factory=_default_pattern_files)
@@ -514,7 +535,7 @@ class AppConfig:
     # 默认值必须与 ``config_store.CURRENT_CONFIG_VERSION`` 保持一致（由
     # ``test_legacy_sim_config_migration`` 钉死）；写盘路径 ``app_config_to_dict``
     # 另有强制兜底，即使此处漂移也不会写出过期版本号。
-    config_version: int = 14
+    config_version: int = 19
     config_path: str = ""
 
     def resolved_config_path(self) -> Path | None:

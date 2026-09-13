@@ -269,6 +269,7 @@ class ZStackAsyncWriter:
         timestamp: str | None = None,
         timeout: float | None = None,
         stop_event: threading.Event | None = None,
+        diagnostics: dict[str, Any] | None = None,
     ) -> None:
         """Validate and enqueue one complete ``(9, H, W) uint16`` plane."""
 
@@ -287,6 +288,13 @@ class ZStackAsyncWriter:
                 if not str(batch_id).strip():
                     raise ValueError("batch_id must not be empty")
                 owned_frames = np.array(frames, dtype=np.uint16, order="C", copy=True)
+                # Own a JSON-safe snapshot before the asynchronous handoff.
+                owned_diagnostics = None
+                if diagnostics is not None:
+                    if not isinstance(diagnostics, dict):
+                        raise ValueError("diagnostics must be a dictionary")
+                    from .z_position_records import position_summary
+                    owned_diagnostics = json.loads(json.dumps(position_summary(diagnostics), allow_nan=False))
                 command = _Command(
                     "z_layer",
                     {
@@ -296,6 +304,7 @@ class ZStackAsyncWriter:
                         "measured_z_um": measured,
                         "batch_id": str(batch_id),
                         "timestamp": str(timestamp or _utc_timestamp()),
+                        "diagnostics": owned_diagnostics,
                     },
                 )
             self._put_stop_aware(
@@ -934,6 +943,8 @@ class ZStackAsyncWriter:
                         "exposure_us": state.spec.exposure_us,
                         "timestamp": payload["timestamp"],
                         "running_order": state.spec.running_order,
+                        "timestamp_kind": "layer_submission_utc",
+                        "z_diagnostics": payload.get("diagnostics"),
                     },
                     ensure_ascii=False,
                     separators=(",", ":"),

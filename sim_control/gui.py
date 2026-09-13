@@ -36,6 +36,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 import traceback
+import uuid
 from typing import Any
 
 import numpy as np
@@ -1058,6 +1059,13 @@ class SimControlWindow(QMainWindow):
         self._sync_config_from_widgets()
         self._ensure_slm_connected_for_running_order()
         task = self._task_from_current_config()
+        position_kwargs = {}
+        if self.config.z_scan.enabled:
+            output_directory = Path(self.config.reconstruction.output_path)
+            position_kwargs = {
+                "position_output_directory": output_directory,
+                "raw_output_path": output_directory / f"raw-sim9-{uuid.uuid4().hex}.tif",
+            }
         # 2) 通过 controller 排队正式采集；返回 task_id。
         task_id = self.controller.start_single_acquisition(
             task,
@@ -1066,6 +1074,7 @@ class SimControlWindow(QMainWindow):
             apply_daq_config=True,
             apply_camera_config=True,
             z_scan_config=self.config.z_scan,
+            **position_kwargs,
         )
         # 3) 把 task_id / 波长写到状态区，并把 pipeline 标签置成"排队中"。
         self.current_task_id = task_id
@@ -1209,6 +1218,17 @@ class SimControlWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         """窗口关闭：自动保存配置 → controller shutdown → drain 落盘队列握手 → 关停线程。"""
+        if self.controller.is_busy or bool(
+            getattr(getattr(self.controller, "stage_adapter", None), "position_session_active", False)
+        ):
+            if not getattr(self, "_acquisition_close_pending", False):
+                self._acquisition_close_pending = True
+                self.controller.stop()
+                self._log("Cancelling acquisition; waiting for Return and position-report saving before closing.")
+            QTimer.singleShot(50, self.close)
+            event.ignore()
+            return
+        self._acquisition_close_pending = False
         # 0) 防重入：收尾期间嵌套事件循环会继续处理 GUI 事件，可能二次触发 closeEvent。
         #    用 ignore（而非 accept）让二次事件不打断首次清理、也不提前关窗。
         if self._closing:

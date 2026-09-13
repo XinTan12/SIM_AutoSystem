@@ -44,7 +44,7 @@ import numpy as np
 
 from .camera_timing import calculate_camera_trigger_gap
 from .errors import HardwareError
-from .models import CameraConfig, PatternPreparationResult
+from .models import CameraConfig, LedPowerConfig, PatternPreparationResult
 from .waveform import WaveformPlan, parse_line_name
 
 
@@ -91,6 +91,43 @@ SIMULATED_RUNNING_ORDERS = [
 ]
 # 仿真相机支持的 bit depth；与真实 Hamamatsu Fusion BT 的常用集合保持一致。
 SIMULATED_CAMERA_BIT_DEPTHS = [8, 12, 16]
+
+
+class SimulatedLedPowerAdapter:
+    """LED 输出仿真，不导入 QtSerialPort 或打开任何真实串口。"""
+
+    def __init__(self) -> None:
+        self._connected = False
+        self._output = False
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def connect(self, config: LedPowerConfig) -> None:
+        from .config_store import validate_led_power_config
+
+        try:
+            validate_led_power_config(config)
+        except Exception as exc:
+            self._connected = False
+            raise HardwareError(f"LED 电源配置无效：{exc}") from exc
+        self._connected = True
+
+    def read_output(self) -> bool:
+        if not self._connected:
+            raise HardwareError("LED 电源未连接，请重新连接并确认关闭状态。")
+        return self._output
+
+    def set_output(self, enabled: bool) -> bool:
+        self.read_output()
+        if type(enabled) is not bool:
+            raise HardwareError("LED 电源输出状态必须为布尔值。")
+        self._output = enabled
+        return self._output
+
+    def disconnect(self) -> None:
+        self._connected = False
 
 
 # 仿真相机提供稳定可重复的帧数据，让测试不依赖 Hamamatsu 真机。

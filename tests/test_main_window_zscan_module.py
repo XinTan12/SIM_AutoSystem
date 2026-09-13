@@ -3,7 +3,7 @@
 复用 test_main_window_sim_footer 的 stub/host 模式：用一个持有真实 Ui 的 QWidget 宿主，
 把待测 MainWindow 方法以 ``legacy_main.MainWindow.<m>(host)`` 直接调用，外部依赖打桩。
 覆盖：控件存在/选项、插入顺序（Save Path<SLM<Z-Scan, index 2）、不越界、配置初值/回写往返、
-blockSignals 防回环、运行分派（选择焦面 ON→autofocus / OFF→stage_only）、采集互斥、取消、轮询让路。
+blockSignals 防回环、独立位置测试、保存失败、硬件互斥、取消、轮询让路。
 """
 
 import importlib
@@ -11,11 +11,12 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import pyqtSignal
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +31,7 @@ sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
 
 from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting  # noqa: E402
 from sim_control.models import AppConfig, ZScanConfig, Z_SCAN_EXPOSURE_PRESETS_MS  # noqa: E402
+from tests.test_ui_regressions import load_windows_gui_fonts  # noqa: E402
 
 legacy_main = importlib.import_module("control_wangbo.main")
 
@@ -44,6 +46,10 @@ class _ZScanHost(QtWidgets.QWidget):
         self.ui = Ui_Single_Cell_Sorting()
         self.ui.setupUi(self)
         self.sim_app_config = app_config if app_config is not None else AppConfig()
+        self._zscan_test_config_dir = TemporaryDirectory()
+        self.sim_app_config.config_path = str(
+            Path(self._zscan_test_config_dir.name) / "sim_control_config.json"
+        )
         self.sim_acquisition_controller = None
         self.sim_acquisition_in_progress = False
         self.sim_preview_active = False
@@ -65,6 +71,12 @@ class _ZScanHost(QtWidgets.QWidget):
         self._immediate_live_active_or_pending = mock.Mock(return_value=False)
         self.refresh_sim_settings_summary = mock.Mock(name="refresh_summary")
 
+    def close(self):
+        try:
+            return super().close()
+        finally:
+            self._zscan_test_config_dir.cleanup()
+
     # --- 委托被测方法 ---
     def setup_sim_zscan_module(self):
         legacy_main.MainWindow.setup_sim_zscan_module(self)
@@ -75,6 +87,9 @@ class _ZScanHost(QtWidgets.QWidget):
     def on_main_zscan_setting_changed(self, *args):
         self.setting_changed_calls += 1
         legacy_main.MainWindow.on_main_zscan_setting_changed(self, *args)
+
+    def on_main_zscan_direction_changed(self, *args):
+        legacy_main.MainWindow.on_main_zscan_direction_changed(self, *args)
 
     def _persist_main_zscan_config_from_ui(self):
         legacy_main.MainWindow._persist_main_zscan_config_from_ui(self)
@@ -200,6 +215,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 "spb_main_zscan_num_steps",
                 "cmb_main_zscan_exposure",
                 "chk_main_zscan_enabled",
+                "chk_main_zscan_return",
                 "chk_main_zscan_capture",
                 "btn_main_zscan_run",
             )
@@ -215,6 +231,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        load_windows_gui_fonts()
 
     # ---- UI 结构 ----
     def test_module_controls_exist_with_expected_options(self):
@@ -229,24 +246,30 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 "spb_main_zscan_num_steps",
                 "cmb_main_zscan_exposure",
                 "chk_main_zscan_enabled",
+                "chk_main_zscan_return",
                 "chk_main_zscan_capture",
                 "btn_main_zscan_run",
                 "lbl_main_zscan_status",
             ):
                 self.assertTrue(hasattr(ui, name), name)
             directions = [ui.cmb_main_zscan_direction.itemData(i) for i in range(ui.cmb_main_zscan_direction.count())]
-            self.assertEqual(directions, ["positive_z", "negative_z"])
+            direction_texts = [ui.cmb_main_zscan_direction.itemText(i) for i in range(ui.cmb_main_zscan_direction.count())]
+            self.assertEqual(directions, ["positive_z", "negative_z", "center", "center_down"])
+            self.assertEqual(direction_texts, ["Up", "Down", "Center(Up)", "Center(Down)"])
             exposures = [ui.cmb_main_zscan_exposure.itemData(i) for i in range(ui.cmb_main_zscan_exposure.count())]
             self.assertEqual(exposures, [int(ms) for ms in Z_SCAN_EXPOSURE_PRESETS_MS])
             exposure_texts = [ui.cmb_main_zscan_exposure.itemText(i) for i in range(ui.cmb_main_zscan_exposure.count())]
             self.assertEqual(exposure_texts, [str(int(ms)) for ms in Z_SCAN_EXPOSURE_PRESETS_MS])
             self.assertEqual(ui.spb_main_zscan_step_nm.suffix(), "")
+            self.assertEqual(ui.chk_main_zscan_return.text(), "Return")
+            self.assertTrue(ui.chk_main_zscan_return.isChecked())
+            self.assertIn("raw Z-stack", ui.chk_main_zscan_return.toolTip())
+            self.assertIn("best-focus layer", ui.chk_main_zscan_return.toolTip())
             self.assertEqual(ui.chk_main_zscan_capture.text(), "Select Focus Plane")
             self.assertEqual(ui.btn_main_zscan_run.text(), "Test Z-Scan")
             mode_tooltips = (
                 ui.chk_main_zscan_enabled.toolTip(),
                 ui.chk_main_zscan_capture.toolTip(),
-                ui.btn_main_zscan_run.toolTip(),
             )
             self.assertTrue(all(mode_tooltips))
             self.assertEqual(len(set(mode_tooltips)), 1)
@@ -256,11 +279,17 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 self.assertIn("SML focus scan", tooltip)
                 self.assertIn("On + Select Focus Plane cleared:", tooltip)
                 self.assertIn("one SIM9 per layer", tooltip)
-                self.assertIn("Select OFF moves the stage only", tooltip)
-                self.assertIn("Select ON runs only the SML focus scan", tooltip)
-                self.assertIn("neither test mode appends a formal SIM9", tooltip)
+                self.assertIn("records SDK Z position readback before, during and after every move", tooltip)
+                self.assertIn("immediately after a successful SDK return, with no intentional delay", tooltip)
+                self.assertIn("one reading within +/-10 nm immediately permits the next move", tooltip)
+                self.assertIn("target 1 ms period", tooltip)
+                self.assertIn("2000 ms timeout stops the scan", tooltip)
+                self.assertIn("No continuous stability confirmation or observation", tooltip)
+                self.assertIn("ignores Enable and Select Focus Plane", tooltip)
                 self.assertNotIn("routing will be added separately", tooltip)
                 self.assertNotIn("reserved", tooltip)
+            self.assertIn("No camera capture, SLM playback or laser activation", ui.btn_main_zscan_run.toolTip())
+            self.assertIn("data/test_captures/z_stability_tests", ui.btn_main_zscan_run.toolTip())
 
             # 保留 legacy Z-Scan 的紧凑几何：group 本身无 layout，四列 grid 位于固定
             # layoutWidget 内；新增功能不得把它改成 group-owned 2×2 排布。
@@ -273,9 +302,14 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             grid = layout_widget.layout()
             self.assertIs(grid, ui.gridLayout_zscan)
             self.assertEqual(grid.columnCount(), 4)
+            self.assertEqual(grid.horizontalSpacing(), 4)
             self.assertEqual(
                 grid.getItemPosition(grid.indexOf(ui.chk_main_zscan_enabled)),
                 (0, 0, 1, 2),
+            )
+            self.assertEqual(
+                grid.getItemPosition(grid.indexOf(ui.chk_main_zscan_return)),
+                (0, 2, 1, 2),
             )
             self.assertEqual(grid.getItemPosition(grid.indexOf(ui.cmb_main_zscan_direction)), (2, 0, 1, 1))
             self.assertEqual(grid.getItemPosition(grid.indexOf(ui.spb_main_zscan_step_nm)), (2, 1, 1, 1))
@@ -284,7 +318,11 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             run_item = grid.itemAtPosition(3, 0)
             self.assertIsNotNone(run_item)
             self.assertIs(run_item.layout(), ui.hbox_zscan_run)
-            self.assertEqual(ui.lbl_main_zscan_status.geometry(), QtCore.QRect(5, 164, 16, 16))
+            host.show()
+            self.app.processEvents()
+            self.assertEqual(ui.lbl_main_zscan_status.geometry(), QtCore.QRect(80, 1, 225, 19))
+            self.assertTrue(ui.grp_zscan.rect().contains(ui.lbl_main_zscan_status.geometry()))
+            self.assertFalse(ui.lbl_main_zscan_status.geometry().intersects(grid.parentWidget().geometry()))
 
             # 每个参数控件正上方一格 (row-1, 同列) 应是其文字标签（label-on-top）。
             for control, expected_text in (
@@ -301,8 +339,9 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 self.assertEqual(label_above.text(), expected_text)
                 self.assertEqual(label_above.font().pointSize(), 10)
 
-            # 控件宽恢复 legacy 四列排布，不因 Z-Scan 新功能而扩宽。
-            self.assertEqual(ui.cmb_main_zscan_direction.maximumWidth(), 50)
+            # 仅 Direction 扩宽以容纳 Center(Down)，其余三列仍保持既有宽度。
+            self.assertEqual(ui.cmb_main_zscan_direction.minimumWidth(), 120)
+            self.assertEqual(ui.cmb_main_zscan_direction.maximumWidth(), 120)
             self.assertEqual(ui.spb_main_zscan_step_nm.maximumWidth(), 50)
             self.assertEqual(ui.spb_main_zscan_num_steps.maximumWidth(), 50)
             self.assertEqual(ui.cmb_main_zscan_exposure.maximumWidth(), 60)
@@ -365,6 +404,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             direction="negative_z", step_um=0.3, num_steps=7, exposure_preset_ms=14, enabled=False,
         )
         z_scan.select_focus_plane = False
+        z_scan.return_to_initial_z = True
         cfg = AppConfig(z_scan=z_scan)
         host = _ZScanHost(app_config=cfg)
         try:
@@ -375,6 +415,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             self.assertEqual(ui.spb_main_zscan_num_steps.value(), 8)
             self.assertEqual(ui.cmb_main_zscan_exposure.currentData(), 14)
             self.assertFalse(ui.chk_main_zscan_enabled.isChecked())
+            self.assertTrue(ui.chk_main_zscan_return.isChecked())
             self.assertFalse(ui.chk_main_zscan_capture.isChecked())
         finally:
             host.close()
@@ -391,6 +432,188 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         finally:
             host.close()
 
+    def test_center_init_displays_single_side_layers_and_center_range(self):
+        z_scan = ZScanConfig(direction="center", num_steps=10)
+        host = _ZScanHost(app_config=AppConfig(z_scan=z_scan))
+        try:
+            host.setup_sim_zscan_module()
+
+            layers = host.ui.spb_main_zscan_num_steps
+            self.assertEqual(host.ui.cmb_main_zscan_direction.currentData(), "center")
+            self.assertEqual((layers.minimum(), layers.maximum()), (1, 500))
+            self.assertEqual(layers.value(), 5)
+        finally:
+            host.close()
+
+    def test_direction_change_updates_layers_range_and_clamps_before_persisting(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            layers = host.ui.spb_main_zscan_num_steps
+
+            with mock.patch.object(legacy_main, "save_app_config"):
+                layers.setValue(1001)
+                host.ui.cmb_main_zscan_direction.setCurrentIndex(
+                    host.ui.cmb_main_zscan_direction.findData("center")
+                )
+                self.assertEqual((layers.minimum(), layers.maximum()), (1, 500))
+                self.assertEqual(layers.value(), 500)
+                self.assertEqual(host.sim_app_config.z_scan.direction, "center")
+                self.assertEqual(host.sim_app_config.z_scan.num_steps, 1000)
+
+                layers.setValue(1)
+                host.ui.cmb_main_zscan_direction.setCurrentIndex(
+                    host.ui.cmb_main_zscan_direction.findData("positive_z")
+                )
+                self.assertEqual((layers.minimum(), layers.maximum()), (2, 1001))
+                self.assertEqual(layers.value(), 2)
+                self.assertEqual(host.sim_app_config.z_scan.num_steps, 1)
+        finally:
+            host.close()
+
+    def test_center_layers_persist_as_twice_the_single_side_count(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            with mock.patch.object(legacy_main, "save_app_config"):
+                host.ui.cmb_main_zscan_direction.setCurrentIndex(
+                    host.ui.cmb_main_zscan_direction.findData("center")
+                )
+                host.ui.spb_main_zscan_num_steps.setValue(7)
+
+            self.assertEqual(host.sim_app_config.z_scan.direction, "center")
+            self.assertEqual(host.sim_app_config.z_scan.num_steps, 14)
+        finally:
+            host.close()
+
+    def test_both_center_directions_initialize_and_round_trip_boundary_layers(self):
+        for direction in ("center", "center_down"):
+            for single_side_layers in (1, 7, 500):
+                with self.subTest(direction=direction, layers=single_side_layers):
+                    host = _ZScanHost(app_config=AppConfig(z_scan=ZScanConfig(
+                        direction=direction, num_steps=2 * single_side_layers,
+                        return_to_initial_z=False, enabled=True, select_focus_plane=False,
+                    )))
+                    try:
+                        host.setup_sim_zscan_module()
+                        layers = host.ui.spb_main_zscan_num_steps
+                        self.assertEqual(host.ui.cmb_main_zscan_direction.currentData(), direction)
+                        self.assertEqual((layers.minimum(), layers.maximum()), (1, 500))
+                        self.assertEqual(layers.value(), single_side_layers)
+
+                        host.on_main_zscan_setting_changed()
+                        loaded = legacy_main.load_app_config(host.sim_app_config.config_path)
+                        self.assertEqual(loaded.z_scan.direction, direction)
+                        self.assertEqual(loaded.z_scan.num_steps, 2 * single_side_layers)
+                        self.assertEqual(loaded.config_version, 19)
+                        self.assertFalse(loaded.z_scan.return_to_initial_z)
+                        self.assertTrue(loaded.z_scan.enabled)
+                        self.assertFalse(loaded.z_scan.select_focus_plane)
+
+                        payload = {"sim_control": legacy_main.app_config_to_dict(loaded)}
+                        legacy_main.MainWindow.apply_loaded_sim_settings_payload(host, payload)
+                        self.assertEqual(host.ui.cmb_main_zscan_direction.currentData(), direction)
+                        self.assertEqual(layers.value(), single_side_layers)
+                        self.assertFalse(host.ui.chk_main_zscan_return.isChecked())
+                    finally:
+                        host.close()
+
+    def test_center_direction_switch_preserves_single_side_layers_and_return(self):
+        host = _ZScanHost(app_config=AppConfig(z_scan=ZScanConfig(direction="center", num_steps=14)))
+        try:
+            host.setup_sim_zscan_module()
+            for direction in ("center_down", "center", "center_down"):
+                host.ui.cmb_main_zscan_direction.setCurrentIndex(
+                    host.ui.cmb_main_zscan_direction.findData(direction)
+                )
+                self.assertEqual(host.ui.spb_main_zscan_num_steps.value(), 7)
+                self.assertEqual(host.sim_app_config.z_scan.direction, direction)
+                self.assertEqual(host.sim_app_config.z_scan.num_steps, 14)
+                self.assertTrue(host.ui.chk_main_zscan_return.isChecked())
+                host._set_zscan_formal_controls_enabled(False)
+                self.assertFalse(host.ui.cmb_main_zscan_direction.isEnabled())
+                self.assertFalse(host.ui.chk_main_zscan_return.isEnabled())
+                host._set_zscan_formal_controls_enabled(True)
+                self.assertTrue(host.ui.cmb_main_zscan_direction.isEnabled())
+                self.assertTrue(host.ui.chk_main_zscan_return.isEnabled())
+        finally:
+            host.close()
+
+    def test_direction_changes_and_save_load_preserve_custom_stability(self):
+        from sim_control.z_stability import ZStabilitySettings
+
+        settings = ZStabilitySettings(
+            position_tolerance_um=0.03,
+            stability_band_um=0.01,
+            stable_duration_ms=250.0,
+            poll_interval_ms=5.0,
+            timeout_ms=3500.0,
+        )
+        host = _ZScanHost(app_config=AppConfig(z_scan=ZScanConfig(
+            direction="center", num_steps=14, stability=settings,
+        )))
+        try:
+            host.setup_sim_zscan_module()
+            for direction in ("center_down", "negative_z", "positive_z", "center"):
+                with self.subTest(direction=direction):
+                    host.ui.cmb_main_zscan_direction.setCurrentIndex(
+                        host.ui.cmb_main_zscan_direction.findData(direction)
+                    )
+                    self.assertIs(host.sim_app_config.z_scan.stability, settings)
+                    loaded = legacy_main.load_app_config(host.sim_app_config.config_path)
+                    self.assertEqual(loaded.z_scan.stability, settings)
+                    self.assertEqual(loaded.z_scan.direction, direction)
+
+            payload = {"sim_control": legacy_main.app_config_to_dict(loaded)}
+            legacy_main.MainWindow.apply_loaded_sim_settings_payload(host, payload)
+            self.assertEqual(host.sim_app_config.z_scan.stability, settings)
+        finally:
+            host.close()
+
+    def test_center_down_switch_clamps_only_when_entering_different_layers_semantics(self):
+        host = _ZScanHost(app_config=AppConfig(z_scan=ZScanConfig(num_steps=1000)))
+        try:
+            host.setup_sim_zscan_module()
+            direction = host.ui.cmb_main_zscan_direction
+            layers = host.ui.spb_main_zscan_num_steps
+            direction.setCurrentIndex(direction.findData("center_down"))
+            self.assertEqual((layers.minimum(), layers.maximum(), layers.value()), (1, 500, 500))
+            self.assertEqual(host.sim_app_config.z_scan.num_steps, 1000)
+            layers.setValue(1)
+            direction.setCurrentIndex(direction.findData("negative_z"))
+            self.assertEqual((layers.minimum(), layers.maximum(), layers.value()), (2, 1001, 2))
+            self.assertEqual(host.sim_app_config.z_scan.num_steps, 1)
+        finally:
+            host.close()
+
+    def test_center_direction_tooltip_and_control_text_fit_legacy_four_column_grid(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            host.show()
+            self.app.processEvents()
+            combo = host.ui.cmb_main_zscan_direction
+            for token in ("Center(Up)", "Center(Down)", "2N+1", "z0-N", "z0+N"):
+                self.assertIn(token, combo.toolTip())
+            self.assertEqual(QtGui.QFontInfo(combo.font()).family(), "Times New Roman")
+            self.assertEqual(combo.width(), 120)
+            option = QtWidgets.QStyleOptionComboBox()
+            combo.initStyleOption(option)
+            text_rect = combo.style().subControlRect(
+                QtWidgets.QStyle.CC_ComboBox, option, QtWidgets.QStyle.SC_ComboBoxEditField, combo,
+            )
+            self.assertGreaterEqual(text_rect.width(), combo.fontMetrics().horizontalAdvance("Center(Down)"))
+            controls = (combo, host.ui.spb_main_zscan_step_nm,
+                        host.ui.spb_main_zscan_num_steps, host.ui.cmb_main_zscan_exposure)
+            for left, right in zip(controls, controls[1:]):
+                self.assertFalse(left.geometry().intersects(right.geometry()))
+            container = combo.parentWidget()
+            self.assertLessEqual(container.geometry().bottom(), host.ui.grp_zscan.height() - 1)
+            for control in (*controls, host.ui.chk_main_zscan_capture, host.ui.btn_main_zscan_run):
+                self.assertTrue(container.rect().contains(control.geometry()), control.objectName())
+        finally:
+            host.close()
+
     def test_blocksignals_during_init_does_not_trigger_writeback(self):
         host = _ZScanHost()
         try:
@@ -400,11 +623,13 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 direction="negative_z", step_um=0.9, num_steps=3, exposure_preset_ms=20, enabled=False,
             )
             z_scan.select_focus_plane = False
+            z_scan.return_to_initial_z = True
             host.sim_app_config = AppConfig(z_scan=z_scan)
             host._init_zscan_module_from_config()
             self.assertEqual(host.setting_changed_calls, 0)
             # 控件确已被填充为新值（证明 _init 真改了控件，只是没触发回写）。
             self.assertEqual(host.ui.spb_main_zscan_num_steps.value(), 4)
+            self.assertTrue(host.ui.chk_main_zscan_return.isChecked())
             self.assertFalse(host.ui.chk_main_zscan_capture.isChecked())
         finally:
             host.close()
@@ -413,7 +638,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         host = _ZScanHost()
         try:
             host.setup_sim_zscan_module()
-            already_blocked = host.ui.spb_main_zscan_num_steps
+            already_blocked = host.ui.chk_main_zscan_return
             initially_unblocked = host.ui.chk_main_zscan_capture
             already_blocked.blockSignals(True)
             self.assertTrue(already_blocked.signalsBlocked())
@@ -424,7 +649,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             self.assertTrue(already_blocked.signalsBlocked())
             self.assertFalse(initially_unblocked.signalsBlocked())
         finally:
-            host.ui.spb_main_zscan_num_steps.blockSignals(False)
+            host.ui.chk_main_zscan_return.blockSignals(False)
             host.close()
 
     def test_setting_change_writes_back_to_config_and_saves(self):
@@ -442,6 +667,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                     host.ui.cmb_main_zscan_exposure.findData(20)
                 )
                 host.ui.chk_main_zscan_enabled.setChecked(True)
+                host.ui.chk_main_zscan_return.setChecked(False)
                 host.ui.chk_main_zscan_capture.setChecked(False)
             cfg = host.sim_app_config.z_scan
             self.assertEqual(cfg.direction, "negative_z")
@@ -449,6 +675,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             self.assertEqual(cfg.num_steps, 3)
             self.assertEqual(cfg.exposure_preset_ms, 20)
             self.assertTrue(cfg.enabled)
+            self.assertFalse(cfg.return_to_initial_z)
             self.assertFalse(cfg.select_focus_plane)
             self.assertIsNone(cfg.start_um)
             self.assertTrue(save_mock.called)
@@ -507,7 +734,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             host.close()
 
     # ---- 运行分派（无 Qt 依赖的薄方法）----
-    def test_run_blocking_dispatches_stage_only_when_capture_off(self):
+    def test_run_blocking_uses_position_test_and_writer_for_both_focus_settings(self):
         host = _ZScanHost()
         try:
             host.setup_sim_zscan_module()
@@ -515,49 +742,160 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             cfg = host.sim_app_config.z_scan
             stop_event = Event()
             status = mock.Mock()
-            with mock.patch.object(legacy_main, "run_z_scan_stage_only", return_value="R") as fn_mock, \
-                    mock.patch.object(legacy_main, "run_z_scan_autofocus") as auto_mock:
-                result = host._run_zscan_blocking(False, stage, cfg, stop_event, status)
-            self.assertEqual(result, "R")
-            auto_mock.assert_not_called()
-            fn_mock.assert_called_once()
-            kwargs = fn_mock.call_args.kwargs
-            self.assertIs(kwargs["stage_adapter"], stage)
-            self.assertIs(kwargs["z_scan_config"], cfg)
-            self.assertIs(kwargs["stop_event"], stop_event)
-            self.assertIs(kwargs["on_status"], status)
+            for selected in (False, True):
+                with self.subTest(selected=selected):
+                    cfg.select_focus_plane = selected
+                    core_result = SimpleNamespace(as_dict=lambda: {"status": "complete", "completed_steps": 3})
+                    with mock.patch.object(legacy_main, "run_z_scan_stability_test", return_value=core_result) as core, \
+                            mock.patch.object(legacy_main, "ZStabilityTestWriter") as writer_class:
+                        writer = writer_class.return_value
+                        writer.finish.return_value = {"save_status": "saved", "output_dir": "report"}
+                        result = host._run_zscan_blocking(
+                            stage, cfg, stop_event, status,
+                            output_dir="report", task_id="test-task", simulation_mode=True,
+                        )
+                    self.assertEqual(result["report"]["save_status"], "saved")
+                    self.assertEqual(result["completed_steps"], 3)
+                    writer.start.assert_called_once()
+                    writer.finish.assert_called_once()
+                    kwargs = core.call_args.kwargs
+                    self.assertIs(kwargs["stage_adapter"], stage)
+                    self.assertIsNot(kwargs["z_scan_config"], cfg)
+                    self.assertEqual(kwargs["z_scan_config"], cfg)
+                    self.assertIs(kwargs["stop_event"], stop_event)
+                    self.assertIs(kwargs["on_status"], status)
+                    self.assertIs(kwargs["on_record"], writer.submit_record)
+                    self.assertIs(kwargs["check_health"], writer.check_health)
+                    self.assertFalse(any(name in kwargs for name in ("camera_adapter", "slm_adapter", "daq_adapter")))
         finally:
             host.close()
 
-    def test_run_blocking_dispatches_autofocus_when_capture_on(self):
+    def test_run_blocking_snapshots_fixed_test_settings_without_overwriting_formal_settings(self):
+        from sim_control.z_stability import ZStabilitySettings
+
+        host = _ZScanHost()
+        try:
+            cfg = host.sim_app_config.z_scan
+            cfg.stability = ZStabilitySettings(
+                position_tolerance_um=0.05, stable_duration_ms=100.0, poll_interval_ms=10.0,
+            )
+            core_result = SimpleNamespace(as_dict=lambda: {"status": "complete"})
+            with mock.patch.object(legacy_main, "run_z_scan_stability_test", return_value=core_result) as core, \
+                    mock.patch.object(legacy_main, "ZStabilityTestWriter") as writer_class:
+                host._run_zscan_blocking(
+                    SimpleNamespace(), cfg, Event(), mock.Mock(),
+                    output_dir="report", task_id="fixed-test", simulation_mode=True,
+                )
+            snapshot = core.call_args.kwargs["z_scan_config"]
+            metadata = writer_class.call_args.args[1]
+            self.assertIsNot(snapshot, cfg)
+            self.assertEqual(snapshot.stability, cfg.stability)
+            self.assertEqual(metadata["z_scan"]["stability"], metadata["requested_stability"])
+            self.assertEqual(metadata["effective_position_check"], {
+                "mode": "single_read_after_return",
+                "position_tolerance_um": 0.01,
+                "first_query_delay_ms": 0.0,
+                "poll_interval_ms": 1.0,
+                "timeout_ms": 2000.0,
+                "timeout_action": "stop",
+                "observation_enabled": False,
+            })
+            terminal = writer_class.return_value.finish.call_args.args[0]
+            self.assertEqual(terminal["effective_position_check"], metadata["effective_position_check"])
+            self.assertEqual(terminal["requested_stability"], metadata["requested_stability"])
+            self.assertNotIn("effective_stability", metadata)
+            self.assertEqual(metadata["requested_stability"]["position_tolerance_um"], 0.05)
+            self.assertEqual(cfg.stability.position_tolerance_um, 0.05)
+            self.assertEqual(cfg.stability.stable_duration_ms, 100.0)
+        finally:
+            host.close()
+
+    def test_report_start_failure_blocks_the_core_and_report_finish_failure_is_visible(self):
         host = _ZScanHost()
         try:
             host.setup_sim_zscan_module()
-            cam, slm, daq = object(), object(), object()
-            host.sim_acquisition_controller = SimpleNamespace(
-                camera_adapter=cam, slm_adapter=slm, daq_adapter=daq,
-            )
             stage = SimpleNamespace(is_connected=True)
             cfg = host.sim_app_config.z_scan
-            stop_event = Event()
-            status = mock.Mock()
-            with mock.patch.object(legacy_main, "run_z_scan_autofocus", return_value="A") as auto_mock, \
-                    mock.patch.object(legacy_main, "run_z_scan_stage_only") as fn_mock:
+            with mock.patch.object(legacy_main, "run_z_scan_stability_test") as core, \
+                    mock.patch.object(legacy_main, "ZStabilityTestWriter") as writer_class:
+                writer_class.return_value.start.side_effect = OSError("report directory unavailable")
+                with self.assertRaisesRegex(OSError, "unavailable"):
+                    host._run_zscan_blocking(
+                        stage, cfg, Event(), mock.Mock(),
+                        output_dir="report", task_id="test-task", simulation_mode=True,
+                    )
+                core.assert_not_called()
+                writer_class.return_value.start.side_effect = None
+                writer_class.return_value.finish.side_effect = OSError("disk full")
+                core.return_value.as_dict.return_value = {
+                    "status": "complete", "completed_steps": 3, "failed_steps": 1,
+                }
                 result = host._run_zscan_blocking(
-                    True, stage, cfg, stop_event, status, selected_laser_nm=561
+                    stage, cfg, Event(), mock.Mock(),
+                    output_dir="report", task_id="test-task", simulation_mode=True,
                 )
-            self.assertEqual(result, "A")
-            fn_mock.assert_not_called()
-            kwargs = auto_mock.call_args.kwargs
-            self.assertIs(kwargs["stage_adapter"], stage)
-            self.assertIs(kwargs["camera_adapter"], cam)
-            self.assertIs(kwargs["slm_adapter"], slm)
-            self.assertIs(kwargs["daq_adapter"], daq)
-            self.assertIs(kwargs["daq_config"], host.sim_app_config.daq)
-            self.assertIs(kwargs["camera_config"], host.sim_app_config.camera)
-            self.assertIs(kwargs["timing"], host.sim_app_config.timing)
-            self.assertEqual(kwargs["laser_wavelength_nm"], 561)
-            self.assertFalse(kwargs["keep_captured_stack"])
+            host._on_zscan_move_success(result)
+            self.assertIn("save failed", host.ui.lbl_main_zscan_status.text())
+            self.assertIn("disk full", host.ui.lbl_main_zscan_status.toolTip())
+            self.assertNotIn("Report saved", host.ui.lbl_main_zscan_status.toolTip())
+        finally:
+            host.close()
+
+    def test_run_click_blocks_other_workers_and_failed_light_shutdown(self):
+        for busy_attr in ("_daq_test_thread", "_slm_connect_thread", "_cam_connect_thread"):
+            with self.subTest(worker=busy_attr):
+                host = _ZScanHost()
+                try:
+                    host.setup_sim_zscan_module()
+                    setattr(host, busy_attr, object())
+                    with mock.patch.object(legacy_main.qw.QMessageBox, "information"):
+                        host.on_main_zscan_run_clicked()
+                    host.stop_immediate_live_mode.assert_not_called()
+                    host.ensure_sim_runtime.assert_not_called()
+                    self.assertIsNone(host._zscan_move_thread)
+                finally:
+                    host.close()
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            host._immediate_live_active_or_pending.return_value = True
+            with mock.patch.object(legacy_main.qw.QMessageBox, "warning") as warning:
+                host.on_main_zscan_run_clicked()
+            warning.assert_called_once()
+            host.ensure_sim_runtime.assert_not_called()
+            self.assertIsNone(host._zscan_move_thread)
+        finally:
+            host.close()
+
+    def test_preview_must_stop_before_starting_a_test(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            host.sim_preview_active = True
+            host.stop_sim_preview.return_value = False
+            with mock.patch.object(legacy_main.qw.QMessageBox, "warning"):
+                host.on_main_zscan_run_clicked()
+            host.stop_sim_preview.assert_called_once_with(wait=True)
+            host.ensure_sim_runtime.assert_not_called()
+            self.assertIsNone(host._zscan_move_thread)
+        finally:
+            host.close()
+
+    def test_position_test_blocks_camera_slm_preview_and_daq_entrypoints(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            host._zscan_move_in_progress = True
+            host.sim_acquisition_controller = mock.Mock()
+            with mock.patch.object(legacy_main.qw.QMessageBox, "information"):
+                legacy_main.MainWindow.on_main_daq_test_clicked(host)
+            self.assertFalse(legacy_main.MainWindow.start_sim_preview(host))
+            legacy_main.MainWindow._activate_immediate_now(host, 1, 488)
+            legacy_main.MainWindow.on_immediate_ro_changed(host)
+            legacy_main.MainWindow.toggle_sim_slm_connection(host)
+            legacy_main.MainWindow.btn_sCMOS_connection_function(host)
+            host.ensure_sim_runtime.assert_not_called()
+            self.assertEqual(host.sim_acquisition_controller.mock_calls, [])
         finally:
             host.close()
 
@@ -592,11 +930,8 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         host = _ZScanHost()
         try:
             host.setup_sim_zscan_module()
-            # schema v14 defaults Select Focus Plane ON; this test exercises the stage-only
-            # worker path, so make that mode explicit without firing the persistence slot.
-            host.ui.chk_main_zscan_capture.blockSignals(True)
-            host.ui.chk_main_zscan_capture.setChecked(False)
-            host.ui.chk_main_zscan_capture.blockSignals(False)
+            host.ui.edit_main_savePath_folder.setText(str(PROJECT_ROOT / "data" / "sim_9frames"))
+            # Select Focus Plane is ON by default but no camera/SLM is connected.
             host.sim_acquisition_controller = SimpleNamespace(
                 stage_adapter=SimpleNamespace(is_connected=True),
                 connect_stage=mock.Mock(),
@@ -607,7 +942,21 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             self.assertTrue(host._zscan_move_in_progress)
             self.assertEqual(host.ui.btn_main_zscan_run.text(), "Cancel")
             self.assertFalse(host.ui.cmb_main_zscan_direction.isEnabled())
+            self.assertFalse(host.ui.btn_main_daq_test.isEnabled())
             self.assertTrue(host._zscan_move_thread.start_called)
+            host.sim_acquisition_controller.connect_stage.assert_not_called()
+            host.apply_connected_sim_camera_config.assert_not_called()
+            with mock.patch.object(host, "_run_zscan_blocking") as run:
+                host._zscan_move_worker._fn()
+            cfg_snapshot = run.call_args.args[1]
+            self.assertIsNot(cfg_snapshot, host.sim_app_config.z_scan)
+            self.assertEqual(cfg_snapshot.direction, host.sim_app_config.z_scan.direction)
+            self.assertEqual(cfg_snapshot.num_steps, host.sim_app_config.z_scan.num_steps)
+            self.assertIsNone(cfg_snapshot.start_um)
+            self.assertEqual(
+                run.call_args.kwargs["output_dir"].parent,
+                PROJECT_ROOT / "data" / "test_captures" / "z_stability_tests",
+            )
         finally:
             host.close()
 
@@ -632,8 +981,140 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         finally:
             host.close()
 
+    def test_return_status_events_update_the_zscan_status_label(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+
+            host._on_zscan_status("z_scan_return_starting", {"target_z_um": 12.5})
+            self.assertIn("Returning to initial Z", host.ui.lbl_main_zscan_status.text())
+
+            host._on_zscan_status("z_scan_returned", {"final_z_um": 12.49})
+            self.assertIn("Returned to initial Z", host.ui.lbl_main_zscan_status.text())
+            self.assertIn("12.49", host.ui.lbl_main_zscan_status.text())
+
+            host._on_zscan_status("z_scan_return_failed", {"error": "stage timeout"})
+            self.assertIn("Return failed", host.ui.lbl_main_zscan_status.text())
+            self.assertIn("stage timeout", host.ui.lbl_main_zscan_status.text())
+        finally:
+            host.close()
+
+    def test_position_progress_and_saved_result_keep_details_in_tooltip(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            for phase, label in (
+                ("position_check", "到位检查"),
+                ("position_passed", "到位通过"),
+            ):
+                with self.subTest(phase=phase):
+                    host._on_zscan_status("z_stability_test_progress", {
+                        "step_index": 2, "total_steps": 61, "phase": phase,
+                        "error_nm": 10.0, "failed_steps": 1, "record_kind": "step",
+                    })
+                    self.assertIn(f"{label} 2/61 +10.0 nm; F1", host.ui.lbl_main_zscan_status.text())
+                    self.assertNotIn("稳定", host.ui.lbl_main_zscan_status.text())
+            host._on_zscan_status("z_stability_test_progress", {
+                "step_index": 2, "total_steps": 61, "phase": "waiting_for_sdk",
+                "error_nm": None, "failed_steps": 1, "record_kind": "step",
+            })
+            self.assertIn("Wait SDK 2/61", host.ui.lbl_main_zscan_status.text())
+            host._on_zscan_move_success({
+                "status": "complete", "completed_steps": 61, "failed_steps": 2,
+                "return_outcome": {"requested": True, "attempted": True, "succeeded": False, "error": "timeout"},
+                "report": {"save_status": "saved", "output_dir": "reports/test"},
+            })
+            self.assertIn("2 failed", host.ui.lbl_main_zscan_status.text())
+            self.assertIn("Return failed", host.ui.lbl_main_zscan_status.text())
+            self.assertIn("Return failed", host.ui.lbl_main_zscan_status.toolTip())
+            self.assertIn("reports/test", host.ui.lbl_main_zscan_status.toolTip())
+            self.assertTrue(host.ui.lbl_main_zscan_status.text().startswith("Return failed;"))
+            host._on_zscan_move_success({
+                "status": "cancelled", "completed_steps": 0, "failed_steps": 0,
+                "return_outcome": {"requested": True, "attempted": False, "succeeded": False},
+                "report": {"save_status": "saved", "output_dir": "reports/test"},
+            })
+            self.assertTrue(host.ui.lbl_main_zscan_status.text().startswith("Return not attempted;"))
+            self.assertNotIn("Return failed", host.ui.lbl_main_zscan_status.toolTip())
+        finally:
+            host.close()
+
+    def test_close_waits_for_test_return_and_report_before_hardware_shutdown(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            host._zscan_move_thread = _FakeThread()
+            host._zscan_move_in_progress = True
+            host._zscan_move_stop_event = Event()
+            close_event = mock.Mock()
+            legacy_main.MainWindow.closeEvent(host, close_event)
+            close_event.ignore.assert_called_once()
+            close_event.accept.assert_not_called()
+            self.assertTrue(host._zscan_move_stop_event.is_set())
+            self.assertTrue(host._zscan_close_pending)
+            with mock.patch.object(legacy_main.QTimer, "singleShot") as later:
+                host._on_zscan_move_finished()
+            self.assertFalse(host._zscan_close_pending)
+            later.assert_called_once_with(0, host.close)
+        finally:
+            host.close()
+
+    def test_scan_failure_keeps_primary_status_and_includes_return_warning(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            host._on_zscan_status("z_scan_return_failed", {"error": "stage timeout"})
+
+            host._on_zscan_move_error("camera failed")
+
+            status = host.ui.lbl_main_zscan_status.text()
+            self.assertIn("camera failed", status)
+            self.assertIn("Return failed", status)
+            self.assertIn("stage timeout", status)
+        finally:
+            host.close()
+
+    def test_move_success_reads_return_outcome_from_attribute_or_metadata(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            result_with_attribute = SimpleNamespace(
+                positions_visited=(1.0, 2.0),
+                return_outcome=SimpleNamespace(
+                    requested=True,
+                    attempted=True,
+                    succeeded=True,
+                    target_z_um=1.0,
+                    final_z_um=1.01,
+                    error="",
+                ),
+            )
+            host._on_zscan_move_success(result_with_attribute)
+            self.assertIn("moved 2 positions", host.ui.lbl_main_zscan_status.text())
+            self.assertIn("returned to initial Z", host.ui.lbl_main_zscan_status.text())
+
+            result_with_metadata = SimpleNamespace(
+                best_z_um=2.0,
+                metadata={
+                    "z_scan": {
+                        "return_outcome": {
+                            "requested": True,
+                            "attempted": True,
+                            "succeeded": False,
+                            "error": "stage timeout",
+                        }
+                    }
+                },
+            )
+            host._on_zscan_move_success(result_with_metadata)
+            self.assertIn("best focus z=2.00 um", host.ui.lbl_main_zscan_status.text())
+            self.assertIn("return failed", host.ui.lbl_main_zscan_status.text())
+            self.assertIn("stage timeout", host.ui.lbl_main_zscan_status.text())
+        finally:
+            host.close()
+
     # ---- 轮询让路 ----
-    def test_poll_skips_during_zscan_move_unless_forced(self):
+    def test_poll_skips_during_zscan_move_even_when_forced(self):
         host = _ZScanHost()
         try:
             host.setup_sim_zscan_module()
@@ -646,7 +1127,64 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             host.poll_sim_stage_position(force=False)
             self.assertEqual(host.ui.lbl_z_position_value.text(), "-- um")
             host.poll_sim_stage_position(force=True)
-            self.assertEqual(host.ui.lbl_z_position_value.text(), "5.00 um")
+            self.assertEqual(host.ui.lbl_z_position_value.text(), "-- um")
+            host.sim_acquisition_controller.get_stage_position_um.assert_not_called()
+        finally:
+            host.close()
+
+    def test_formal_position_reader_cache_prevents_even_forced_sdk_queries(self):
+        host = _ZScanHost()
+        try:
+            host.setup_sim_zscan_module()
+            read_position = mock.Mock(side_effect=AssertionError("GUI must not query the active SDK"))
+            stage = SimpleNamespace(position_session_active=True, latest_position_um=4138.06)
+            host.sim_acquisition_controller = SimpleNamespace(
+                get_stage_position_um=read_position, stage_adapter=stage, is_busy=True,
+            )
+            host.poll_sim_stage_position(force=True)
+            self.assertEqual(host.ui.lbl_z_position_value.text(), "4138.06 um")
+            legacy_main.MainWindow.slot_handle_sim_z_scan_complete(host, 4137.96, [])
+            self.assertEqual(host.ui.lbl_z_position_value.text(), "4137.96 um")
+            for phase in ("pre_capture_check", "capture_monitor", "post_capture_check", "position_check_passed"):
+                host._on_zscan_status(phase, {"position_um": 4137.86, "error_nm": 0.0, "plane_index": 2})
+                self.assertEqual(host.ui.lbl_z_position_value.text(), "4137.86 um")
+            read_position.assert_not_called()
+        finally:
+            host.close()
+
+    def test_formal_close_requests_cancel_and_reschedules_without_shutdown(self):
+        host = _ZScanHost()
+        try:
+            host.sim_acquisition_controller = SimpleNamespace(
+                is_busy=True, stage_adapter=SimpleNamespace(position_session_active=True),
+                stop=mock.Mock(), shutdown=mock.Mock(),
+            )
+            event = mock.Mock()
+            with mock.patch.object(legacy_main.QTimer, "singleShot") as later:
+                legacy_main.MainWindow.closeEvent(host, event)
+                legacy_main.MainWindow.closeEvent(host, event)
+            self.assertEqual(event.ignore.call_count, 2)
+            event.accept.assert_not_called()
+            host.sim_acquisition_controller.stop.assert_called_once()
+            host.sim_acquisition_controller.shutdown.assert_not_called()
+            self.assertEqual(later.call_count, 2)
+            later.assert_called_with(50, host.close)
+        finally:
+            host.close()
+
+    def test_formal_report_events_show_saved_images_errors_and_finalizing(self):
+        host = _ZScanHost()
+        try:
+            cases = [
+                ("z_position_completed_batch_preserved", {"output_paths": ["F:/data/raw-0001.tif"]}, "完整 SIM9 已保留", "F:/data/raw-0001.tif"),
+                ("z_position_report_failed", {"errors": ["disk full", "report incomplete"]}, "保存失败", "disk full\nreport incomplete"),
+                ("z_position_report_finalizing", {"message": "Waiting for writer"}, "正在保存", "Waiting for writer"),
+            ]
+            for event, payload, status_text, detail in cases:
+                with self.subTest(event=event):
+                    legacy_main.MainWindow.slot_handle_sim_acquisition_status(host, event, payload)
+                    self.assertIn(status_text, host.ui.lbl_main_zscan_status.text())
+                    self.assertIn(detail, host.ui.lbl_main_zscan_status.toolTip())
         finally:
             host.close()
 

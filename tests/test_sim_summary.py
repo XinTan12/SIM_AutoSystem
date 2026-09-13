@@ -412,9 +412,9 @@ class SimSettingsSummaryTests(unittest.TestCase):
         self.assertNotIn("  scan_moves:", summary)
         self.assertIn("  image_layers: 13", summary)
         self.assertIn("  total_distance_um: 4.800", summary)
-        self.assertIn("  estimated_move_only_time_ms: 325.000", summary)
+        self.assertIn("  estimated_move_only_time_ms: 600.000", summary)
         # 默认 capture 模型每层波形含 2×1000 µs guard；guard 默认值改动会同步影响该值。
-        self.assertIn("  estimated_move_capture_time_ms: 531.492", summary)
+        self.assertIn("  estimated_move_capture_time_ms: 806.492", summary)
         self.assertNotIn("  estimated_scan_time_ms:", summary)
         self.assertNotIn("  exposure_preset_ms:", summary)
         self.assertIn("  actual_exposure_us: 13884", summary)
@@ -452,6 +452,7 @@ class SimSettingsSummaryTests(unittest.TestCase):
                 scan_move_count=2,
                 restore_ms=30.0,
                 fixed_overhead_ms=9.0,
+                return_to_initial_z=True,
             ),
             ZScanTimingRunRecord.for_test(
                 mode="zscan_stage_plus_capture",
@@ -469,6 +470,7 @@ class SimSettingsSummaryTests(unittest.TestCase):
                 tiff_write_ms=7.0,
                 restore_ms=30.0,
                 fixed_overhead_ms=27.0,
+                return_to_initial_z=True,
             ),
         ]
 
@@ -486,6 +488,100 @@ class SimSettingsSummaryTests(unittest.TestCase):
 
         self.assertIn(f"  estimated_move_only_time_ms: {expected_move_ms:.3f}", summary)
         self.assertIn(f"  estimated_move_capture_time_ms: {expected_capture_ms:.3f}", summary)
+
+    def test_build_sim_settings_summary_uses_center_actual_layers_and_travel_eta(self):
+        from sim_control.models import AppConfig, ZScanConfig
+        from sim_control.summary import build_sim_settings_summary
+
+        for direction in ("center", "center_down"):
+            for should_return, expected_ms in ((False, 150.0), (True, 200.0)):
+                with self.subTest(direction=direction, return_on=should_return):
+                    config = AppConfig(
+                        z_scan=ZScanConfig(
+                            enabled=True,
+                            direction=direction,
+                            step_um=0.1,
+                            num_steps=4,
+                            return_to_initial_z=should_return,
+                        )
+                    )
+
+                    summary = build_sim_settings_summary(config, z_scan_timing_records=())
+
+                    self.assertIn("  image_layers: 5", summary)
+                    self.assertIn("  total_distance_um: 0.400", summary)
+                    self.assertIn(f"  estimated_move_only_time_ms: {expected_ms:.3f}", summary)
+
+    def test_position_test_summary_is_available_with_enable_off_and_ignores_focus_selection(self):
+        from sim_control.models import AppConfig, ZScanConfig
+        from sim_control.summary import build_sim_settings_summary
+
+        summaries = []
+        for select_focus_plane in (False, True):
+            config = AppConfig(z_scan=ZScanConfig(
+                enabled=False, select_focus_plane=select_focus_plane, num_steps=2,
+                return_to_initial_z=False,
+            ))
+            summary = build_sim_settings_summary(config, z_scan_timing_records=())
+            summaries.append(summary)
+            self.assertIn("Test Z-Scan（SDK Z 位置回读）:", summary)
+            self.assertIn("SDK 成功返回后立即开始首次到位检查，不设置额外等待。", summary)
+            self.assertIn("测试固定标准：单次目标误差 ≤ 10 nm", summary)
+            self.assertIn("到位通过后立即进入下一次运动", summary)
+            self.assertIn("SDK 返回后检查超时 2000 ms，超时停止扫描", summary)
+            self.assertIn("不执行连续稳定确认或观察", summary)
+            self.assertNotIn("test_observation_ms:", summary)
+            self.assertNotIn("计划观察时间:", summary)
+            self.assertIn("查询目标周期 1 ms", summary)
+            self.assertIn("实际间隔和 SDK 调用耗时以报告为准", summary)
+            self.assertIn("不采图、不执行 SIM9", summary)
+            self.assertIn("不受 Enable 或 Select Focus Plane 影响", summary)
+            self.assertIn("移动前、SDK 命令期间和返回后检查", summary)
+            self.assertIn("不等于独立的 10 nm 机械精度测量", summary)
+            self.assertNotIn("estimated_move_only_time_ms:", summary)
+        self.assertEqual(summaries[0], summaries[1])
+
+    def test_position_test_standard_is_fixed_when_formal_config_uses_legacy_values(self):
+        from sim_control.models import AppConfig
+        from sim_control.summary import build_sim_settings_summary
+        from sim_control.z_stability import ZStabilitySettings
+
+        config = AppConfig()
+        config.z_scan.stability = ZStabilitySettings(
+            position_tolerance_um=0.05, stable_duration_ms=100.0, poll_interval_ms=10.0,
+        )
+        summary = build_sim_settings_summary(config, z_scan_timing_records=())
+        formal, test = summary.split("Test Z-Scan（SDK Z 位置回读）:", 1)
+        self.assertIn("单次目标误差 ≤ 10 nm", formal)
+        self.assertNotIn("连续合格", formal)
+        self.assertIn("查询目标周期 1 ms", formal)
+        self.assertIn("测试固定标准：单次目标误差 ≤ 10 nm", test)
+        self.assertIn("SDK 成功返回后立即开始首次到位检查，不设置额外等待。", test)
+        self.assertIn("查询目标周期 1 ms", test)
+        self.assertNotIn("至少 11 次", test)
+        self.assertNotIn("连续合格", test)
+        self.assertEqual(config.z_scan.stability.position_tolerance_um, 0.05)
+
+    def test_position_test_ignores_legacy_observation_time_without_changing_history_eta(self):
+        from sim_control.models import AppConfig, ZScanConfig
+        from sim_control.summary import build_sim_settings_summary
+
+        config = AppConfig(z_scan=ZScanConfig(
+            enabled=True, num_steps=2, return_to_initial_z=True,
+        ))
+        short_summary = build_sim_settings_summary(config, z_scan_timing_records=())
+        config.z_scan.test_observation_ms = 2500.0
+        long_summary = build_sim_settings_summary(config, z_scan_timing_records=())
+
+        self.assertEqual(short_summary, long_summary)
+        self.assertIn("首层定位与 Return 使用同一规则", long_summary)
+        self.assertIn("稳定窗口、漂移和峰峰值均未测量", long_summary)
+        self.assertNotIn("计划观察时间", long_summary)
+        self.assertIn("历史位移/采图 ETA 不代表本测试总时长", long_summary)
+        self.assertEqual(
+            [line for line in short_summary.splitlines() if "estimated_move_" in line],
+            [line for line in long_summary.splitlines() if "estimated_move_" in line],
+        )
 
 
 if __name__ == "__main__":

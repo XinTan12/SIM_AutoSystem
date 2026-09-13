@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -305,6 +306,14 @@ class MoveResult:
     final_um: float
 
 
+@dataclass(frozen=True)
+class RawMoveResult:
+    """同步 ``MIC_DataSet`` 结果，不调用单位转换函数。"""
+
+    retcode: int
+    final_dev: int
+
+
 def _initialized_data() -> MIC_Data:
     """构造一个"所有 tolerance/speed 置 -1"的 ``MIC_Data`` 结构体。
 
@@ -398,6 +407,17 @@ class Ti2Stage:
             ctypes.POINTER(ctypes.c_int32),
         ]
         self._dll.MIC_Convert_Phys2Dev.restype = ctypes.c_int32
+        # Older vendor DLLs may omit this optional test capability. Ordinary
+        # movement remains available; a monitored session will reject it.
+        convert_params = getattr(self._dll, "MIC_Convert_GetParams", None)
+        if convert_params is not None:
+            convert_params.argtypes = [
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_wchar),
+            ]
+            convert_params.restype = ctypes.c_int32
 
     def get_device_list(self) -> list[int]:
         count = ctypes.c_uint32(0)
@@ -455,24 +475,57 @@ class Ti2Stage:
         }
 
     def read_z_position_um(self) -> float:
+        return self.dev_to_um(self.read_z_position_dev())
+
+    def read_z_position_dev(self) -> int:
+        """Read only ``MIC_DataGet``; safe alongside one synchronous DataSet.
+
+        Nikon ``new_mic_sdk2.h`` explicitly permits DataGet from any thread
+        during DataSet. No other SDK call is made in this method.
+        """
         data = _initialized_data()
         data.uiDataUsageMask = MIC_DATA_MASK_ZPOSITION
         ret = self._dll.MIC_DataGet(ctypes.byref(data))
         self._raise_if_error(ret, "MIC_DataGet failed")
-        return self.dev_to_um(data.iZPOSITION)
+        return int(data.iZPOSITION)
 
     def move_z_um(self, target_um: float, speed: int = 1, tolerance: int = 0) -> MoveResult:
         target_dev = self.um_to_dev(target_um)
+        result = self.move_z_dev(target_dev, speed=speed, tolerance=tolerance)
+        final_um = self.dev_to_um(result.final_dev) if result.retcode == LX_OK else float("nan")
+        return MoveResult(retcode=result.retcode, final_dev=result.final_dev, final_um=final_um)
+
+    def move_z_dev(self, target_dev: int, speed: int = 1, tolerance: int = 0) -> RawMoveResult:
+        """Execute one synchronous Z DataSet without any SDK conversion call."""
+        if isinstance(target_dev, bool) or int(target_dev) != target_dev or not -(2**31) <= target_dev < 2**31:
+            raise ValueError("Z device target must be an int32 value.")
         data_in = _initialized_data()
         data_out = _initialized_data()
         data_in.uiDataUsageMask = MIC_DATA_MASK_ZPOSITION
-        data_in.iZPOSITION = target_dev
+        data_in.iZPOSITION = int(target_dev)
         data_in.iZPOSITIONSpeed = speed
         data_in.iZPOSITIONTolerance = tolerance
-        ret = self._dll.MIC_DataSet(ctypes.byref(data_in), ctypes.byref(data_out), True)
-        if ret != LX_OK:
-            return MoveResult(retcode=ret, final_dev=data_out.iZPOSITION, final_um=float("nan"))
-        return MoveResult(retcode=ret, final_dev=data_out.iZPOSITION, final_um=self.dev_to_um(data_out.iZPOSITION))
+        self.last_z_move_timing = {"clock": "perf_counter", "started_monotonic_s": time.perf_counter()}
+        try:
+            ret = self._dll.MIC_DataSet(ctypes.byref(data_in), ctypes.byref(data_out), True)
+        finally:
+            self.last_z_move_timing["finished_monotonic_s"] = time.perf_counter()
+        return RawMoveResult(retcode=int(ret), final_dev=int(data_out.iZPOSITION))
+
+    def get_z_conversion_params(self) -> tuple[float, str]:
+        """Return the SDK device-to-physical coefficient and physical unit.
+
+        Call before concurrent DataGet/DataSet. The adapter verifies the
+        multiplication against Dev2Phys rather than assuming a zero offset.
+        """
+        function = getattr(self._dll, "MIC_Convert_GetParams", None)
+        if function is None:
+            raise Ti2SdkError("SDK does not support MIC_Convert_GetParams for monitored Z movement.")
+        coefficient = ctypes.c_double(0.0)
+        unit = ctypes.create_unicode_buffer(64)
+        ret = function(MIC_DATA_MASK_ZPOSITION, ctypes.byref(coefficient), len(unit), unit)
+        self._raise_if_error(ret, "MIC_Convert_GetParams failed")
+        return float(coefficient.value), unit.value
 
     def dev_to_um(self, value: int) -> float:
         out = ctypes.c_double(0.0)

@@ -5,6 +5,68 @@
 - 每条记录至少包含：日期、决策、原因、影响。
 - 普通操作、临时讨论和纯执行细节不写入本文件。
 
+## 2026-09-12
+
+### 决策：LED 电源采用独立串口控制，启动和正常退出均确认关闭
+- 原因：主 GUI 需要独立的照明输出开关，用户确认自动识别电源并在启动、退出关灯；不能用按钮点击或写入成功推断硬件状态。
+- 影响：配置 schema v19 新增机器级 `led_power`，默认 USB VID/PID 为 `0416:5011`、9600/8N1、1000 ms 超时，只有唯一匹配才自动连接。`OUT0/OUT1` 后按 `STATUS?` 原始字节 bit 6 确认，异常状态为未知，重试先恢复 OFF。电压电流及 ON 状态不保存、不恢复，旧实验配置不覆盖本机连接设置。独立 QThread 持有串口，不依赖 MCU、DAQ 或 SIM9 的生命周期；退出关灯失败必须明确提示。
+
+## 2026-09-11
+
+### 决策：正式 Z 采集使用拍前、拍后单次到位检查，采集中持续记录位置
+- 原因：用户要求正式采集采用与 Test 类似的立即单次到位放行，同时记录曝光期间的 SDK Z 回读；已确认拍后同样单次检查、采集中有效超差只记录，并覆盖选焦模式。
+- 影响：v18 新增独立 `acquisition_position_check`，默认 ≤10 nm、目标 1 ms、2 秒；旧稳定参数保持兼容但不覆盖新正式逻辑。逐层 SIM9、选焦单帧、最佳面 SIM9 在同步移动后立即新查询，采集完整并校验后必须再发起新查询才可推进；Return 同规则独立记录。正式 session 在回读暂停时才移动/转换，采集中单 reader 与相机/DAQ 并发；SDK/无效/越界/保存错误停止后续采集，SDK 迟报错误优先于取消，所有在途调用结束后才能 Return/释放设备。最佳面仍使用获选层实测坐标，在正式 RO/曝光恢复后定位。高频数据由独立有界 writer 写入本次图像目录的 `z_position_records`，TIFF/GUI 只含摘要与路径；拍后失败仍保存完整图像，最终失败 SIM9 不进入重建/决策。任务、图像完整、单次到位和保存状态分开，未测持续稳定不称稳定通过。Test 规则与旧报告不变；本条取代此前关于正式采集继续连续稳定检查的当前行为说明。
+
+### 决策：Test Z-Scan 取消 SDK 返回后的固定首查等待
+- 原因：用户要求每次移动后立即查询是否到位，取消此前 0.5 ms 的首次检查延时，其余单次到位流程保持。
+- 影响：Test 的有效 `first_query_delay_ms=0.0`，确认 SDK 成功返回后立即发起新的到位查询，不添加固定等待，也不等待移动中轮询的下一节拍。返回前开始、跨返回边界或成功通知前的背景查询不能替代本次检查；在途查询先完成，仍只允许一个 DataGet。单次误差 ≤10 nm 即推进，未通过目标 1 ms 重查，返回后 2 秒超时停止；首层、层间、零位移及 Return 共用，正式采集不变。v3 报告继续记录实际首查延迟，线程调度或在途查询收尾导致的延迟不能伪写为零；配置仍 v17，旧报告不改写。本条仅取代 2026-09-10 单次到位决策中的 0.5 ms 首查等待，其余判定、保存及资源收尾约束继续有效。
+
+## 2026-09-10
+
+### 决策：Test Z-Scan 在返回后延迟 0.5 ms，以单次到位回读推进
+- 原因：用户要求测量更紧凑的逐次移动与到位过程，取消 Test 原有的连续确认和固定观察，并明确保留移动期间回读、≤10 nm 边界、后续 1 ms 周期及 2 秒超时停止。
+- 影响：Test 以 SDK 成功返回 +0.5 ms 为首次有效查询的最早开始时刻，单次有效误差 ≤10 nm 即推进，提前或跨边界的背景读数只记录。首层、层间、零位移及 Return 共用；超时停止后续扫描，资源收尾后按 Return 设置返程。正式采集的连续稳定逻辑和配置不变，schema 仍 v17，旧观察字段仅保留兼容。报告 v3 使用独立 effective_position_check/position_check，保存实际首查延迟、查询次数、通过误差及全程轨迹；持续稳定与观察指标为未测量，不伪造为零。此条取代下方 2026-09-10 全程回读决策中的 Test 11次/10ms 确认、观察及超时继续部分；并发安全、原始单位、计时来源、异步保存与旧报告保留规则继续有效。
+
+### 决策：Test Z-Scan 全程并发 SDK 回读，固定测试标准，分开报告移动、到位与确认
+- 原因：用户需要逐次区分物镜移动调用、回读到位及到位后稳定过程；旧同步返回后采样无法观察移动期间变化，GetTickCount64 在本机 15.625 ms 粒度且旧配置覆盖了测试标准。
+- 影响：Z移动/稳定/关联DAQ短时戳统一 perf_counter，报告动态记录时钟来源和分辨率。本机QPC报告100ns，不能等同1ms采样或10nm精度。Test固定±10nm、≥10ms、目标1ms、≥11次，20nm峰峰值、返回后2s检查，观察时长仍可配置；正式采集保持配置及同步返回后才开始检查。专用session持生命周期锁，预转换/验证全部目标与换算系数，并发区仅原始DataGet+DataSet，只有一个移动和一个采样线程；取消/异常不得提前Return或关闭。Test可累计命令期间稳定窗口，但成功返回后须取得query-start不早于返回的新合格读数。报告v2以命令开始为0，分开SDK调用、首次回读到位、最终合格窗口及软件确认，首条到位和零位移明确标记局限；原始完整轨迹不插值、不重复输出，保存路径及无采图/无照明边界保持。此条取代2026-09-08中Test仅在移动结束后观察及共享配置值的部分，旧报告不改写，schema仍v17。
+
+## 2026-09-09
+
+### 决策：Test Z-Scan 报告统一保存在项目测试数据目录
+- 原因：用户要求将位置测试报告集中到 `F:\SIM_AutoSystem\data\test_captures\z_stability_tests`，并确认下划线前的反斜杠仅为文字转义。
+- 影响：Test Z-Scan 复用项目 `TEST_CAPTURE_ROOT`，在 `data/test_captures/z_stability_tests` 下按时间和任务ID创建独占子目录；不再使用主界面 Save Path。正式图像保存位置、编号、位置检查、观察和异步写入行为不变。本条取代 2026-09-08 决策中测试报告使用 Save Path 的部分。
+
+## 2026-09-08
+
+### 决策：Test Z-Scan 固定为逐层位置测试，共享到位标准改为 10 nm / 10 ms / 目标 1 ms
+- 原因：
+  用户要求在无样品、无照明、无 SIM9 采集的条件下，观察每次移动后的 SDK Z 回读是否到位及随后是否漂移，并保存每步数据；不再让测试按钮随 Select Focus Plane 切换为拍图选焦。
+- 影响：
+  schema v17 增加 `z_scan.test_observation_ms=1000.0`，v16 迁移仅补该字段并保留显式自定义稳定设置；当前配置、默认值、生产示例的到位标准更新为 ±10 nm、至少 10 ms 和 11 次连续合格查询，目标查询周期 1 ms，峰峰值 20 nm、检查超时 2000 ms 保留。轮询按查询起始时刻调度，跳过错过时刻并记录实际时序，不能宣称硬实时 1 kHz。Test 使用 Direction/Step/Layers/Return，逐层到位检查后固定观察 1 秒；到位超时或观察超差记录不合格并继续，SDK/无效/越界/取消/保存错误停止并保 partial，Return 独立检查与观察。正式 SIM9 仍必须通过稳定门控，不能继承测试的超差继续策略。报告由有界独立 writer 保存至 Save Path 下独占目录，不占图像编号、不进入正式采集耗时历史；运行完成、位置合格、保存完成分别表达。主 GUI 保留 150 px 四列布局，原隐藏状态标签移到标题旁，详细结果与路径通过 tooltip 展示。测试与预览/照明/DAQ/其它 Z 工作互斥，关窗口须先取消测试、完成返程和报告处理再关闭共享 stage。SDK 回读不能替代独立机械或光学计量；真机验证仍待进行。
+
+### 决策：Z-Scan 在同步移动后增加可配置的回读稳定检查，并保留诊断轨迹
+- 原因：
+  beads 往返层扫出现焦点/轴向宽度疑问；代码核查确认 Nikon 同步调用被直接当作成像条件，单次回读偏差不会阻止采集，现有记录也无法验证曝光前的稳定窗口。
+- 影响：
+  schema v16 新增 `z_scan.stability`；默认连续 100 ms 内所有读数距目标不超过 50 nm、窗口峰峰值不超过 20 nm，计划轮询间隔 10 ms、返回后检查超时 2000 ms。参数可配置且为待真机验证的初始值，0 ms 对照仍需有效且到位的读数。raw Z-stack、选焦/最佳焦面、stage-only 和 Return 共用检查；失败时阻止后续曝光，Return 失败不覆盖采集主结果。原有串行采层、SDK 速度/容差档、DAQ 波形、GUI 布局与无同步磁盘 I/O 约束保留。raw TIFF 记录稳定轨迹/运动时间和实际波形/可用硬件时戳，严格区分提交 UTC、软件消费时刻、进程单调时钟与相机时钟。回读门槛不等同于光学稳定或机械回差标定；无测量依据时不添加补偿位移，阻塞的厂商调用仍无法由 Python 强制中断。
+
+## 2026-09-03
+
+### 决策：Center 扩展为双向对称扫描，Save Path 预览最多两行且不影响实际命名
+- 原因：
+  用户需要以同一初始焦面向上或向下执行对称扫描，并要求修复 Folder 输入框遮挡 Browse、Next 长文件名裁切的问题；已有 Center 配置、Return 安全语义和紧凑四列 Z-Scan 布局必须保留。
+- 影响：
+  ① 旧 `center` 仅改显示名为 `Center(Up)`，新增 `center_down` 显示为 `Center(Down)`，schema 保持 v15，不重写旧配置；旧程序不保证识别新保存的 `center_down`。两者 `Layers=N` 均为单侧层数 1–500，内部 `num_steps=2N`，实际采集 `2N+1` 层。Center(Up) 按 `z0-N·step … z0 … z0+N·step`，Center(Down) 按相反次序；仅位置计划决定次序，图像、TIFF、CSV 和坐标元数据不再次排序，同分 SML 仍取先扫描到的层。② 继续单次快照任务锚点、运动前预检全部位置，并复用原 Return 所有权、安全清理、正式最佳层 SIM9 后返程与返程失败保数合同。GUI/校验/ETA 共用两种 Center 判定；移动距离均为无返程 `3N·step`、有返程 `4N·step`，run-level 历史按 direction/Return 隔离。文件名保留 Center(Up) 的 `C`，Center(Down) 使用 `CD`，层数均为实际值。③ Z-Scan 保留 150 px、`layoutWidget(0,20,312,121)` 和四列，Direction 固定 120 px、Times New Roman 12 pt，水平间距 4 px。④ Save Path 改为标签/输入框/Browse 三列，Folder 可伸缩且最小宽度 0，Browse 固定 32 px；Next 使用 Arial 10 pt、左对齐、水平 `QSizePolicy.Ignored`，按字体宽度最多排两行，仍超长时仅第二行中间省略并保留编号/扩展名，完整路径保留 tooltip，文字/尺寸/字体变化后重新排版。⑤ Save Path 高度上限 180 px，配置列/父组/滚动内容同步增加 20 px，禁止为两行预览挤压 Z-Scan；所有静态改动仍按 `.ui → pyuic5 → main.py` 边界。本决策取代 2026-09-02 的单一 Center 显示与 72 px Direction 宽度，其它 Return、采集、异步 writer 和重建边界不变。
+
+## 2026-09-02
+
+### 决策：Z-Scan 新增 Center 单侧层数语义与任务级 Return，返程失败不得覆盖采集主结果
+- 原因：
+  原有 Up/Down 单向层扫不能直接以当前焦面为中心对称取层；成功、取消和失败后的落点又固定为末层、最佳层或当前安全位置，不便于重复任务保持同一焦面基准。用户要求保留主 GUI 四列紧凑布局，同时增加 Center 与可关闭的 Return，并明确返程异常不能牺牲已采完整数据。
+- 影响：
+  ① Direction 对外显示 `Up / Down / Center`，内部保持 `positive_z / negative_z / center`。Up/Down 的 `Layers` 继续表示总层数 2–1001，内部 `num_steps=Layers-1`；Center 的 `Layers=N` 表示焦面单侧层数 1–500，内部保存偶数 `num_steps=2N`，实际位置固定为 `z0-N·step … z0 … z0+N·step` 共 `2N+1` 层。首次运动前只允许快照一次任务锚点 `z0`，并用同一计划预检全部位置；非法 direction 显式报错。② schema 升至 v15，新增严格布尔字段 `z_scan.return_to_initial_z` 且默认 `true`；旧配置迁移默认开启，历史 `return_to_start_on_cancel` 删除且不映射。③ Return ON 时，stage-only、Test autofocus、raw Z-stack 与正式 autofocus 的成功/取消/失败路径均在 camera disarm、DAQ 全低及必要的正式 RO/曝光恢复后 best-effort 回 `z0`；返程不受已置位 stop event 阻止。正式 autofocus 必须先在最佳层完成最终 SIM9，再清理并返程。Return OFF 时 stage-only/raw 停末层，autofocus 停最佳层。④ `ZReturnOutcome` 挂接扫描结果、Z-stack partial/terminal result 与正式 `AcquisitionBatch.metadata["z_scan"]`；返程失败发 `z_scan_return_failed`，但完整 TIFF/SIM9 仍继续保存、重建和发布，原 complete/cancelled/failed 主状态不变。⑤ 文件名 Center token 为 `C`，层数使用实际 `2N+1`；ETA 中 Center 无返程移动距离为 `3N·step`、有返程为 `4N·step`；run-level timing history 按 direction/Return 隔离，旧记录视为 Return OFF，per-step 样本仍复用。⑥ 主 GUI 继续保留 150 px、`layoutWidget(0,20,312,121)` 与四列横排，仅 Direction 最大宽度由 50 px 放宽到 72 px，并在 Enable 右侧静态增加默认勾选的 Return。本决策取代 2026-08-24 中“Direction 固定 50 px、所有 Layers 都是总层数、schema v14”的对应部分，也取代 2026-08-22 中“正常/取消始终停末层、最佳层或当前位置”的落点约定；三态采集分派、异步 writer 与单平面重建边界保持不变。
+
 ## 2026-08-25
 
 ### 决策：SIM9 inter-frame gap 改由 DCAM 原始 timing 计算并固定加 500 µs，50 ms 仅作异常回退

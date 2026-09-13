@@ -23,18 +23,30 @@
     - 修改 .ui 文件后必须重新生成 ``.py`` 并跑本测试，确认控件名/几何/字体未漂移。
 """
 
+import os
 import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from PyQt5 import QtCore, QtTest, QtWidgets
+from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+
+def load_windows_gui_fonts():
+    """Keep offscreen geometry checks on the same Arial/Times metrics as Windows."""
+    if sys.platform != "win32":
+        return
+    font_root = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    for name in ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf", "times.ttf", "timesbd.ttf"):
+        font_path = font_root / name
+        if font_path.is_file():
+            QtGui.QFontDatabase.addApplicationFont(str(font_path))
 
 
 class UiRegressionTests(unittest.TestCase):
@@ -46,6 +58,49 @@ class UiRegressionTests(unittest.TestCase):
         cls.app = QtWidgets.QApplication.instance()
         if cls.app is None:
             cls.app = QtWidgets.QApplication([])
+        load_windows_gui_fonts()
+
+    def test_save_path_three_columns_and_two_line_preview_are_static_ui_contract(self):
+        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
+
+        host = QtWidgets.QWidget()
+        ui = Ui_Single_Cell_Sorting()
+        ui.setupUi(host)
+        try:
+            grid = ui.gridLayout_savePath
+            self.assertEqual(grid.columnCount(), 3)
+            expected_positions = (
+                (ui.lbl_main_savePath_folder, (0, 0, 1, 1)),
+                (ui.edit_main_savePath_folder, (0, 1, 1, 1)),
+                (ui.btn_main_savePath_browse, (0, 2, 1, 1)),
+                (ui.lbl_main_savePath_prefix, (2, 0, 1, 1)),
+                (ui.edit_main_savePath_prefix, (2, 1, 1, 1)),
+                (ui.lbl_main_savePath_startNumber, (3, 0, 1, 1)),
+                (ui.spb_main_savePath_startNumber, (3, 1, 1, 1)),
+                (ui.lbl_main_savePath_preview, (5, 0, 1, 3)),
+            )
+            for control, expected in expected_positions:
+                self.assertEqual(grid.getItemPosition(grid.indexOf(control)), expected)
+            self.assertEqual(ui.btn_main_savePath_browse.minimumWidth(), 32)
+            self.assertEqual(ui.btn_main_savePath_browse.maximumWidth(), 32)
+            self.assertEqual(ui.edit_main_savePath_folder.minimumWidth(), 0)
+            self.assertEqual(ui.edit_main_savePath_folder.sizePolicy().horizontalPolicy(), QtWidgets.QSizePolicy.Expanding)
+            self.assertTrue(ui.edit_main_savePath_folder.isReadOnly())
+            self.assertEqual(ui.edit_main_savePath_prefix.minimumWidth(), 120)
+            self.assertEqual(ui.spb_main_savePath_startNumber.minimumWidth(), 76)
+            label = ui.lbl_main_savePath_preview
+            self.assertEqual(label.font().family(), "Arial")
+            self.assertEqual(label.font().pointSize(), 10)
+            self.assertTrue(label.wordWrap())
+            self.assertTrue(label.alignment() & QtCore.Qt.AlignLeft)
+            self.assertEqual(label.sizePolicy().horizontalPolicy(), QtWidgets.QSizePolicy.Ignored)
+            self.assertEqual(ui.grp_savePath.maximumHeight(), 180)
+            self.assertEqual(ui.layoutWidget_simConfiguration.height(), 930)
+            self.assertEqual(ui.grp_simConfiguration.height(), 950)
+            self.assertEqual(host.height(), 1020)
+            self.assertEqual(ui.grp_zscan.maximumHeight(), 150)
+        finally:
+            host.close()
 
     def test_cellsorting_ui_removes_legacy_elasticity_widgets_and_restructures_sim_controls(self):
         """旧 ``Elasticity Measurement`` 控件被移除；新 SIM 相机/SLM 控件以 ``sCMOS_*`` 名字命名。"""
@@ -137,7 +192,7 @@ class UiRegressionTests(unittest.TestCase):
         self.assertEqual(ui.lbl_main_savePath_folder.font().pointSize(), 12)
         self.assertEqual(ui.lbl_main_savePath_prefix.font().pointSize(), 12)
         self.assertEqual(ui.lbl_main_savePath_startNumber.font().pointSize(), 12)
-        self.assertEqual(ui.lbl_main_savePath_preview.font().pointSize(), 12)
+        self.assertEqual(ui.lbl_main_savePath_preview.font().pointSize(), 10)
         self.assertEqual(ui.spb_main_savePath_startNumber.minimum(), 1)
         self.assertEqual(ui.spb_main_savePath_startNumber.maximum(), 99999)
         self.assertEqual(ui.lbl_main_savePath_preview.text(), "Next: SIM9_0001.tif")
@@ -657,6 +712,22 @@ class UiRegressionTests(unittest.TestCase):
         self.assertTrue(run_kwargs["initialize_hardware"])
         self.assertTrue(run_kwargs["apply_daq_config"])
         self.assertTrue(run_kwargs["apply_camera_config"])
+        self.assertEqual(run_kwargs["position_output_directory"], Path("data/reconstruction"))
+        self.assertEqual(run_kwargs["raw_output_path"].parent, run_kwargs["position_output_directory"])
+        self.assertTrue(run_kwargs["raw_output_path"].name.startswith("raw-sim9-"))
+
+    def test_sim_control_window_close_waits_for_position_report_without_joining_sdk(self):
+        from sim_control import gui
+
+        controller = SimpleNamespace(is_busy=True, stop=mock.Mock(), shutdown=mock.Mock())
+        host = SimpleNamespace(controller=controller, _log=mock.Mock(), close=mock.Mock())
+        event = mock.Mock()
+        with mock.patch.object(gui.QTimer, "singleShot") as later:
+            gui.SimControlWindow.closeEvent(host, event)
+        event.ignore.assert_called_once()
+        controller.stop.assert_called_once()
+        controller.shutdown.assert_not_called()
+        later.assert_called_once_with(50, host.close)
 
     def test_sim_control_window_run_acquisition_blocks_when_slm_is_disconnected(self):
         """SLM 未连接时 ``_run_single_acquisition`` 应抛错（或被装饰器吞掉），且不发起采集。"""

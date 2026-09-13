@@ -55,6 +55,7 @@ class AcquisitionCoreTests(unittest.TestCase):
         )
         zscan = PatternPreparationResult(handles=[-1], metadata={"mode": "running_order"})
         stage = mock.Mock()
+        stage.z_acquisition_session = None
         stage.is_connected = True
         stage.get_position_um.return_value = 0.0
         stage.get_z_ranges_um.return_value = (-10.0, 10.0)
@@ -99,6 +100,7 @@ class AcquisitionCoreTests(unittest.TestCase):
         statuses = []
         slm = FakeSlm()
         stage = mock.Mock()
+        stage.z_acquisition_session = None
         stage.is_connected = True
         stage.get_position_um.return_value = 0.0
         stage.get_z_ranges_um.return_value = (-10.0, 10.0)
@@ -150,6 +152,7 @@ class AcquisitionCoreTests(unittest.TestCase):
 
         statuses = []
         stage = mock.Mock()
+        stage.z_acquisition_session = None
         stage.is_connected = True
         stage.get_position_um.return_value = 0.0
         stage.get_z_ranges_um.return_value = (-10.0, 10.0)
@@ -206,6 +209,7 @@ class AcquisitionCoreTests(unittest.TestCase):
 
         statuses = []
         stage = mock.Mock()
+        stage.z_acquisition_session = None
         stage.is_connected = True
         stage.get_position_um.return_value = 0.0
         stage.get_z_ranges_um.return_value = (-10.0, 10.0)
@@ -250,6 +254,7 @@ class AcquisitionCoreTests(unittest.TestCase):
             [float(index) for index in range(9)],
         )
         stage = mock.Mock()
+        stage.z_acquisition_session = None
         daq = mock.Mock()
         statuses = []
 

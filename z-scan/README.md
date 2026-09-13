@@ -16,7 +16,7 @@ Default motion settings:
 - `iZPOSITIONTolerance = 0`, Nikon's strictest Z position tolerance preset.
 - Step size is `0.3 um` (300 nm).
 - Ten measured moves are performed after moving to the start position.
-- The exposure-ready point is the return of `MIC_DataSet(..., wait=True)`.
+- `MIC_DataSet` is synchronous. Its third argument is `bCallbackRequired`, not a wait switch. The GUI additionally checks readback stability after it returns; see `docs/z_scan_stability_validation.md`.
 - No fixed post-move sleep is inserted and no post-move `MIC_DataGet` polling is
   performed.
 
@@ -66,6 +66,35 @@ Each measured movement writes one record.
   point. It is `false` only when `MIC_DataSet` returns a non-zero SDK code.
 - `sdk_retcode`: raw return code from the measured `MIC_DataSet` call.
 
-For layer scanning, use `MIC_DataSet(..., wait=True)` return as the exposure
-trigger point. The timing records keep this as `sdk_call_ms` and
-`command_to_exposure_ready_ms` for clarity.
+This standalone timing utility measures synchronous `MIC_DataSet(...)`
+completion. Its legacy `command_to_exposure_ready_ms` field only describes the
+SDK return; it does not prove mechanical or optical stability. The GUI performs
+an additional readback gate before imaging, documented in
+`docs/z_scan_stability_validation.md`.
+
+## GUI full-readback position test
+
+The GUI Test Z-Scan uses a test-only exclusive session: the existing worker
+executes synchronous DataSet while one sampler reads raw DataGet before, during
+and after each command. Nikon explicitly permits DataGet during DataSet. SDK
+unit conversions are prepared and checked before sampling; only raw DataGet and
+raw DataSet run concurrently. The normal serial adapter API remains unchanged.
+
+After successful SDK return, a new eligible position check starts immediately
+without a fixed delay or waiting for the next in-motion polling slot
+(`first_query_delay_ms = 0.0`). An in-flight DataGet must finish before starting
+the new query. Thread scheduling and query cleanup can still make the measured
+first-check delay greater than zero; reports retain that actual delay.
+One valid readback within +/-10 nm advances to the next move;
+unsuccessful checks repeat with a 1 ms target query-start period. A 2 s timeout
+after SDK return stops further scanning. In-motion queries remain diagnostic;
+queries begun before confirmed success or crossing the return boundary cannot
+release the next move. There is no
+continuous stability window or observation dwell. Return uses the same rule.
+Short timings use perf_counter. Reports v3 distinguish SDK call duration, first
+observed arrival, actual first-check delay and single-read position acceptance;
+unmeasured stability and drift fields are null. Formal acquisition keeps its
+configured stability gate. These are SDK readback observations, not independent
+mechanical metrology. See
+`docs/z_scan_stability_validation.md` for fields, failure behavior and hardware
+validation. This does not change the standalone timing utility described above.

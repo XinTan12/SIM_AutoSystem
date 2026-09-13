@@ -36,6 +36,7 @@ from typing import Any, Sequence
 
 from .camera_timing import camera_config_signature
 from .models import AppConfig, DEFAULT_INTER_FRAME_GAP_US, Z_SCAN_EXPOSURE_PRESETS_US
+from .z_stability import test_z_position_check_settings
 from .z_scan_timing_history import (
     ZScanTimingEntry,
     estimate_z_scan_capture_test_total_time_ms,
@@ -295,11 +296,46 @@ def build_sim_settings_summary(
                 f"  start_um: {start_um}",
                 f"  image_layers: {image_layers}",
                 f"  total_distance_um: {total_distance_um:.3f}",
-                f"  estimated_move_only_time_ms: {estimated_move_only_time_ms}",
-                f"  estimated_move_capture_time_ms: {estimated_move_capture_time_ms}",
+                f"  estimated_move_only_time_ms: {estimated_move_only_time_ms} (历史估算)",
+                f"  estimated_move_capture_time_ms: {estimated_move_capture_time_ms} (历史估算)",
+                "  ETA 不作为层停留时间；额外等待由拍摄前后实际 Z 到位检查决定。",
                 f"  actual_exposure_us: {actual_exposure_us}",
             ]
         )
+    position_check = sim_config.z_scan.acquisition_position_check
+    test_check = test_z_position_check_settings()
+    summary_lines.extend(
+        [
+            "",
+            "Z 位置回读到位标准（正式采集配置）:",
+            f"  acquisition_position_check.position_tolerance_um: {position_check.position_tolerance_um}",
+            f"  acquisition_position_check.poll_interval_ms: {position_check.poll_interval_ms}",
+            f"  acquisition_position_check.timeout_ms: {position_check.timeout_ms}",
+            f"  拍摄前和拍摄后分别检查：单次目标误差 ≤ {position_check.position_tolerance_um * 1000:g} nm 即通过。",
+            f"  未通过则继续查询，查询目标周期 {position_check.poll_interval_ms:g} ms；"
+            f"每阶段超时 {position_check.timeout_ms:g} ms，超时停止扫描。",
+            "  拍摄期间持续记录 SDK Z 位置回读，超差只记录；拍摄后通过检查才能继续运动。",
+            "  首层定位、层间运动、选焦后最佳面 SIM9 与 Return 使用同一到位规则。",
+            "  位置报告保存在本次图片目录下 z_position_records；旧稳定窗口配置不参与正式门控。",
+            "  实际间隔和 SDK 调用耗时以报告为准；单次到位不表示持续机械稳定。",
+            "",
+            "Test Z-Scan（SDK Z 位置回读）:",
+            "  全程记录逐层移动与位置检查；不采图、不执行 SIM9，不受 Enable 或 Select Focus Plane 影响。",
+            "  SDK 成功返回后立即开始首次到位检查，不设置额外等待。"
+            if test_check.first_query_delay_ms == 0.0 else
+            f"  SDK 成功返回后等待至少 {test_check.first_query_delay_ms:g} ms，再开始首次到位检查。",
+            f"  测试固定标准：单次目标误差 ≤ {test_check.position_tolerance_um * 1000:g} nm；"
+            "到位通过后立即进入下一次运动。",
+            f"  首查未通过则继续查询，查询目标周期 {test_check.poll_interval_ms:g} ms；"
+            f"SDK 返回后检查超时 {test_check.timeout_ms:g} ms，超时停止扫描。",
+            "  测试标准不受旧稳定配置影响；短时计时使用 perf_counter。",
+            "  不执行连续稳定确认或观察；稳定窗口、漂移和峰峰值均未测量。",
+            "  历史位移/采图 ETA 不代表本测试总时长；测试记录不写入正式采集的历史估时。",
+            "  记录移动前、SDK 命令期间和返回后检查的 SDK Z 位置回读；首层定位与 Return 使用同一规则。",
+            "  分别报告 SDK 调用、首次回读到位、首次有效检查延迟、检查次数和总就绪时间。",
+            "  实际间隔和 SDK 调用耗时以报告为准；回读不等于独立的 10 nm 机械精度测量。",
+        ]
+    )
     summary_lines.extend(
         [
         "",
