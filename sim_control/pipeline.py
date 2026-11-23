@@ -32,18 +32,22 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import queue
 import re
 import threading
 import traceback
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 import tifffile
 
+from .illumination_na import effective_reconstruction_config, mask_radius_from_running_order_name
 from .models import AcquisitionBatch, DecisionResult, FeatureResult, ReconstructionConfig, ReconstructionResult
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -87,14 +91,14 @@ def _safe_filename_token(value: str) -> str:
 
 
 def _parse_pitch_token(ro_name: str) -> str:
-    """从 Running Order 名取 mask 直径（下划线第 2 段，如 ``488_3.5_2d_10ms`` → ``3.5``）。
+    """从 Running Order 名取 mask 孔中心圆半径（下划线第 2 段，如 ``488_1.75_2d_10ms`` → ``1.75``）。
 
-    兼容正式名与 immediate 名（``488_3.5_2d_imm_f1`` → ``3.5``）；解析不出返回 ``"NA"``。
+    兼容正式名与 immediate 名（``488_1.75_2d_imm_f1`` → ``1.75``）；解析不出返回 ``"NA"``。
     """
     parts = str(ro_name or "").split("_")
     if (
         len(parts) >= 2
-        and re.fullmatch(r"\d+", parts[0])  # 首段必须是纯整数波长，杜绝 lus_3.5_x 误判
+        and re.fullmatch(r"\d+", parts[0])  # 首段必须是纯整数波长，杜绝 lus_1.75_x 误判
         and re.fullmatch(r"\d+(?:\.\d+)?", parts[1])
     ):
         return parts[1]
@@ -102,17 +106,17 @@ def _parse_pitch_token(ro_name: str) -> str:
 
 
 def _build_raw_stack_filename(batch: AcquisitionBatch, stack: np.ndarray, when: datetime | None = None) -> str:
-    """raw SIM9 ``.tif`` 文件名：``采集波长_直径_曝光_图像大小_时间戳.tif``。
+    """raw SIM9 ``.tif`` 文件名：``采集波长_半径_曝光_图像大小_时间戳.tif``。
 
     - 采集波长：``batch.laser_wavelength_nm``（nm，如 488）。
-    - 直径(pitch)：优先解析 ``metadata['running_order_name']`` 第 2 段（如 3.5），
+    - 半径(pitch，mm)：优先解析 ``metadata['running_order_name']`` 第 2 段（如 1.75），
       缺失则回退 ``pattern_files[0]`` 的 basename，再否则 ``"NA"``。
     - 曝光：``batch.exposure_us`` → ms（``:g`` 去尾零，如 ``500ms`` / ``5.61ms``）。
     - 图像大小：``WxH``（已校验 stack 的 ``shape[2]×shape[1]``，如 ``2048x2048``）。
     - 时间戳：保存时刻 ``when``（缺省 ``datetime.now()``）年月日时分秒（14 位）；
       由 ``slot_save`` 传入同一 ``save_time``，与所在日期目录同源、不跨午夜错配。
 
-    例：``488_3.5_500ms_2048x2048_20260625143022.tif``。
+    例：``488_1.75_500ms_2048x2048_20260625143022.tif``。
     """
     wavelength = _safe_filename_token(str(getattr(batch, "laser_wavelength_nm", "") or "NA"))
     meta = getattr(batch, "metadata", None)
@@ -147,10 +151,12 @@ def _unique_output_path(output_dir: Path, filename: str) -> Path:
 
 
 class RawStackSaveWorker(QObject):
-    """Save raw SIM9 uint16 stacks after acquisition, outside the realtime capture path."""
+    """Save raw SIM9 stacks and individual camera frames after acquisition."""
 
     signal_stack_saved = pyqtSignal(str, str)
     signal_stack_save_failed = pyqtSignal(str, str)
+    signal_single_frame_saved = pyqtSignal(str, str)
+    signal_single_frame_save_failed = pyqtSignal(str, str)
 
     def __init__(self, output_dir: str | Path | None = None, parent: QObject | None = None):
         super().__init__(parent)
@@ -205,6 +211,51 @@ class RawStackSaveWorker(QObject):
             logger.warning("Failed to save raw SIM9 stack for %s: %s", task_id, exc)
             self.signal_stack_save_failed.emit(task_id, str(exc))
 
+    @pyqtSlot(str, object, str, dict)
+    def slot_save_single_frame(self, request_id: str, frame: np.ndarray, path: str, metadata: dict) -> None:
+        output_path = Path(path)
+        staging_path = None
+        error_message = None
+        try:
+            frame = np.asarray(frame)
+            if frame.ndim != 2 or frame.size == 0 or frame.dtype != np.uint16:
+                raise ValueError(f"Expected a nonempty 2D uint16 frame, got {frame.shape} {frame.dtype}.")
+            if not path.strip():
+                raise ValueError("A single-frame TIFF output path is required.")
+
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(
+                mode="w+b", dir=output_path.parent, prefix=".sim-single-", suffix=".tmp", delete=False,
+            ) as staging:
+                staging_path = Path(staging.name)
+                tifffile.imwrite(
+                    staging,
+                    frame,
+                    description=json.dumps(metadata, separators=(",", ":"), allow_nan=False),
+                    metadata=None,
+                    photometric="minisblack",
+                )
+            # Windows rename refuses an existing destination. On POSIX, use an exclusive link.
+            if os.name == "nt":
+                staging_path.rename(output_path)
+                staging_path = None
+            else:
+                os.link(staging_path, output_path)
+        except Exception as exc:
+            error_message = str(exc)
+        finally:
+            if staging_path is not None:
+                try:
+                    staging_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Failed to remove single-frame TIFF staging file %s.", staging_path, exc_info=True)
+
+        if error_message is None:
+            self.signal_single_frame_saved.emit(request_id, str(output_path))
+        else:
+            logger.warning("Failed to save single camera frame for %s: %s", request_id, error_message)
+            self.signal_single_frame_save_failed.emit(request_id, error_message)
+
 
 class ReconstructionWorker(QObject):
     """占位重建 worker，把 9 帧 stack 压缩成一张重建预览图。
@@ -239,6 +290,9 @@ class ReconstructionWorker(QObject):
         self._save_stop = threading.Event()
         self._shutdown_timeout_s = 5.0
         self._shutting_down = False
+        # 仍在原生/文件 I/O 中的旧 writer 不能被遗忘或被新 writer 并发替换。
+        self._retired_save_threads: list[threading.Thread] = []
+        self._writer_reaper_lock = threading.Lock()
 
     # ----- 配置更新（跨线程：GUI 经 signal 调用 slot_update_reconstruction_config）-----
 
@@ -292,13 +346,17 @@ class ReconstructionWorker(QObject):
         非致命：任何缺失/失败都跳过，不影响 GUI。
         - 哨兵 ``wavelength_nm <= 0``：显式做 import/CUDA-context 级预热（测试/手动诊断），
           **仅此分支**允许在无 OTF 时触发后端 import。
-        - 正常波长 ``> 0``：所有 OTF / saved ``.mat`` 检查都在 ``_get_warm_reconstructor()``
+        - 正常波长 ``> 0``：OTF 检查在 ``_get_warm_reconstructor()``
           **之前**完成，任何 ``return`` 分支都不构造热实例、不 import 后端——故默认配置
           （OTF 空）下 GUI 启动不会 import torch。
         """
         config = self.reconstruction_config
         if config is None or not config.enabled:
             return
+        # F180 patterns use fresh estimation, including startup warmup. Keep the
+        # persisted calibration settings available for later recalibration.
+        config = config.snapshot()
+        config.use_saved_params = False
 
         # 哨兵：显式 import/CUDA 级预热（唯一允许无 OTF 触发后端 import 的分支）。
         if not wavelength_nm or int(wavelength_nm) <= 0:
@@ -313,33 +371,14 @@ class ReconstructionWorker(QObject):
         if not str(otf_path).strip() or not Path(str(otf_path)).is_file():
             return  # 无可用 OTF：重建尚不可运行，跳过预热（不 import 后端）。
 
-        use_saved = False
-        params_path = ""
-        if config.use_saved_params:
-            params_path = config.estimated_params_path_for_wavelength(wavelength_nm)
-            mat_ok = bool(params_path) and Path(str(params_path)).is_file()
-            if not mat_ok:
-                if config.saved_params_fallback == "fail":
-                    # 生产档 saved+fail 缺 .mat：不偷偷用 estimate 预热掩盖配置错误；
-                    # 真正阻止采集交给配置校验。
-                    logger.warning(
-                        "Saved-params .mat missing for %snm; skip warmup (acquisition blocked by config validation).",
-                        wavelength_nm,
-                    )
-                    return
-                # fallback == "estimate"：按 estimate 预热，use_saved 保持 False——
-                # 否则 WarmSIMReconstructor.reconstruct 会先 _validate_file_path(.mat) 抛错，到不了 fallback。
-            else:
-                use_saved = True
-
         try:
             warm = self._get_warm_reconstructor(config)
             warm.warmup(
                 wavelength_nm=int(wavelength_nm),
                 otf_path=str(otf_path),
                 background_path=config.background_path,
-                use_saved_params=use_saved,
-                estimated_params_path=str(params_path or ""),
+                use_saved_params=False,
+                estimated_params_path="",
                 saved_params_fallback=config.saved_params_fallback,
                 wiener=config.wiener,
                 pixel_size_nm=config.pixel_size_nm,
@@ -401,6 +440,22 @@ class ReconstructionWorker(QObject):
         stack: np.ndarray,
         reconstruction_config: ReconstructionConfig,
     ) -> tuple[ReconstructionResult, dict | None]:
+        meta = batch.metadata if isinstance(batch.metadata, dict) else {}
+        objective_id = meta.get("objective_id")
+        if objective_id is not None:
+            reconstruction_config = reconstruction_config.snapshot()
+            reconstruction_config.objective_id = objective_id
+        actual_ro = str(meta.get("running_order_name") or "")
+        actual_radius = mask_radius_from_running_order_name(actual_ro)
+        declared_radius = meta.get("mask_radius_mm")
+        if actual_ro and actual_radius is None:
+            raise ValueError(f"Unsupported mask radius in Running Order: {actual_ro}")
+        if actual_radius is not None:
+            if declared_radius is not None and float(declared_radius) != actual_radius:
+                raise ValueError("Acquisition radius metadata disagrees with the actual Running Order.")
+            reconstruction_config = effective_reconstruction_config(reconstruction_config, actual_radius)
+        elif declared_radius is not None:
+            reconstruction_config = effective_reconstruction_config(reconstruction_config, declared_radius)
         warm = self._get_warm_reconstructor(reconstruction_config)
         otf_path = reconstruction_config.otf_path_for_wavelength(batch.laser_wavelength_nm)
         estimated_params_path = reconstruction_config.estimated_params_path_for_wavelength(
@@ -452,6 +507,10 @@ class ReconstructionWorker(QObject):
             {
                 "task_id": batch.task_id,
                 "placeholder": False,
+                "mask_radius_mm": actual_radius,
+                "excitation_na": reconstruction_config.excitation_na,
+                "objective_id": reconstruction_config.objective_id,
+                "use_saved_params": reconstruction_config.use_saved_params,
                 "stack_shape": list(stack.shape),
                 "preview_shape": list(preview.shape),
             }
@@ -485,6 +544,12 @@ class ReconstructionWorker(QObject):
     def _ensure_writer(self, maxsize: int) -> "queue.Queue | None":
         """确保 writer 线程存在；关停中返回 None。返回当前队列（供调用方直接入队，避免读已置空的 self 引用）。"""
         if self._shutting_down:
+            return None
+        self._retired_save_threads = [thread for thread in self._retired_save_threads if thread.is_alive()]
+        if self._retired_save_threads:
+            # 配置重载期间旧 writer 仍在写盘时，不与它并发操作同一输出资源；
+            # 当前重建结果保留在内存并由上层收到失败状态，下一帧可恢复。
+            logger.warning("Reconstruction TIFF writer is still draining; defer new save job.")
             return None
         if self._save_thread is None or not self._save_thread.is_alive():
             save_queue = queue.Queue(maxsize=max(1, int(maxsize)))
@@ -534,12 +599,26 @@ class ReconstructionWorker(QObject):
     def _restart_writer(self) -> None:
         """save_queue_maxsize 变化时重建 writer。旧线程用自己的局部 queue，置空 self 引用安全。"""
         thread = self._save_thread
-        self._save_stop.set()
-        if thread is not None:
-            thread.join(self._shutdown_timeout_s)
+        stop_event = self._save_stop
+        stop_event.set()
+        if thread is not None and thread.is_alive():
+            # 不清除旧线程的所有权；若底层写盘迟迟不返回，后台 reaper 会继续持有它。
+            self._retired_save_threads.append(thread)
+            threading.Thread(
+                target=self._reap_writer,
+                args=(thread,),
+                name="recon-tiff-writer-reaper",
+                daemon=True,
+            ).start()
         self._save_thread = None
         self._save_queue = None
         self._save_stop = threading.Event()
+
+    def _reap_writer(self, thread: threading.Thread) -> None:
+        """等待旧 writer 真正结束后再从保留列表移除。"""
+        thread.join()
+        with self._writer_reaper_lock:
+            self._retired_save_threads = [candidate for candidate in self._retired_save_threads if candidate is not thread]
 
     @pyqtSlot()
     def slot_shutdown(self) -> None:
@@ -547,21 +626,33 @@ class ReconstructionWorker(QObject):
 
         置 ``_shutting_down`` 后不再接收新保存任务（防止关停后又被排队的重建事件重启 writer）。
         """
-        try:
-            self._shutting_down = True
-            thread = self._save_thread
-            if thread is not None and thread.is_alive():
-                self._save_stop.set()
-                thread.join(self._shutdown_timeout_s)
-                if thread.is_alive():
-                    dropped = self._save_queue.qsize() if self._save_queue is not None else 0
-                    logger.warning(
-                        "Reconstruction TIFF writer did not drain within %ss; %d save job(s) may be dropped.",
-                        self._shutdown_timeout_s,
-                        dropped,
-                    )
-        finally:
+        self._shutting_down = True
+        thread = self._save_thread
+        if thread is None or not thread.is_alive():
             self.signal_shutdown_finished.emit()
+            return
+        self._save_stop.set()
+        thread.join(self._shutdown_timeout_s)
+        if thread.is_alive():
+            dropped = self._save_queue.qsize() if self._save_queue is not None else 0
+            logger.warning(
+                "Reconstruction TIFF writer did not drain within %ss; %d save job(s) remain pending.",
+                self._shutdown_timeout_s,
+                dropped,
+            )
+            # 真正结束前保持 thread/queue 引用；后台完成后再发送关闭握手。
+            threading.Thread(
+                target=self._finish_shutdown_after_writer,
+                args=(thread,),
+                name="recon-tiff-shutdown-reaper",
+                daemon=True,
+            ).start()
+            return
+        self.signal_shutdown_finished.emit()
+
+    def _finish_shutdown_after_writer(self, thread: threading.Thread) -> None:
+        thread.join()
+        self.signal_shutdown_finished.emit()
 
 
 class FeatureWorker(QObject):

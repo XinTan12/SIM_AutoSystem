@@ -40,7 +40,11 @@
     "baud_rate": 9600,
     "timeout_ms": 1000,
     "usb_vid": 1046,
-    "usb_pid": 20497
+    "usb_pid": 20497,
+    "voltage_v": 2.7,
+    "current_a": 0.3,
+    "ovp_enabled": true,
+    "ocp_enabled": true
   },
   "z_scan": {
     "enabled": false,
@@ -96,7 +100,8 @@
     "estimated_params_647_path": "",
     "save_reconstruction_output": true,
     "async_save_reconstruction_output": true,
-    "save_queue_maxsize": 4
+    "save_queue_maxsize": 4,
+    "objective_id": "sil_100x"
   },
   "pattern_files": [
     "",
@@ -112,5 +117,5 @@
   "selected_running_order": "",
   "selected_laser_nm": 488,
   "red_laser_nm": 638,
-  "config_version": 19
+  "config_version": 23
 }

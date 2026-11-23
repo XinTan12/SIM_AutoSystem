@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
@@ -52,6 +53,15 @@ class FakeSerial:
         self.error_code = self.NoError
         self.output = False
         self.status = None
+        self.voltage = b"9.00"
+        self.current = b"1.000"
+        self.ovp = False
+        self.ocp = False
+        self.other_status_bits = 0x10
+        self.responses = {}
+        self.before_write = None
+        self.after_write = None
+        self.ignore_commands = set()
         self.identity = b"KORAD KA6003P V7.0 SN:12345678"
         self.identity_chunks = None
         self.short_write = None
@@ -114,6 +124,8 @@ class FakeSerial:
     def write(self, command):
         self.commands.append(command)
         self.command_times.append(self.clock.now)
+        if self.before_write is not None:
+            self.before_write(command)
         if self.short_write is not None:
             return self.short_write
         if command == b"*IDN?":
@@ -122,11 +134,31 @@ class FakeSerial:
             else:
                 self.events.extend((self.clock.now + delay, chunk) for delay, chunk in self.identity_chunks)
         elif command in (b"OUT0", b"OUT1"):
-            self.output = command == b"OUT1"
+            if command not in self.ignore_commands:
+                self.output = command == b"OUT1"
+        elif command.startswith(b"VSET1:"):
+            if command not in self.ignore_commands:
+                self.voltage = command.removeprefix(b"VSET1:")
+        elif command.startswith(b"ISET1:"):
+            if command not in self.ignore_commands:
+                self.current = command.removeprefix(b"ISET1:")
+        elif command in (b"OVP0", b"OVP1"):
+            if command not in self.ignore_commands:
+                self.ovp = command == b"OVP1"
+        elif command in (b"OCP0", b"OCP1"):
+            if command not in self.ignore_commands:
+                self.ocp = command == b"OCP1"
+        elif command == b"VSET1?":
+            self.buffer += self.responses.get(command, self.voltage)
+        elif command == b"ISET1?":
+            self.buffer += self.responses.get(command, self.current)
         elif command == b"STATUS?":
-            self.buffer += bytes([0x40 if self.output else 0x00]) if self.status is None else self.status
+            status = self.other_status_bits | (0x40 if self.output else 0) | (0x80 if self.ovp else 0) | (0x20 if self.ocp else 0)
+            self.buffer += bytes([status]) if self.status is None else self.status
         else:
             raise AssertionError(f"Forbidden command: {command!r}")
+        if self.after_write is not None:
+            self.after_write(command)
         return len(command)
 
     def bytesToWrite(self):
@@ -148,6 +180,11 @@ class FakeSerial:
 
 
 class LedPowerAdapterTests(unittest.TestCase):
+    PREPARE_COMMANDS = [
+        b"OUT0", b"STATUS?", b"VSET1:2.70", b"ISET1:0.300", b"OVP1", b"OCP1",
+        b"VSET1?", b"ISET1?", b"STATUS?",
+    ]
+
     def setUp(self):
         self.clock = FakeClock()
         self.serial = FakeSerial(self.clock)
@@ -171,19 +208,262 @@ class LedPowerAdapterTests(unittest.TestCase):
         self.assertTrue(self.adapter.set_output(True))
         self.assertFalse(self.adapter.set_output(False))  # Shutdown policy.
         self.adapter.disconnect()
-        self.assertEqual(self.serial.commands, [b"*IDN?", b"OUT0", b"STATUS?", b"OUT1", b"STATUS?", b"OUT0", b"STATUS?"])
+        self.assertEqual(self.serial.commands, [b"*IDN?", b"OUT0", b"STATUS?"] + self.PREPARE_COMMANDS + [b"OUT1", b"STATUS?", b"OUT0", b"STATUS?"])
         self.assertTrue(self.serial.closed)
         self.assertFalse(self.adapter.is_connected)
         for before, after in zip(self.serial.command_times, self.serial.command_times[1:]):
             self.assertGreaterEqual(after - before, 0.099)
         self.assertEqual(self.serial.settings, dict(port="COM4", baud=9600, bits=8, parity=0, stop=1, flow=0, mode=3))
 
-    def test_all_raw_status_bytes_use_bit_six_without_stripping(self):
+    def test_unambiguous_raw_status_bytes_use_bit_six_without_stripping(self):
         self.adapter.connect(self.config)
         for value in range(256):
+            if value == 0x3F:
+                continue
             with self.subTest(value=value):
                 self.serial.status = bytes([value])
                 self.assertEqual(self.adapter.read_output(), bool(value & 0x40))
+
+    def test_prepare_verifies_off_then_settings_and_protection_without_on(self):
+        self.serial.output = True
+        self.adapter.connect(self.config)
+        self.assertFalse(self.adapter.prepare_output())
+        self.assertEqual(self.serial.commands, [b"*IDN?"] + self.PREPARE_COMMANDS)
+        self.assertFalse(self.serial.output)
+        self.assertEqual((self.serial.voltage, self.serial.current), (b"2.70", b"0.300"))
+        self.assertTrue(self.serial.ovp and self.serial.ocp)
+        self.assertTrue(self.adapter.is_connected)
+
+    def test_each_on_reapplies_configuration_after_panel_changes(self):
+        self.adapter.connect(self.config)
+        self.adapter.set_output(True)
+        self.serial.voltage, self.serial.current = b"20.00", b"2.000"
+        self.serial.ovp = self.serial.ocp = False
+        start = len(self.serial.commands)
+        self.assertTrue(self.adapter.set_output(True))
+        self.assertEqual(self.serial.commands[start:], self.PREPARE_COMMANDS + [b"OUT1", b"STATUS?"])
+        self.assertEqual((self.serial.voltage, self.serial.current), (b"2.70", b"0.300"))
+        self.assertTrue(self.serial.ovp and self.serial.ocp)
+
+    def test_connected_configuration_is_a_snapshot(self):
+        self.adapter.connect(self.config)
+        self.config.voltage_v = 19.0
+        self.config.current_a = 1.2
+        self.config.ovp_enabled = self.config.ocp_enabled = False
+        self.adapter.prepare_output()
+        self.assertEqual(self.serial.commands, [b"*IDN?"] + self.PREPARE_COMMANDS)
+
+    def test_explicit_disabled_protection_is_written_and_verified(self):
+        self.serial.ovp = self.serial.ocp = True
+        self.adapter.connect(replace(self.config, voltage_v=3.21, current_a=0.123, ovp_enabled=False, ocp_enabled=False))
+        self.assertTrue(self.adapter.set_output(True))
+        self.assertIn(b"VSET1:3.21", self.serial.commands)
+        self.assertIn(b"ISET1:0.123", self.serial.commands)
+        self.assertIn(b"OVP0", self.serial.commands)
+        self.assertIn(b"OCP0", self.serial.commands)
+        self.assertFalse(self.serial.ovp or self.serial.ocp)
+
+    def test_invalid_working_parameters_do_not_block_connect_or_shutdown_off(self):
+        for changes in (
+            dict(voltage_v=float("nan")), dict(current_a=0.3001), dict(ovp_enabled=1),
+        ):
+            with self.subTest(changes=changes):
+                self.setUp()
+                config = replace(self.config, **changes)
+                self.serial.output = True
+                self.adapter.connect(config)
+                with self.assertRaisesRegex(HardwareError, "校验工作参数"):
+                    self.adapter.prepare_output()
+                self.assertEqual(self.serial.commands, [b"*IDN?", b"OUT0", b"STATUS?"])
+                self.assertFalse(self.serial.output)
+                self.adapter.connect(config)
+                cancelled = Event()
+                cancelled.set()
+                self.assertFalse(self.adapter.set_output(False, cancelled))
+                self.assertEqual(self.serial.commands[-3:], [b"*IDN?", b"OUT0", b"STATUS?"])
+
+    def test_each_prepare_and_on_command_failure_attempts_off_and_disconnects(self):
+        for fail_index in range(1, 12):
+            with self.subTest(fail_index=fail_index):
+                self.setUp()
+                self.serial.output = True
+                self.adapter.connect(self.config)
+                count = 0
+                def fail_one_command(command):
+                    nonlocal count
+                    count += 1
+                    if count == fail_index:
+                        raise OSError(f"injected stage {fail_index}")
+                self.serial.before_write = fail_one_command
+                with self.assertRaisesRegex(HardwareError, f"injected stage {fail_index}"):
+                    self.adapter.set_output(True)
+                if fail_index <= len(self.PREPARE_COMMANDS):
+                    self.assertNotIn(b"OUT1", self.serial.commands)
+                self.assertEqual(self.serial.commands[-2:], [b"OUT0", b"STATUS?"])
+                self.assertFalse(self.serial.output)
+                self.assertFalse(self.adapter.is_connected)
+
+    def test_off_must_be_confirmed_before_any_setpoint_or_protection_write(self):
+        self.serial.output = True
+        self.serial.ignore_commands.add(b"OUT0")
+        self.adapter.connect(self.config)
+        with self.assertRaisesRegex(HardwareError, "回读不一致.*手动确认"):
+            self.adapter.set_output(True)
+        self.assertTrue(self.serial.output)
+        self.assertTrue(all(command in (b"*IDN?", b"OUT0", b"STATUS?") for command in self.serial.commands))
+        self.assertFalse(self.adapter.is_connected)
+
+    def test_ignored_setting_or_protection_command_prevents_on(self):
+        for command in (b"VSET1:2.70", b"ISET1:0.300", b"OVP1", b"OCP1"):
+            with self.subTest(command=command):
+                self.setUp()
+                self.serial.ignore_commands.add(command)
+                self.adapter.connect(self.config)
+                with self.assertRaisesRegex(HardwareError, "回读不一致"):
+                    self.adapter.set_output(True)
+                self.assertNotIn(b"OUT1", self.serial.commands)
+                self.assertFalse(self.serial.output)
+
+    def test_setpoint_readback_accepts_decimal_equivalence_and_unrelated_status_bits(self):
+        self.adapter.connect(self.config)
+        self.serial.responses = {b"VSET1?": b" 002.7000\r\n", b"ISET1?": b"\t0.30000\n"}
+        self.serial.other_status_bits = 0x15
+        self.assertTrue(self.adapter.set_output(True))
+
+    def test_bad_or_inexact_setpoint_readback_prevents_on(self):
+        cases = (
+            (b"VSET1?", b"nan"), (b"VSET1?", b"+2.70"), (b"VSET1?", b"-2.70"),
+            (b"VSET1?", b"2.7e0"), (b"VSET1?", b"2.70\x00"), (b"VSET1?", b"2.70\xff"),
+            (b"VSET1?", b"2.70001"), (b"ISET1?", b"0.300001"), (b"ISET1?", b"????\r\n"),
+            (b"VSET1?", b""),
+        )
+        for command, response in cases:
+            with self.subTest(command=command, response=response):
+                self.setUp()
+                self.adapter.connect(self.config)
+                self.serial.responses[command] = response
+                with self.assertRaises(HardwareError):
+                    self.adapter.set_output(True)
+                self.assertNotIn(b"OUT1", self.serial.commands)
+                self.assertFalse(self.serial.output)
+                self.assertFalse(self.adapter.is_connected)
+
+    def test_cancellation_during_each_prepare_stage_never_sends_on(self):
+        for cancel_index in range(1, 10):
+            with self.subTest(cancel_index=cancel_index):
+                self.setUp()
+                self.adapter.connect(self.config)
+                cancelled = Event()
+                count = 0
+                def cancel_after_command(command):
+                    nonlocal count
+                    count += 1
+                    if count == cancel_index:
+                        cancelled.set()
+                self.serial.after_write = cancel_after_command
+                with self.assertRaisesRegex(HardwareError, "已取消"):
+                    self.adapter.set_output(True, cancelled)
+                self.assertNotIn(b"OUT1", self.serial.commands)
+                self.assertFalse(self.serial.output)
+                self.assertFalse(self.adapter.is_connected)
+
+    def test_already_cancelled_prepare_still_confirms_off_without_setting_parameters(self):
+        self.serial.output = True
+        self.adapter.connect(self.config)
+        cancelled = Event()
+        cancelled.set()
+        with self.assertRaisesRegex(HardwareError, "已取消"):
+            self.adapter.prepare_output(cancelled)
+        self.assertEqual(self.serial.commands, [b"*IDN?", b"OUT0", b"STATUS?"])
+        self.assertFalse(self.serial.output)
+
+    def test_cancel_during_final_on_pacing_prevents_actual_write(self):
+        self.adapter.connect(self.config)
+        cancelled = Event()
+        original_prepare = self.adapter._prepare_output
+        def prepare_then_delay(event):
+            original_prepare(event)
+            self.adapter._next_command_at = self.clock.now + 0.5
+            self.adapter._sleep = cancel_during_sleep
+        def cancel_during_sleep(seconds):
+            self.clock.sleep(seconds)
+            cancelled.set()
+        with mock.patch.object(self.adapter, "_prepare_output", side_effect=prepare_then_delay):
+            with self.assertRaisesRegex(HardwareError, "已取消"):
+                self.adapter.set_output(True, cancelled)
+        self.assertNotIn(b"OUT1", self.serial.commands)
+        self.assertFalse(self.serial.output)
+
+    def test_on_confirmation_checks_both_protections_and_cleans_up(self):
+        for protection in ("ovp", "ocp"):
+            with self.subTest(protection=protection):
+                self.setUp()
+                self.adapter.connect(self.config)
+                def drop_protection(command):
+                    if command == b"OUT1":
+                        setattr(self.serial, protection, False)
+                self.serial.after_write = drop_protection
+                with self.assertRaisesRegex(HardwareError, protection.upper() + " 回读不一致"):
+                    self.adapter.set_output(True)
+                self.assertEqual(self.serial.commands[-4:], [b"OUT1", b"STATUS?", b"OUT0", b"STATUS?"])
+                self.assertFalse(self.serial.output)
+
+    def test_on_output_mismatch_is_not_success(self):
+        self.adapter.connect(self.config)
+        self.serial.ignore_commands.add(b"OUT1")
+        with self.assertRaisesRegex(HardwareError, "请求 ON.*实际 OFF"):
+            self.adapter.set_output(True)
+        self.assertFalse(self.adapter.is_connected)
+
+    def test_on_failure_and_cleanup_failure_preserve_both_errors(self):
+        self.adapter.connect(self.config)
+        def fail_after_on(command):
+            if command == b"OUT1":
+                self.serial.ignore_commands.add(b"OUT0")
+                self.serial.status = b""
+        self.serial.after_write = fail_after_on
+        with self.assertRaisesRegex(HardwareError, "超时.*关闭确认失败.*手动确认"):
+            self.adapter.set_output(True)
+        self.assertTrue(self.serial.output, "unknown output must not be reported as confirmed OFF")
+        self.assertEqual(self.serial.commands[-3:], [b"*IDN?", b"OUT0", b"STATUS?"])
+        self.assertFalse(self.adapter.is_connected)
+
+    def test_prepare_has_a_separate_bounded_budget_for_multiple_transactions(self):
+        self.adapter.connect(self.config)
+        self.serial.responses = {b"VSET1?": b"", b"ISET1?": b""}
+        def delayed_setpoints(command):
+            if command in self.serial.responses:
+                value = self.serial.voltage if command == b"VSET1?" else self.serial.current
+                self.serial.events.append((self.clock.now + 0.08, value))
+        self.serial.after_write = delayed_setpoints
+        start = self.clock.now
+        self.adapter.prepare_output()
+        self.assertGreater(self.clock.now - start, self.config.timeout_ms / 1000)
+        self.assertLess(self.clock.now - start, 10 * self.config.timeout_ms / 1000)
+
+    def test_prepare_numeric_query_has_its_own_timeout(self):
+        self.adapter.connect(self.config)
+        self.serial.responses[b"VSET1?"] = b""
+        def endless_fragments(command):
+            if command == b"VSET1?":
+                self.serial.events.extend((self.clock.now + i / 20, b"1") for i in range(1, 30))
+        self.serial.after_write = endless_fragments
+        with self.assertRaisesRegex(HardwareError, "核对电压设定值.*超时"):
+            self.adapter.prepare_output()
+        query_started = self.serial.command_times[-1]
+        self.assertLessEqual(self.clock.now - query_started, 1.002)
+        self.assertNotIn(b"OUT1", self.serial.commands)
+
+    def test_prepare_total_budget_is_not_extended_by_new_transactions(self):
+        self.adapter.connect(self.config)
+        start = self.clock.now
+        def slow_validation(config):
+            self.clock.sleep(9.8)
+        with mock.patch("sim_control.config_store.validate_led_power_output_config", side_effect=slow_validation):
+            with self.assertRaisesRegex(HardwareError, "超时"):
+                self.adapter.prepare_output()
+        self.assertLessEqual(self.clock.now - start, 10.002)
+        self.assertNotIn(b"OUT1", self.serial.commands)
 
     def test_single_candidate_ignores_unrelated_usb_and_missing_ids(self):
         self.adapter._port_provider = lambda: [port_info("COM1", 0x1234), port_info("COM2", None), port_info("COM8")]
@@ -209,14 +489,14 @@ class LedPowerAdapterTests(unittest.TestCase):
         self.assertTrue(self.serial.closed)
 
     def test_identity_accepts_documented_and_compact_single_channel_formats(self):
-        for identity in (b"KORAD KA3003D V5.2 SN:12345678", b"KORADKA3005PV2.0", b"KORAD KA6003P V7.0\r\n"):
+        for identity in (b"KORAD KA3003D V5.2 SN:12345678", b"KORADKA3005PV2.0", b"KORAD KA6003P V7.0\r\n", b"KORAD KA3005PS V1.4 SN:02899547"):
             with self.subTest(identity=identity):
                 self.serial.identity = identity
                 self.adapter.connect(self.config)
                 self.assertTrue(self.adapter.is_connected)
 
     def test_identity_rejects_multichannel_non_ascii_and_trailing_junk(self):
-        for identity in (b"KORAD KA3305P V2.0", b"KORAD KA6003P V7.0 garbage", b"KORAD KA6003P V7.0\x80", b"KORAD KA6003P"):
+        for identity in (b"KORAD KA3305P V2.0", b"KORAD KA6003P V7.0 garbage", b"KORAD KA6003P V7.0\x80", b"KORAD KA6003P", b"KORAD KA6003PS V7.0", b"KORAD KA3005DS V1.4", b"KORAD KA3005PS V1.4 garbage"):
             with self.subTest(identity=identity):
                 self.serial.identity = identity
                 with self.assertRaises(HardwareError):
@@ -248,6 +528,21 @@ class LedPowerAdapterTests(unittest.TestCase):
         self.serial.events.append((self.clock.now + 0.05, b"x"))
         with self.assertRaisesRegex(HardwareError, "长度异常"):
             self.adapter.read_output()
+
+    def test_delayed_question_mark_error_never_becomes_confirmed_off(self):
+        self.adapter.connect(self.config)
+        self.serial.status = b"?"
+        self.serial.events.append((self.clock.now + 0.25, b"???\r\n"))
+        with self.assertRaisesRegex(HardwareError, "0x3F.*未知"):
+            self.adapter.read_output()
+        self.assertFalse(self.adapter.is_connected)
+
+    def test_complete_question_mark_error_is_rejected(self):
+        self.adapter.connect(self.config)
+        self.serial.status = b"????\r\n"
+        with self.assertRaisesRegex(HardwareError, "长度异常"):
+            self.adapter.prepare_output()
+        self.assertNotIn(b"OUT1", self.serial.commands)
 
     def test_short_write_and_write_timeout_invalidate_connection(self):
         self.adapter.connect(self.config)
@@ -282,14 +577,18 @@ class LedPowerAdapterTests(unittest.TestCase):
         self.assertFalse(self.adapter.is_connected)
         self.assertTrue(self.serial.closed)
 
-    def test_empty_status_after_output_obeys_shared_timeout(self):
+    def test_empty_status_after_on_attempts_verified_off_and_stays_unknown(self):
         self.adapter.connect(self.config)
-        self.serial.status = b""
-        start = self.clock.now
-        with self.assertRaisesRegex(HardwareError, "超时"):
+        def status_after_output(command):
+            if command == b"OUT1":
+                self.serial.status = b""
+            elif command == b"OUT0":
+                self.serial.status = None
+        self.serial.after_write = status_after_output
+        with self.assertRaisesRegex(HardwareError, "超时.*回读确认 OFF"):
             self.adapter.set_output(True)
-        self.assertLessEqual(self.clock.now - start, 1.002)
-        self.assertTrue(self.serial.output, "failed confirmation does not prove the physical output is OFF")
+        self.assertEqual(self.serial.commands[-4:], [b"OUT1", b"STATUS?", b"OUT0", b"STATUS?"])
+        self.assertFalse(self.serial.output)
         self.assertFalse(self.adapter.is_connected)
 
     def test_serial_resource_error_is_hardware_error(self):

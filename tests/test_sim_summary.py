@@ -377,11 +377,11 @@ class SimSettingsSummaryTests(unittest.TestCase):
         from sim_control.models import AppConfig
         from sim_control.summary import build_sim_settings_summary
 
-        config = AppConfig(selected_running_order="488_3.5_2d_1ms")
+        config = AppConfig(selected_running_order="488_1.75_2d_1ms")
 
         summary = build_sim_settings_summary(config)
 
-        self.assertIn("Pattern RO: 488_3.5_2d_1ms", summary)
+        self.assertIn("Pattern RO: 488_1.75_2d_1ms", summary)
 
 
     def test_build_sim_settings_summary_includes_enabled_z_scan_block(self):

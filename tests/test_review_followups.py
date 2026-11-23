@@ -272,7 +272,7 @@ class RawStackNotInGuiPayloadTests(unittest.TestCase):
         batch = SimpleNamespace(
             task_id="t1",
             stack=stack,
-            metadata={"running_order_name": "488_3.5_2d_10ms"},
+            metadata={"running_order_name": "488_1.75_2d_10ms"},
         )
 
         payload = _acquisition_summary_payload(batch)

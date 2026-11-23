@@ -11,7 +11,10 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BEFORE_MERGE = REPO_ROOT / "patterns" / "2d_3.5_BEFORE_MERGE.repz11"
+BEFORE_MERGE = REPO_ROOT / "patterns" / "2d_1.75_BEFORE_MERGE.repz11"
+NINE_PATTERN_GROUP = "<" + " ".join(
+    f"(A{polarity},{index})" for polarity in "+-" for index in range(18, 27)
+) + " >"
 
 # 合成 28-RO target：12 别名（A+/A- 指向 48030 ±，匹配脚本前置/自校验），36 图，28 RO。
 ALIASES = [
@@ -38,11 +41,11 @@ def _synthetic_target_rep() -> str:
     lines.append("")
     lines.append("IMAGES")
     for i in range(36):  # 9-17 标记 488（脚本只按全局索引引用，名字不影响逻辑）
-        tag = "D3.5L488" if 9 <= i <= 17 else "D3.5Lxxx"
+        tag = "R1.75L488" if 9 <= i <= 17 else "R1.75Lxxx"
         lines.append(f'1 "{tag}_{i:03d}.png"')
     lines.append("IMAGES_END")
     text = "\n".join(lines) + "\n"
-    text += '\nDEFAULT "405_3.5_2d_50ms"\n[HWA h\n\nGPO3 GPO2 GPO1\n<GPO=0 t.wait(20) GPO=2 {f (C+,0) (C-,0) }  >\n\n]\n'
+    text += '\nDEFAULT "405_1.75_2d_50ms"\n[HWA h\n\nGPO3 GPO2 GPO1\n<GPO=0 t.wait(20) GPO=2 {f (C+,0) (C-,0) }  >\n\n]\n'
     for i in range(1, 28):  # 27 个普通正式 RO（共 28 含 DEFAULT）
         text += f'\n "formal_ro_{i}"\n[HWA h\n\n<GPO=0 t.wait(20) GPO=2 {{f (C+,0) }}  >\n]\n'
     return text
@@ -50,7 +53,7 @@ def _synthetic_target_rep() -> str:
 
 def _make_target(path: Path, rep_text: str | None = None) -> None:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        z.writestr("2d_3.5.rep", rep_text if rep_text is not None else _synthetic_target_rep())
+        z.writestr("2d_1.75.rep", rep_text if rep_text is not None else _synthetic_target_rep())
         for i in range(36):
             z.writestr(f"img{i:03d}.png", b"\x89PNG\r\n\x1a\n" + bytes([i % 256]))
 
@@ -76,7 +79,7 @@ class AddPreviewRoTests(unittest.TestCase):
         from tools import add_preview_ro
 
         with tempfile.TemporaryDirectory() as d:
-            target = Path(d) / "2d_3.5.repz11"
+            target = Path(d) / "2d_1.75.repz11"
             _make_target(target)
             before = add_preview_ro._all_ro_names(_read_rep(target))
             add_preview_ro.add_preview_ro(target)
@@ -99,7 +102,7 @@ class AddPreviewRoTests(unittest.TestCase):
         from tools import add_preview_ro
 
         with tempfile.TemporaryDirectory() as d:
-            target = Path(d) / "2d_3.5.repz11"
+            target = Path(d) / "2d_1.75.repz11"
             _make_target(target)
             add_preview_ro.add_preview_ro(target)
             text = _read_rep(target)
@@ -107,20 +110,19 @@ class AddPreviewRoTests(unittest.TestCase):
             for wavelength, base in add_preview_ro.PREVIEW_IMAGE_BASES:
                 self.assertIn(
                     f"<(A+,{base}) (A-,{base}) >",
-                    _ro_block(text, f"{wavelength}_3.5_2d_imm_f1"),
+                    _ro_block(text, f"{wavelength}_1.75_2d_imm_f1"),
                 )
                 self.assertIn(
                     f"<(A+,{base + 8}) (A-,{base + 8}) >",
-                    _ro_block(text, f"{wavelength}_3.5_2d_imm_f9"),
+                    _ro_block(text, f"{wavelength}_1.75_2d_imm_f9"),
                 )
                 dir3_terms = " ".join(
                     f"(A+,{base + off}) (A-,{base + off})" for off in add_preview_ro.DIR3_OFFSETS
                 )
-                self.assertIn(
-                    f"<{dir3_terms} >",
-                    _ro_block(text, f"{wavelength}_3.5_2d_imm_3dir"),
-                )
-            # 完整 token 序列恰等于期望 pairs（带空格、无 )( 紧靠、无落单正相、无 [HWA h]）。
+                name = f"{wavelength}_1.75_2d_imm_3dir"
+                group = NINE_PATTERN_GROUP if wavelength == 561 else f"<{dir3_terms} >"
+                self.assertEqual(_ro_block(text, name), f'"{name}"\n[HWA \n\n {group}\n]')
+            # 561 nm 的九图案正反帧在同一个帧组内按同序播放。
             for name, frames in add_preview_ro._ro_specs():
                 block = _ro_block(text, name)
                 self.assertNotIn(")(", block)
@@ -128,6 +130,8 @@ class AddPreviewRoTests(unittest.TestCase):
                 self.assertNotIn("[HWA h", block)
                 toks = re.findall(r"\((A[+-]),(\d+)\)", block)
                 self.assertEqual(toks, [(a, str(i)) for a, i in frames], name)
+                if name == "561_1.75_2d_imm_3dir":
+                    continue
                 for k in range(0, len(toks), 2):
                     self.assertEqual(toks[k][0], "A+", name)
                     self.assertEqual(toks[k + 1], ("A-", toks[k][1]), name)
@@ -154,7 +158,7 @@ class AddPreviewRoTests(unittest.TestCase):
         from tools import add_preview_ro
 
         with tempfile.TemporaryDirectory() as d:
-            target = Path(d) / "2d_3.5.repz11"
+            target = Path(d) / "2d_1.75.repz11"
             _make_target(target)
             add_preview_ro.add_preview_ro(target)
             names1 = add_preview_ro._all_ro_names(_read_rep(target))
@@ -188,7 +192,7 @@ class AddPreviewRoTests(unittest.TestCase):
                 "SEQUENCES_END",
                 'L "48088 100us 1-bit Lit Balanced.seq11"\nSEQUENCES_END',
                 1,
-            ) + '\n "488_3.5_2d_imm_f1"\n[HWA \n\n <(L,36) >\n]\n'
+            ) + '\n "488_1.75_2d_imm_f1"\n[HWA \n\n <(L,36) >\n]\n'
             target = Path(d) / "residue.repz11"
             _make_target(target, rep_text=residue)
             with self.assertRaises(RuntimeError):
@@ -199,7 +203,7 @@ class AddPreviewRoTests(unittest.TestCase):
         from tools import add_preview_ro
 
         with tempfile.TemporaryDirectory() as d:
-            target = Path(d) / "2d_3.5.repz11"
+            target = Path(d) / "2d_1.75.repz11"
             shutil.copy2(BEFORE_MERGE, target)
             add_preview_ro.add_preview_ro(target)
             text = _read_rep(target)
@@ -209,14 +213,15 @@ class AddPreviewRoTests(unittest.TestCase):
             for wavelength, base in add_preview_ro.PREVIEW_IMAGE_BASES:
                 self.assertIn(
                     f"<(A+,{base}) (A-,{base}) >",
-                    _ro_block(text, f"{wavelength}_3.5_2d_imm_f1"),
+                    _ro_block(text, f"{wavelength}_1.75_2d_imm_f1"),
                 )
                 dir3_terms = " ".join(
                     f"(A+,{base + off}) (A-,{base + off})" for off in add_preview_ro.DIR3_OFFSETS
                 )
+                group = NINE_PATTERN_GROUP if wavelength == 561 else f"<{dir3_terms} >"
                 self.assertIn(
-                    f"<{dir3_terms} >",
-                    _ro_block(text, f"{wavelength}_3.5_2d_imm_3dir"),
+                    group,
+                    _ro_block(text, f"{wavelength}_1.75_2d_imm_3dir"),
                 )
 
 

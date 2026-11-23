@@ -4,7 +4,7 @@
     确认 ``control_wangbo/main.py`` 中的 ``setup_scrollable_cellsorting_ui`` helper
     满足以下不变量：
         - 把固定尺寸的旧 Ui 放进 ``QScrollArea``。
-        - 保留旧内容宽度约束，内容高度为 ``1020`` 像素（Save Path 两行预览增加 20px）。
+        - 保留主界面内容最小尺寸 ``1815×1020`` 像素。
         - 当 host 窗口比内容小时，``QScrollArea`` 出现水平/垂直滚动条。
 
 协作关系：
@@ -77,8 +77,8 @@ class MainWindowScrollAreaTests(unittest.TestCase):
         # 3) 类型与拥有关系断言：scroll_area 必须是 QScrollArea，且持有 content_widget。
         self.assertIsInstance(scroll_area, QtWidgets.QScrollArea)
         self.assertIs(scroll_area.widget(), content_widget)
-        # 4) content_widget 必须保留旧 UI 的最小尺寸约束。
-        self.assertEqual(content_widget.minimumWidth(), 1800)
+        # 4) content_widget 必须保留主界面的最小尺寸约束。
+        self.assertEqual(content_widget.minimumWidth(), 1815)
         self.assertEqual(content_widget.minimumHeight(), 1020)
 
         # 5) 把 host 调小，触发滚动条出现；``processEvents`` 让 Qt 完成 layout 计算。

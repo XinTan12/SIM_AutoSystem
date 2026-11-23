@@ -565,7 +565,7 @@ class _RoSlm(_ConnectableCamera):
 
     def __init__(self, connected: bool = True, running_orders=None) -> None:
         super().__init__(connected=connected)
-        self._running_orders = running_orders if running_orders is not None else [(0, "488_3.5_2d_zscan3p_1ms")]
+        self._running_orders = running_orders if running_orders is not None else [(0, "488_1.75_2d_zscan3p_1ms")]
         self.selected = []
 
     def list_running_orders(self):
@@ -1007,8 +1007,8 @@ class RunZScanAutofocusTests(unittest.TestCase):
         slm = _RoSlm(
             connected=True,
             running_orders=[
-                (3, "561_3.5_2d_10ms"),
-                (7, "561_3.5_2d_zscan3p_8ms"),
+                (3, "561_1.75_2d_10ms"),
+                (7, "561_1.75_2d_zscan3p_8ms"),
             ],
         )
 
@@ -1051,8 +1051,8 @@ class RunZScanAutofocusTests(unittest.TestCase):
                 slm = _RoSlm(
                     connected=True,
                     running_orders=[
-                        (3, "488_3.5_2d_10ms"),
-                        (7, "488_3.5_2d_zscan3p_8ms"),
+                        (3, "488_1.75_2d_10ms"),
+                        (7, "488_1.75_2d_zscan3p_8ms"),
                     ],
                 )
                 original = zsc.run_z_scan
@@ -1091,8 +1091,8 @@ class RunZScanAutofocusTests(unittest.TestCase):
                 slm = RestoreFailSlm(
                     connected=True,
                     running_orders=[
-                        (3, "488_3.5_2d_10ms"),
-                        (7, "488_3.5_2d_zscan3p_8ms"),
+                        (3, "488_1.75_2d_10ms"),
+                        (7, "488_1.75_2d_zscan3p_8ms"),
                     ],
                 )
                 original = zsc.run_z_scan
@@ -1120,7 +1120,7 @@ class RunZScanAutofocusTests(unittest.TestCase):
         stage.connect()
         slm = _RoSlm(
             connected=True,
-            running_orders=[(7, "488_3.5_2d_zscan3p_8ms")],
+            running_orders=[(7, "488_1.75_2d_zscan3p_8ms")],
         )
         original = zsc.run_z_scan
         zsc.run_z_scan = lambda **_kwargs: (_ for _ in ()).throw(
@@ -1146,10 +1146,10 @@ class RunZScanAutofocusTests(unittest.TestCase):
         camera = _ConnectableCamera(connected=True)
         slm = _RoSlm(
             connected=True,
-            running_orders=[(3, "488_3.5_2d_10ms")],
+            running_orders=[(3, "488_1.75_2d_10ms")],
         )
 
-        def fake_find(running_orders, wavelength_nm, exposure_preset_ms):
+        def fake_find(running_orders, wavelength_nm, exposure_preset_ms, mask_radius_mm=1.75):
             return None, "", ["No matching z-scan running order found."]
 
         def fail_run_z_scan(**kwargs):
@@ -1247,8 +1247,8 @@ class RunZScanAutofocusTests(unittest.TestCase):
         camera = OrderedCamera(True)
         slm = OrderedSlm(
             running_orders=[
-                (3, "488_3.5_2d_10ms"),
-                (7, "488_3.5_2d_zscan3p_8ms"),
+                (3, "488_1.75_2d_10ms"),
+                (7, "488_1.75_2d_zscan3p_8ms"),
             ]
         )
         daq = OrderedDaq()
@@ -1301,8 +1301,8 @@ class RunZScanAutofocusTests(unittest.TestCase):
         camera.is_connected.return_value = True
         slm = _RoSlm(
             running_orders=[
-                (3, "488_3.5_2d_10ms"),
-                (7, "488_3.5_2d_zscan3p_8ms"),
+                (3, "488_1.75_2d_10ms"),
+                (7, "488_1.75_2d_zscan3p_8ms"),
             ]
         )
         daq = _FakeDaq()

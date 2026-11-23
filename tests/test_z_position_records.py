@@ -189,6 +189,7 @@ def test_controller_post_failure_preserves_complete_batch_without_success_signal
     from sim_control.controller import SimAcquisitionWorker
     from sim_control.acquisition_core import AcquisitionCancelled
     from sim_control.models import CameraConfig, DaqLineConfig, PatternPreparationResult, SimTaskConfig, ZScanConfig
+    from sim_control.slm_repertoire import read_slm_repertoire
     worker = SimAcquisitionWorker()
     ready, failures, statuses, cancellations = [], [], [], []
     worker.signal_acquisition_ready.connect(ready.append)
@@ -198,12 +199,19 @@ def test_controller_post_failure_preserves_complete_batch_without_success_signal
     camera, slm, stage = mock.Mock(), mock.Mock(), mock.Mock()
     camera.apply_config.return_value = {}
     stage.is_connected = True
+    slm.is_connected.return_value = True
+    slm.read_repertoire_name.return_value = "2d_1.75.repz11"
+    slm.list_running_orders.return_value = [
+        (1, "488_1.75_2d_10ms"),
+        (2, "488_1.75_2d_zscan3p_8ms"),
+    ]
     slm.select_running_order.return_value = {}
     payload = {
         "task": SimTaskConfig(camera=CameraConfig(roi_width=5, roi_height=4)), "task_id": "task-1",
         "daq_config": DaqLineConfig(), "pattern_result": PatternPreparationResult(),
         "waveform_builder": mock.Mock(), "daq_adapter": mock.Mock(), "camera_adapter": camera,
         "slm_adapter": slm, "stage_adapter": stage,
+        "slm_repertoire_profile": read_slm_repertoire(slm),
         "z_scan_config": ZScanConfig(enabled=True), "z_scan_enabled": True,
         "position_output_directory": tmp_path, "raw_output_path": tmp_path / "raw.tif",
     }
@@ -216,8 +224,8 @@ def test_controller_post_failure_preserves_complete_batch_without_success_signal
             kwargs["position_record_sink"]._write_run = mock.Mock(side_effect=OSError("run.json failure"))
             return _batch()
         raise error
-    with mock.patch("sim_control.controller.find_best_running_order", return_value=(1, "normal", [])), \
-         mock.patch("sim_control.controller.find_z_scan_running_order", return_value=(2, "focus", [])), \
+    with mock.patch("sim_control.controller.find_best_running_order", return_value=(1, "488_1.75_2d_10ms", [])), \
+         mock.patch("sim_control.controller.find_z_scan_running_order", return_value=(2, "488_1.75_2d_zscan3p_8ms", [])), \
          mock.patch("sim_control.controller.preflight_z_scan_plan", return_value=mock.Mock()), \
          mock.patch("sim_control.controller.run_single_acquisition", side_effect=capture):
         worker.slot_start(payload)

@@ -69,17 +69,22 @@ class SimulatedZStageAdapter:
         with self._sdk_lock:
             self._ensure_no_test_session()
             self.is_connected = True
-            return {"mode": "simulated", "position_um": self._position_um, "range_um": self.get_z_ranges_um()}
+            return {"mode": "simulated", "position_um": self.get_position_um(), "range_um": self.get_z_ranges_um()}
 
     def disconnect(self) -> None:
         with self._sdk_lock:
             self._ensure_no_test_session()
             self.is_connected = False
+            self.latest_position_um = None
 
     def get_position_um(self) -> float:
         with self._sdk_lock:
             self._ensure_no_test_session()
-            return self._position_um
+            position = float(self._position_um)
+            if not math.isfinite(position):
+                raise RuntimeError("Simulated Z stage returned an invalid position readback.")
+            self.latest_position_um = position
+            return position
 
     def move_z_um(self, target_um: float) -> None:
         with self._sdk_lock:
@@ -140,22 +145,30 @@ class Ti2ZStageAdapter:
             if self._stage is None:
                 module = self._load_ti2_module()
                 self._stage = module.Ti2Stage(self.dll_path)
-            self._stage.open(device_index=self.device_index)
-            self.is_connected = True
+            if not self.is_connected:
+                self._stage.open(device_index=self.device_index)
+                self.is_connected = True
             return {"mode": "ti2", "position_um": self.get_position_um(), "range_um": self.get_z_ranges_um()}
 
     def disconnect(self) -> None:
         with self._sdk_lock:
             self._ensure_no_test_session()
-            if self._stage is not None:
-                self._stage.close()
-            self.is_connected = False
+            self.latest_position_um = None
+            try:
+                if self._stage is not None:
+                    self._stage.close()
+            finally:
+                self.is_connected = False
 
     def get_position_um(self) -> float:
         with self._sdk_lock:
             self._ensure_no_test_session()
             self._ensure_connected()
-            return float(self._stage.read_z_position_um())
+            position = float(self._stage.read_z_position_um())
+            if not math.isfinite(position):
+                raise RuntimeError("Ti2 SDK returned an invalid Z position readback.")
+            self.latest_position_um = position
+            return position
 
     def move_z_um(self, target_um: float) -> None:
         with self._sdk_lock:

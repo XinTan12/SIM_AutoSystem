@@ -8,3 +8,6 @@
 *.yml text eol=lf
 *.cmd text eol=crlf
 *.repz11 binary
+
+# Keep extracted R11 repertoires byte-identical to the archives.
+patterns/**/*.rep -text

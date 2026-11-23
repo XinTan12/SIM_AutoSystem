@@ -152,7 +152,9 @@ class ZPositionAsyncWriter:
         with self._lock:
             metadata = dict(self._metadata)
         path_key = {
-            "z_stack_sim9": "z_stack_output_path", "best_focus_sim9": "raw_output_path",
+            "z_stack_sim9": "z_stack_output_path",
+            "widefield": "z_stack_output_path",
+            "best_focus_sim9": "raw_output_path",
             "focus_prescan": "focus_output_path",
         }.get(kind)
         if not record.get("image_path") and path_key:

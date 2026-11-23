@@ -31,6 +31,7 @@ sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
 
 from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting  # noqa: E402
 from sim_control.models import AppConfig, ReconstructionConfig  # noqa: E402
+from tests.test_ui_regressions import load_windows_gui_fonts  # noqa: E402
 
 legacy_main = importlib.import_module("control_wangbo.main")
 
@@ -53,6 +54,9 @@ class _ReconHost(QtWidgets.QWidget):
         self.ui = Ui_Single_Cell_Sorting()
         self.ui.setupUi(self)
         self.sim_app_config = app_config if app_config is not None else AppConfig()
+        self.sim_acquisition_controller = types.SimpleNamespace(
+            repertoire_profile=types.SimpleNamespace(mask_radius_mm=1.75),
+        )
         # 测试隔离：配置落盘指向临时文件，避免改值触发的 save_app_config 写到真实 config。
         self.sim_app_config.config_path = str(Path(tempfile.gettempdir()) / "sim_recon_module_test_config.json")
         self._loading_configure_settings = False
@@ -87,6 +91,7 @@ class MainWindowReconModuleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        load_windows_gui_fonts()
 
     def test_module_controls_exist(self):
         host = _ReconHost()
@@ -136,7 +141,8 @@ class MainWindowReconModuleTests(unittest.TestCase):
             host.setup_sim_recon_module()
             ui = host.ui
             self.assertAlmostEqual(ui.spb_main_recon_wiener.value(), 3.5)
-            self.assertAlmostEqual(ui.spb_main_recon_na.value(), 1.2)
+            self.assertEqual(ui.spb_main_recon_na.value(), 1.31)
+            self.assertFalse(ui.spb_main_recon_na.isEnabled())
             self.assertAlmostEqual(ui.spb_main_recon_pixel_nm.value(), 80.0)
             self.assertEqual(ui.cmb_main_recon_wavelength.currentData(), 488)
             self.assertEqual(ui.edit_main_recon_otf.text(), "C:/otf/488.tif")
@@ -197,7 +203,7 @@ class MainWindowReconModuleTests(unittest.TestCase):
                 host.on_main_recon_setting_changed()
             recon = host.sim_app_config.reconstruction
             self.assertAlmostEqual(recon.wiener, 4.0)
-            self.assertAlmostEqual(recon.excitation_na, 1.1)
+            self.assertAlmostEqual(recon.excitation_na, 1.49)
             self.assertAlmostEqual(recon.pixel_size_nm, 70.0)
             self.assertEqual(recon.background_path, "C:/bg.tif")
             self.assertEqual(recon.output_path, "C:/out")
@@ -257,20 +263,43 @@ class MainWindowReconModuleTests(unittest.TestCase):
         host.signal_reconstruction_config_changed.emit(host.sim_app_config.reconstruction.snapshot())
         fake_worker.slot_update_reconstruction_config.assert_called()
 
+    def test_wavelength_combo_displays_full_label(self):
+        host = _ReconHost()
+        try:
+            host.setup_sim_recon_module()
+            combo = host.ui.cmb_main_recon_wavelength
+            option = QtWidgets.QStyleOptionComboBox()
+            combo.initStyleOption(option)
+            text_rect = combo.style().subControlRect(
+                QtWidgets.QStyle.CC_ComboBox,
+                option,
+                QtWidgets.QStyle.SC_ComboBoxEditField,
+                combo,
+            )
+            metrics = combo.fontMetrics()
+            for index in range(combo.count()):
+                label = combo.itemText(index)
+                self.assertGreaterEqual(text_rect.width(), metrics.horizontalAdvance(label), label)
+        finally:
+            host.close()
+
     def test_layout_widths_fonts_and_wiener_para_label(self):
-        """布局微调：Wiener→Wiener Para、参数控件限宽 90、列伸缩、字体与 SIM Camera Settings 一致。"""
+        """验证 Wiener Para 标签、紧凑控件宽度、列伸缩和字体。"""
         host = _ReconHost()
         try:
             host.setup_sim_recon_module()
             ui = host.ui
             # ① Wiener 改名
             self.assertEqual(ui.lbl_main_recon_wiener.text(), "Wiener Para")
-            # ② 参数 spinbox/combo 限宽 90（不再被列拉伸过宽）
-            for name in (
-                "spb_main_recon_wiener", "spb_main_recon_na",
-                "spb_main_recon_pixel_nm", "cmb_main_recon_wavelength",
+            # ② 参数栏保留紧凑尺寸，波长下拉容纳完整单位。
+            for name, maximum_width in (
+                ("spb_main_recon_wiener", 70),
+                ("spb_main_recon_na", 60),
+                ("spb_main_recon_pixel_nm", 70),
+                ("cmb_main_recon_wavelength", 80),
             ):
-                self.assertEqual(getattr(ui, name).maximumWidth(), 90, name)
+                self.assertEqual(getattr(ui, name).maximumWidth(), maximum_width, name)
+            self.assertEqual(ui.cmb_main_recon_wavelength.minimumWidth(), 80)
             # ③ 列伸缩：col1=1 让 OTF/Background/Output 的 edit_* 跨列拉伸；col3=0 参数列不拉伸
             grid = ui.gridLayout_recon
             self.assertEqual(grid.columnStretch(1), 1)

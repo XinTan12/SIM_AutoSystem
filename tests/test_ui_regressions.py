@@ -25,6 +25,7 @@
 
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,6 +50,15 @@ def load_windows_gui_fonts():
             QtGui.QFontDatabase.addApplicationFont(str(font_path))
 
 
+def _wait_for_qt_condition(predicate, timeout_seconds=5.0):
+    deadline = time.monotonic() + timeout_seconds
+    while not predicate():
+        if time.monotonic() >= deadline:
+            return False
+        QtTest.QTest.qWait(10)
+    return True
+
+
 class UiRegressionTests(unittest.TestCase):
     """锁定 PyQt5 设置界面和生成 UI 文件的布局/控件回归行为。"""
 
@@ -59,6 +69,16 @@ class UiRegressionTests(unittest.TestCase):
         if cls.app is None:
             cls.app = QtWidgets.QApplication([])
         load_windows_gui_fonts()
+
+    def _close_sim_control_window(self, window):
+        window.close()
+        # close() initially ignores the event while the worker threads drain.
+        self.assertTrue(
+            _wait_for_qt_condition(
+                lambda: window._close_ready and not window.runtime_heartbeat_timer.isActive()
+            ),
+            "SimControlWindow did not finish closing before test teardown",
+        )
 
     def test_save_path_three_columns_and_two_line_preview_are_static_ui_contract(self):
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
@@ -76,18 +96,25 @@ class UiRegressionTests(unittest.TestCase):
                 (ui.lbl_main_savePath_prefix, (2, 0, 1, 1)),
                 (ui.edit_main_savePath_prefix, (2, 1, 1, 1)),
                 (ui.lbl_main_savePath_startNumber, (3, 0, 1, 1)),
-                (ui.spb_main_savePath_startNumber, (3, 1, 1, 1)),
                 (ui.lbl_main_savePath_preview, (5, 0, 1, 3)),
             )
             for control, expected in expected_positions:
                 self.assertEqual(grid.getItemPosition(grid.indexOf(control)), expected)
+            row = grid.itemAtPosition(3, 1).layout()
+            self.assertIs(row, ui.horizontalLayout_savePath_startObjective)
+            self.assertIs(row.itemAt(0).widget(), ui.spb_main_savePath_startNumber)
+            self.assertIs(row.itemAt(1).widget(), ui.lbl_main_savePath_objective)
+            self.assertIs(row.itemAt(2).widget(), ui.cmb_main_savePath_objective)
+            self.assertEqual(ui.lbl_main_savePath_objective.text(), "OBJ")
             self.assertEqual(ui.btn_main_savePath_browse.minimumWidth(), 32)
             self.assertEqual(ui.btn_main_savePath_browse.maximumWidth(), 32)
             self.assertEqual(ui.edit_main_savePath_folder.minimumWidth(), 0)
             self.assertEqual(ui.edit_main_savePath_folder.sizePolicy().horizontalPolicy(), QtWidgets.QSizePolicy.Expanding)
             self.assertTrue(ui.edit_main_savePath_folder.isReadOnly())
             self.assertEqual(ui.edit_main_savePath_prefix.minimumWidth(), 120)
-            self.assertEqual(ui.spb_main_savePath_startNumber.minimumWidth(), 76)
+            self.assertEqual(ui.lbl_main_savePath_prefix.text(), "Suffix")
+            self.assertEqual(ui.spb_main_savePath_startNumber.minimumWidth(), 50)
+            self.assertEqual(ui.spb_main_savePath_startNumber.maximumWidth(), 50)
             label = ui.lbl_main_savePath_preview
             self.assertEqual(label.font().family(), "Arial")
             self.assertEqual(label.font().pointSize(), 10)
@@ -195,7 +222,7 @@ class UiRegressionTests(unittest.TestCase):
         self.assertEqual(ui.lbl_main_savePath_preview.font().pointSize(), 10)
         self.assertEqual(ui.spb_main_savePath_startNumber.minimum(), 1)
         self.assertEqual(ui.spb_main_savePath_startNumber.maximum(), 99999)
-        self.assertEqual(ui.lbl_main_savePath_preview.text(), "Next: SIM9_0001.tif")
+        self.assertEqual(ui.lbl_main_savePath_preview.text(), "Next: 1_NA_NA_100X-NA1.49-Oil_NAms_NA.tif")
         # 7) 已废弃的旧 sCMOS 字段不应存在。
         self.assertFalse(hasattr(ui, "spb_sCMOS_ringBufferCapacity"))
         self.assertFalse(hasattr(ui, "spb_sCMOS_delayTime"))
@@ -521,7 +548,7 @@ class UiRegressionTests(unittest.TestCase):
             try:
                 self.assertEqual(window.log_output.document().maximumBlockCount(), 1000)
             finally:
-                window.close()
+                self._close_sim_control_window(window)
 
     def test_sim_control_window_propagates_machine_red_identity_to_controller(self):
         import tempfile
@@ -547,7 +574,37 @@ class UiRegressionTests(unittest.TestCase):
                 window._sync_config_from_widgets()
                 self.assertEqual(window.controller.red_laser_nm, 638)
             finally:
-                window.close()
+                self._close_sim_control_window(window)
+
+    def test_sim_control_window_load_ignores_saved_radius_and_running_order(self):
+        import json
+        import tempfile
+
+        from sim_control.config_store import app_config_to_dict, save_app_config
+        from sim_control.gui import SimControlWindow
+        from sim_control.models import AppConfig, BackendConfig
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "sim_config.json"
+            save_app_config(AppConfig(backend=BackendConfig(simulation_mode=True)), config_path)
+            window = SimControlWindow(config_path=str(config_path))
+            try:
+                window.controller.slm_adapter.load_repertoire(1.2)
+                window.controller.connect_slm()
+                original_profile = window.controller.require_slm_repertoire()
+                payload = app_config_to_dict(window.config)
+                payload.update(config_version=21, mask_radius_mm=1.75,
+                               selected_running_order="488_1.75_2d_10ms")
+                config_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                window._load_config_from_disk()
+
+                self.assertIs(window.controller.require_slm_repertoire(), original_profile)
+                self.assertEqual(window._task_from_current_config().mask_radius_mm, 1.2)
+                self.assertEqual(window.config.selected_running_order, "")
+                self.assertFalse(hasattr(window.config, "mask_radius_mm"))
+            finally:
+                self._close_sim_control_window(window)
 
     def test_sim_control_window_prepare_experiment_uses_running_order_not_manual_patterns(self):
         """``_prepare_experiment`` 必须把 4 个预备开关都置 True，且**不**直接调 ``prepare_patterns``。"""
@@ -565,8 +622,10 @@ class UiRegressionTests(unittest.TestCase):
             # 用 SimpleNamespace mock 整个 controller：除了 start_prepare_experiment，其它"GUI 旧路径"
             # 都被替成 AssertionError，确认 GUI 不再绕过 worker 做硬件预备。
             controller = SimpleNamespace(
+                is_busy=False,
                 slm_adapter=SimpleNamespace(is_connected=mock.Mock(return_value=True)),
                 start_prepare_experiment=mock.Mock(return_value="prepare-1"),
+                require_slm_repertoire=mock.Mock(return_value=SimpleNamespace(mask_radius_mm=1.2)),
                 apply_daq_config=mock.Mock(side_effect=AssertionError("DAQ preflight should run in worker")),
                 initialize_hardware=mock.Mock(side_effect=AssertionError("hardware init should run in worker")),
                 apply_camera_config=mock.Mock(side_effect=AssertionError("camera preflight should run in worker")),
@@ -580,10 +639,12 @@ class UiRegressionTests(unittest.TestCase):
             finally:
                 # 还原 controller 保证 closeEvent 能干净退出。
                 window.controller = original_controller
-                window.close()
+                self._close_sim_control_window(window)
 
         # 1) start_prepare_experiment 必须被调用一次，且 4 个预备开关都为 True。
         controller.start_prepare_experiment.assert_called_once()
+        self.assertEqual(controller.start_prepare_experiment.call_args.args[0].mask_radius_mm, 1.2)
+        self.assertEqual(controller.start_prepare_experiment.call_args.args[0].running_order_name, "")
         prepare_kwargs = controller.start_prepare_experiment.call_args.kwargs
         self.assertTrue(prepare_kwargs["prepare_running_order"])
         self.assertTrue(prepare_kwargs["initialize_hardware"])
@@ -591,6 +652,68 @@ class UiRegressionTests(unittest.TestCase):
         self.assertTrue(prepare_kwargs["apply_camera_config"])
         # 2) prepare_patterns 不应被调（GUI 已禁用手动 pattern 编程路径）。
         controller.prepare_patterns.assert_not_called()
+
+    def test_sim_control_window_initializes_and_identifies_slm_in_worker_thread(self):
+        import tempfile
+        import threading
+        import time
+
+        from sim_control.config_store import save_app_config
+        from sim_control.gui import SimControlWindow
+        from sim_control.models import AppConfig, BackendConfig
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "sim_config.json"
+            save_app_config(AppConfig(backend=BackendConfig(simulation_mode=True)), config_path)
+            window = SimControlWindow(config_path=str(config_path))
+            original_controller = window.controller
+            records = []
+            controller = SimpleNamespace(
+                is_busy=False,
+                apply_daq_config=mock.Mock(),
+                initialize_hardware=mock.Mock(side_effect=lambda: records.append(("initialize", threading.get_ident()))),
+                connect_slm=mock.Mock(side_effect=lambda: records.append(("identify", threading.get_ident()))),
+                refresh_immediate_running_orders=mock.Mock(),
+                select_running_order_for_task=mock.Mock(side_effect=lambda *_: records.append(("select", threading.get_ident()))),
+            )
+            window.controller = controller
+            try:
+                window._initialize_hardware()
+                deadline = time.monotonic() + 5.0
+                while window._hw_init_thread is not None and time.monotonic() < deadline:
+                    QtTest.QTest.qWait(10)
+                self.assertIsNone(window._hw_init_thread)
+            finally:
+                window.controller = original_controller
+                self._close_sim_control_window(window)
+
+        self.assertEqual([step for step, _ in records], ["initialize", "identify", "select"])
+        self.assertTrue(all(ident != threading.get_ident() for _, ident in records))
+        controller.select_running_order_for_task.assert_called_once_with(488, 10_000)
+
+    def test_sim_control_window_prepare_blocks_while_slm_initialization_is_running(self):
+        from sim_control.gui import SimControlWindow
+
+        controller = SimpleNamespace(
+            is_busy=False,
+            slm_adapter=SimpleNamespace(is_connected=mock.Mock(return_value=True)),
+            require_slm_repertoire=mock.Mock(),
+            start_prepare_experiment=mock.Mock(),
+        )
+        host = SimpleNamespace(
+            controller=controller,
+            _hw_init_thread=object(),
+            _program_patterns_thread=None,
+            _sync_config_from_widgets=mock.Mock(),
+            _ensure_slm_connected_for_running_order=lambda: SimControlWindow._ensure_slm_connected_for_running_order(host),
+            _set_error=mock.Mock(),
+        )
+
+        SimControlWindow._prepare_experiment(host)
+
+        controller.start_prepare_experiment.assert_not_called()
+        controller.require_slm_repertoire.assert_not_called()
+        host._set_error.assert_called_once()
 
     def test_sim_control_window_initialize_camera_runs_in_worker_thread(self):
         """``_initialize_camera`` 必须在 worker 线程调 controller.initialize_camera，不阻塞 GUI 线程。"""
@@ -623,7 +746,7 @@ class UiRegressionTests(unittest.TestCase):
                 self.assertIsNone(window._cam_init_worker)
             finally:
                 window.controller = original_controller
-                window.close()
+                self._close_sim_control_window(window)
 
         controller.initialize_camera.assert_called_once()
         # 必须在非 GUI 线程执行（阻塞的 DCAM 初始化不冻结界面）。
@@ -663,7 +786,7 @@ class UiRegressionTests(unittest.TestCase):
                 expected_files = list(window.config.pattern_files)
             finally:
                 window.controller = original_controller
-                window.close()
+                self._close_sim_control_window(window)
 
         controller.prepare_patterns.assert_called_once()
         self.assertEqual(len(call_records), 1)
@@ -691,6 +814,7 @@ class UiRegressionTests(unittest.TestCase):
                 is_busy=False,
                 slm_adapter=SimpleNamespace(is_connected=mock.Mock(return_value=True)),
                 start_single_acquisition=mock.Mock(return_value="task-1"),
+                require_slm_repertoire=mock.Mock(return_value=SimpleNamespace(mask_radius_mm=1.3)),
                 apply_daq_config=mock.Mock(side_effect=AssertionError("DAQ preflight should run in worker")),
                 initialize_hardware=mock.Mock(side_effect=AssertionError("hardware init should run in worker")),
                 apply_camera_config=mock.Mock(side_effect=AssertionError("camera preflight should run in worker")),
@@ -703,10 +827,12 @@ class UiRegressionTests(unittest.TestCase):
                 window._run_single_acquisition()
             finally:
                 window.controller = original_controller
-                window.close()
+                self._close_sim_control_window(window)
 
         # start_single_acquisition 必须被调一次；4 个预备开关都为 True。
         controller.start_single_acquisition.assert_called_once()
+        self.assertEqual(controller.start_single_acquisition.call_args.args[0].mask_radius_mm, 1.3)
+        self.assertEqual(controller.start_single_acquisition.call_args.args[0].running_order_name, "")
         run_kwargs = controller.start_single_acquisition.call_args.kwargs
         self.assertTrue(run_kwargs["prepare_running_order"])
         self.assertTrue(run_kwargs["initialize_hardware"])
@@ -729,6 +855,59 @@ class UiRegressionTests(unittest.TestCase):
         controller.shutdown.assert_not_called()
         later.assert_called_once_with(50, host.close)
 
+    def test_sim_control_window_closes_after_final_device_line_refresh(self):
+        import tempfile
+        import threading
+
+        from sim_control.config_store import save_app_config
+        from sim_control.controller import SimAcquisitionController
+        from sim_control.gui import SimControlWindow
+        from sim_control.models import AppConfig, BackendConfig
+
+        refresh_started = threading.Event()
+        release_refresh = threading.Event()
+
+        def refresh_available_lines(_controller):
+            refresh_started.set()
+            if not release_refresh.wait(15.0):
+                raise TimeoutError("Test did not release simulated line enumeration")
+            return []
+
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            mock.patch.object(SimAcquisitionController, "refresh_available_lines", refresh_available_lines),
+        ):
+            config_path = Path(temp_dir) / "sim_config.json"
+            save_app_config(AppConfig(backend=BackendConfig(simulation_mode=True)), config_path)
+            window = SimControlWindow(config_path=str(config_path))
+            try:
+                finished = set()
+                for owner, signal in (
+                    ("controller", window.controller.signal_shutdown_finished),
+                    ("reconstruction", window.recon_thread.finished),
+                    ("features", window.feature_thread.finished),
+                ):
+                    signal.connect(lambda owner=owner: finished.add(owner), QtCore.Qt.QueuedConnection)
+                window.show()
+                self.assertTrue(_wait_for_qt_condition(refresh_started.is_set))
+                self.assertFalse(window.close())
+                self.assertTrue(_wait_for_qt_condition(lambda: len(finished) == 3))
+                self.assertIsNotNone(window._line_refresh_thread)
+                self.assertTrue(window.isVisible())
+
+                release_refresh.set()
+                self.assertTrue(
+                    _wait_for_qt_condition(lambda: window._close_ready and not window.isVisible()),
+                    "The window stayed open after the final device-line refresh finished",
+                )
+            finally:
+                release_refresh.set()
+                if window._closing and not window._close_ready:
+                    # Let a failing regression finish cleanup after the worker exits.
+                    _wait_for_qt_condition(lambda: window._line_refresh_thread is None)
+                    window._maybe_finish_close()
+                self._close_sim_control_window(window)
+
     def test_sim_control_window_run_acquisition_blocks_when_slm_is_disconnected(self):
         """SLM 未连接时 ``_run_single_acquisition`` 应抛错（或被装饰器吞掉），且不发起采集。"""
         import tempfile
@@ -745,6 +924,7 @@ class UiRegressionTests(unittest.TestCase):
             # is_connected=False → ``_ensure_slm_connected_for_running_order`` 抛 HardwareError；
             # ``_catch_to_error`` 装饰器把错误打到状态标签而不传播。
             controller = SimpleNamespace(
+                is_busy=False,
                 slm_adapter=SimpleNamespace(is_connected=mock.Mock(return_value=False)),
                 start_single_acquisition=mock.Mock(return_value="task-1"),
             )
@@ -754,7 +934,7 @@ class UiRegressionTests(unittest.TestCase):
                 window._run_single_acquisition()
             finally:
                 window.controller = original_controller
-                window.close()
+                self._close_sim_control_window(window)
 
         # start_single_acquisition 不应被调用：SLM 未连接已经在前置检查时抛错。
         controller.start_single_acquisition.assert_not_called()
@@ -776,7 +956,7 @@ class UiRegressionTests(unittest.TestCase):
                     "task_id": "summary-task",
                     "stack_shape": [9, 16, 20],
                     "stack_dtype": "uint16",
-                    "metadata": {"running_order_name": "488_3.5_2d_10ms"},
+                    "metadata": {"running_order_name": "488_1.75_2d_10ms"},
                 }
 
                 window._handle_acquisition_ready(summary)
@@ -786,7 +966,7 @@ class UiRegressionTests(unittest.TestCase):
                 self.assertEqual(window.pipeline_labels["stack_dtype"].text(), "uint16")
                 self.assertEqual(window.pipeline_labels["reconstruction"].text(), "Running")
             finally:
-                window.close()
+                self._close_sim_control_window(window)
 
     def test_sim_control_window_syncs_running_order_selected_from_worker_status(self):
         """worker 广播 ``running_order_selected`` 状态时，GUI 应把 RO 名同步到 ``self.config``。"""
@@ -805,12 +985,12 @@ class UiRegressionTests(unittest.TestCase):
                 window.config.selected_running_order = ""
                 window._handle_status_changed(
                     "running_order_selected",
-                    {"running_order_name": "488_3.5_2d_1ms"},
+                    {"running_order_name": "488_1.75_2d_1ms"},
                 )
                 # GUI 必须把 RO 名写回 config，便于摘要刷新与下次采集复用。
-                self.assertEqual(window.config.selected_running_order, "488_3.5_2d_1ms")
+                self.assertEqual(window.config.selected_running_order, "488_1.75_2d_1ms")
             finally:
-                window.close()
+                self._close_sim_control_window(window)
 
 
 if __name__ == "__main__":

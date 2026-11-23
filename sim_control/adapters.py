@@ -23,7 +23,7 @@
     - ``HardwareError``：本文件唯一对外暴露的领域异常类型，便于 GUI 用 ``except``
       过滤"硬件失败"与其它逻辑错误。
     - Running Order 命名约定：``{波长}_{pitch}_{mode}_{曝光}ms[_ang0]``；正式
-      SIM 采集只选 ``_ang0`` 之外、``3.5/2d``、与当前曝光桶一致的 RO。
+      SIM 采集只选 ``_ang0`` 之外、``1.75/2d``、与当前曝光桶一致的 RO。
     - DCAM transfer count 路径：``read_frame_sequence`` 先读 ``cap_transferinfo``
       消费已到 buffer 的帧，再 wait 等待剩余帧到达，避免在已到帧时还 wait timeout。
     - R11 WinUSB GUID 与 page/block 几何常量在文件顶部定义，``_R11CommLib`` 是
@@ -49,8 +49,11 @@ import re
 import struct
 import sys
 import time
+from copy import deepcopy
 from dataclasses import asdict
+from decimal import Decimal
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable, Iterable
 
 import numpy as np
@@ -63,11 +66,12 @@ from .models import (
     RED_EQUIVALENT_WAVELENGTHS,
     Z_SCAN_EXPOSURE_PRESETS_MS,
 )
+from .models import DEFAULT_MASK_RADIUS_MM, normalize_mask_radius_mm
 from .sim_camera_presets import DEFAULT_SIM_CAMERA_SIZE, SIM_CAMERA_ROI_STEP_PX, build_sim_camera_size_presets
 from .waveform import WaveformPlan
 # HardwareError 现集中定义在 ``errors.py``；此处导入并 re-export，保持
 # ``from sim_control.adapters import HardwareError`` 等既有调用点不变。
-from .errors import HardwareError
+from .errors import HardwareError, SingleCaptureCleanupError
 
 logger = logging.getLogger(__name__)
 
@@ -75,15 +79,15 @@ logger = logging.getLogger(__name__)
 class KoradLedPowerAdapter:
     """KA 单路电源输出控制；所有方法须在同一个持久 worker 线程调用。
 
-    不改电压、电流或保存槽。连接只验证身份；启动/退出的 OFF 策略由
-    controller 调用 ``set_output(False)`` 执行，断开本身只释放串口。
+    连接只验证身份；开灯前先确认 OFF，再设置并核对工作参数和保护。
+    关闭不依赖工作参数，断开只释放串口；不读写设备保存槽。
     """
 
     _COMMAND_INTERVAL_S = 0.1
     _RESPONSE_QUIET_MS = 100
     # KA3305 等多路机型不能使用本适配器的单路 OUT/STATUS 合同。
     _IDENTITY_RE = re.compile(
-        r"KORAD[ ,]*KA(?:3003|3005|3010|6003|6005)[DP][ ,]*"
+        r"KORAD[ ,]*KA(?:(?:3003|3005|3010|6003|6005)[DP]|3005PS)[ ,]*"
         r"V\d+(?:\.\d+)*(?:[ ,]+SN:[A-Z0-9_-]+)?",
         re.IGNORECASE,
     )
@@ -104,6 +108,7 @@ class KoradLedPowerAdapter:
         self._connected = False
         self._timeout_ms = 1000
         self._next_command_at = 0.0
+        self._config: LedPowerConfig | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -115,6 +120,7 @@ class KoradLedPowerAdapter:
 
             validate_led_power_config(config)
             self.disconnect()
+            self._config = deepcopy(config)
             port_name = config.port.strip()
             # 延迟 import 与实例化：仿真路径不加载 QtSerialPort，真实 QObject
             # 则在调用 connect 的 worker 线程创建并最终在同一线程销毁。
@@ -181,26 +187,140 @@ class KoradLedPowerAdapter:
                 raise
             raise HardwareError(f"LED 电源状态读取失败：{exc}") from exc
 
-    def set_output(self, enabled: bool) -> bool:
+    def prepare_output(self, cancel_event: Event | None = None) -> bool:
+        """在 OFF 下应用并核对配置；成功也不打开输出。"""
         try:
             self._require_connected()
-            if type(enabled) is not bool:
-                raise HardwareError("LED 电源输出状态必须为布尔值。")
-            # 输出命令、必要间隔和状态回读共用一个截止时间。
-            deadline = self._deadline()
-            self._write_command(b"OUT1" if enabled else b"OUT0", deadline)
-            actual = self._read_output(deadline)
-            if actual != enabled:
-                raise HardwareError(
-                    f"LED 电源状态回读不一致：请求 {'ON' if enabled else 'OFF'}，"
-                    f"实际 {'ON' if actual else 'OFF'}。"
-                )
-            return actual
+            self._prepare_output(cancel_event)
+            return False
         except Exception as exc:
             self._abort_connection()
             if isinstance(exc, HardwareError):
                 raise
-            raise HardwareError(f"LED 电源输出切换失败：{exc}") from exc
+            raise HardwareError(f"LED 电源准备失败：{exc}") from exc
+
+    def set_output(self, enabled: bool, cancel_event: Event | None = None) -> bool:
+        try:
+            self._require_connected()
+            if type(enabled) is not bool:
+                raise HardwareError("LED 电源输出状态必须为布尔值。")
+            if not enabled:
+                # OFF 永远不校验/写入工作参数，也不受关闭取消事件阻挡。
+                self._set_output_off(self._deadline())
+                return False
+            self._prepare_output(cancel_event)
+            self._check_cancel(cancel_event)
+            # 开灯命令、必要间隔和状态回读共用独立的截止时间。
+            deadline = self._deadline()
+            self._write_command(b"OUT1", deadline, cancel_event=cancel_event)
+            status = self._read_status(deadline, cancel_event)
+            self._verify_output(status, True)
+            self._verify_protection(status)
+            return True
+        except Exception as exc:
+            cleanup = ""
+            if enabled is True and self._config is not None:
+                try:
+                    self._best_effort_off()
+                    cleanup = "；异常后已回读确认 OFF"
+                except Exception as cleanup_exc:
+                    cleanup = f"；异常后关闭确认失败：{cleanup_exc}；请手动确认电源输出"
+            self._abort_connection()
+            if isinstance(exc, HardwareError) and not cleanup:
+                raise
+            raise HardwareError(f"LED 电源输出切换失败：{exc}{cleanup}") from exc
+
+    def _prepare_output(self, cancel_event: Event | None) -> None:
+        # 九条命令分事务计时，并有总预算；不能复用一次切换的 1 秒预算。
+        overall_deadline = self._monotonic() + 10 * self._timeout_ms / 1000.0
+        stage = "关闭输出"
+        try:
+            self._set_output_off(self._transaction_deadline(overall_deadline))
+            self._check_cancel(cancel_event)
+            stage = "校验工作参数"
+            from .config_store import validate_led_power_output_config
+
+            config = self._config
+            if config is None:
+                raise HardwareError("LED 电源缺少工作参数快照。")
+            validate_led_power_output_config(config)
+            settings = (
+                ("设置电压", f"VSET1:{Decimal(str(config.voltage_v)):.2f}".encode("ascii")),
+                ("设置电流", f"ISET1:{Decimal(str(config.current_a)):.3f}".encode("ascii")),
+                ("设置 OVP", b"OVP1" if config.ovp_enabled else b"OVP0"),
+                ("设置 OCP", b"OCP1" if config.ocp_enabled else b"OCP0"),
+            )
+            for stage, command in settings:
+                self._write_command(command, self._transaction_deadline(overall_deadline), cancel_event=cancel_event)
+            for stage, command, expected in (
+                ("核对电压设定值", b"VSET1?", config.voltage_v),
+                ("核对电流设定值", b"ISET1?", config.current_a),
+            ):
+                deadline = self._transaction_deadline(overall_deadline)
+                self._write_command(command, deadline, cancel_event=cancel_event)
+                raw = self._read_response(deadline, max_bytes=64, cancel_event=cancel_event)
+                value = raw.strip()
+                if re.fullmatch(rb"[0-9]+(?:\.[0-9]+)?", value) is None:
+                    raise HardwareError(f"设定值响应格式异常：{raw!r} (hex={raw.hex()})")
+                if Decimal(value.decode("ascii")) != Decimal(str(expected)):
+                    raise HardwareError(f"设定值回读不一致：请求 {expected}，实际 {value.decode('ascii')}。")
+            stage = "核对关闭状态及保护"
+            status = self._read_status(self._transaction_deadline(overall_deadline), cancel_event)
+            self._verify_output(status, False)
+            self._verify_protection(status)
+            self._check_cancel(cancel_event)
+        except Exception as exc:
+            raise HardwareError(f"LED 电源准备失败（{stage}）：{exc}") from exc
+
+    def _transaction_deadline(self, overall_deadline: float) -> float:
+        self._remaining_ms(overall_deadline)
+        return min(self._deadline(), overall_deadline)
+
+    @staticmethod
+    def _check_cancel(cancel_event: Event | None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise HardwareError("LED 电源开灯操作已取消。")
+
+    @staticmethod
+    def _verify_output(status: int, enabled: bool) -> None:
+        actual = bool(status & 0x40)
+        if actual != enabled:
+            raise HardwareError(
+                f"LED 电源状态回读不一致：请求 {'ON' if enabled else 'OFF'}，"
+                f"实际 {'ON' if actual else 'OFF'}（STATUS=0x{status:02X}）。"
+            )
+
+    def _verify_protection(self, status: int) -> None:
+        config = self._config
+        if config is None:
+            raise HardwareError("LED 电源缺少工作参数快照。")
+        for name, mask, expected in (("OVP", 0x80, config.ovp_enabled), ("OCP", 0x20, config.ocp_enabled)):
+            actual = bool(status & mask)
+            if actual != expected:
+                raise HardwareError(
+                    f"LED 电源 {name} 回读不一致：请求 {expected}，实际 {actual}（STATUS=0x{status:02X}）。"
+                )
+
+    def _set_output_off(self, deadline: float) -> None:
+        self._write_command(b"OUT0", deadline)
+        self._verify_output(self._read_status(deadline), False)
+
+    def _best_effort_off(self) -> None:
+        first_error: Exception | None = None
+        if self.is_connected:
+            try:
+                self._set_output_off(self._deadline())
+                return
+            except Exception as exc:
+                first_error = exc
+        # 通讯失败可能留下半包；仅重连身份并尝试 OFF，不重新准备工作参数。
+        try:
+            self.connect(self._config)
+            self._set_output_off(self._deadline())
+        except Exception as exc:
+            if first_error is not None:
+                raise HardwareError(f"首次关闭失败：{first_error}；重连关闭失败：{exc}") from exc
+            raise
 
     def disconnect(self) -> None:
         port, self._serial = self._serial, None
@@ -237,7 +357,8 @@ class KoradLedPowerAdapter:
         if port.error() not in (port.NoError, port.TimeoutError):
             raise HardwareError("LED 电源串口错误：" + port.errorString())
 
-    def _write_command(self, command: bytes, deadline: float) -> None:
+    def _write_command(self, command: bytes, deadline: float, *, cancel_event: Event | None = None) -> None:
+        self._check_cancel(cancel_event)
         port = self._serial
         delay = self._next_command_at - self._monotonic()
         if delay > 0:
@@ -249,6 +370,8 @@ class KoradLedPowerAdapter:
         self._check_serial_error()
         if bytes(port.readAll()):
             raise HardwareError("LED 电源存在未预期的残留响应，请重新连接。")
+        # 关闭请求可能在命令间隔/残留检查期间到达，必须在实际 write 前复查。
+        self._check_cancel(cancel_event)
         accepted = port.write(command)
         self._check_serial_error()
         if accepted != len(command):
@@ -260,10 +383,11 @@ class KoradLedPowerAdapter:
             self._check_serial_error()
         self._next_command_at = self._monotonic() + self._COMMAND_INTERVAL_S
 
-    def _read_response(self, deadline: float, *, max_bytes: int) -> bytes:
+    def _read_response(self, deadline: float, *, max_bytes: int, cancel_event: Event | None = None) -> bytes:
         port = self._serial
         response = bytearray()
         while True:
+            self._check_cancel(cancel_event)
             response.extend(bytes(port.readAll()))
             if len(response) > max_bytes:
                 raise HardwareError("LED 电源响应长度异常。")
@@ -274,14 +398,21 @@ class KoradLedPowerAdapter:
                 continue
             self._check_serial_error()
             if response and wait_ms == self._RESPONSE_QUIET_MS:
+                self._check_cancel(cancel_event)
                 return bytes(response)
             raise HardwareError("LED 电源响应超时或响应未完整接收。")
 
     def _read_output(self, deadline: float) -> bool:
-        self._write_command(b"STATUS?", deadline)
-        raw = self._read_response(deadline, max_bytes=1)
+        return bool(self._read_status(deadline) & 0x40)
+
+    def _read_status(self, deadline: float, cancel_event: Event | None = None) -> int:
+        self._write_command(b"STATUS?", deadline, cancel_event=cancel_event)
+        raw = self._read_response(deadline, max_bytes=1, cancel_event=cancel_event)
         # 协议返回原始单字节；0x00、0x20 等合法 OFF 状态不能 strip/decode。
-        return bool(raw[0] & 0x40)
+        # 0x3F 也可能是延迟分段错误文本 ????\r\n 的首字节，不能当作 OFF。
+        if raw == b"?":
+            raise HardwareError("LED 电源 STATUS 响应 0x3F 存在错误文本歧义，状态未知。")
+        return raw[0]
 
 # nidaqmx 在没有 NI runtime 的开发机器上可能 import 失败；用 try/except 兜底，让本模块仍可加载。
 # 真正调用 NI 时会通过 ``self._available`` 显式拒绝并抛 HardwareError。
@@ -329,10 +460,12 @@ _Z_SCAN_RUNNING_ORDER_NAME_RE = re.compile(
 def parse_running_order_name(name: str) -> dict[str, Any] | None:
     """把 R11 Running Order 名称解析为结构化字段字典。
 
+    ``pitch`` 保留历史字段名，值表示 mask 孔中心圆半径（mm）。
+
     输入示例：
-        ``"488_3.5_2d_10ms"`` → ``{wavelength_nm: 488, pitch: "3.5",
+        ``"488_1.75_2d_10ms"`` → ``{wavelength_nm: 488, pitch: "1.75",
         mode: "2d", exposure_ms: 10, single_angle: False}``。
-        ``"638_3.5_2d_1ms_ang0"`` → ``single_angle=True``，会被 SIM 选择逻辑排除。
+        ``"638_1.75_2d_1ms_ang0"`` → ``single_angle=True``，会被 SIM 选择逻辑排除。
 
     返回：
         正确解析时返回 dict；命名不符合约定时返回 ``None`` 让调用方跳过。
@@ -356,7 +489,7 @@ def parse_running_order_name(name: str) -> dict[str, Any] | None:
 
 
 def parse_z_scan_running_order_name(name: str) -> dict[str, Any] | None:
-    """Parse a z-scan dedicated Running Order name."""
+    """Parse a z-scan RO; legacy field ``pitch`` stores mask-circle radius in mm."""
     match = _Z_SCAN_RUNNING_ORDER_NAME_RE.match(str(name).strip())
     if match is None:
         return None
@@ -392,6 +525,7 @@ def find_z_scan_running_order(
     running_orders: list[tuple[int, str]],
     wavelength_nm: int,
     exposure_preset_ms: int,
+    mask_radius_mm: float = DEFAULT_MASK_RADIUS_MM,
 ) -> tuple[int | None, str, list[str]]:
     """Select the requested wavelength's dedicated three-phase z-scan RO.
 
@@ -399,6 +533,11 @@ def find_z_scan_running_order(
     physical red-light channel on different machines, so only that pair may
     fall back bidirectionally when the exact repertoire name is absent.
     """
+    try:
+        target_radius = normalize_mask_radius_mm(mask_radius_mm)
+    except ValueError as exc:
+        return None, "", [str(exc)]
+    radius_token = f"{target_radius:g}"
     try:
         preset = int(exposure_preset_ms)
     except (TypeError, ValueError):
@@ -430,7 +569,7 @@ def find_z_scan_running_order(
                 continue
             if parsed["wavelength_nm"] != candidate_wavelength_nm:
                 continue
-            if parsed["pitch"] != "3.5":
+            if float(parsed["pitch"]) != target_radius:
                 continue
             if parsed["mode"] != "2d":
                 continue
@@ -445,7 +584,8 @@ def find_z_scan_running_order(
 
     warnings.append(
         "No matching z-scan running order found for "
-        f"{requested_wavelength_nm} nm, 3.5/2d, zscan3p, {preset} ms preset."
+        f"{requested_wavelength_nm} nm, radius {radius_token} mm/2d, zscan3p, {preset} ms preset. "
+        "Load the radius-named repertoire in MetroCon, compile and Send to board."
     )
     return None, "", warnings
 
@@ -455,7 +595,7 @@ def parse_leading_wavelength_nm(name: str) -> int | None:
 
     用途：
         immediate（找样品）RO 故意命名成不撞 ``parse_running_order_name`` 全正则的
-        形式（如 ``488_3.5_2d_imm_f1``），但仍以波长开头；本函数只取前导
+        形式（如 ``488_1.75_2d_imm_f1``），但仍以波长开头；本函数只取前导
         ``^(\\d+)_`` 数字，供 immediate 下拉按当前波长过滤 / 激活前校验。
     """
     match = re.match(r"^(\d+)_", str(name))
@@ -472,6 +612,7 @@ def find_best_running_order(
     wavelength_nm: int,
     exposure_us: int,
     exclude_indices: set[int] | None = None,
+    mask_radius_mm: float = DEFAULT_MASK_RADIUS_MM,
 ) -> tuple[int | None, str, list[str]]:
     """按当前波长 + 相机曝光选择最匹配的预烧录 Running Order。
 
@@ -488,6 +629,11 @@ def find_best_running_order(
         warnings 含至少一条说明。
     """
     # 1) 归类目标曝光桶；后续筛选都用这一档 ms 比较。
+    try:
+        target_radius = normalize_mask_radius_mm(mask_radius_mm)
+    except ValueError as exc:
+        return None, "", [str(exc)]
+    radius_token = f"{target_radius:g}"
     target_exposure_ms = _target_running_order_exposure_ms(exposure_us)
     warnings: list[str] = []
     requested_wavelength_nm = int(wavelength_nm)
@@ -501,7 +647,7 @@ def find_best_running_order(
         wavelength_candidates = [requested_wavelength_nm]
     excluded = {int(i) for i in exclude_indices} if exclude_indices else set()
 
-    # 2) 遍历所有 RO，按命名解析逐条筛选：必须是 ``_ang0`` 之外、3.5/2d、波长匹配、曝光桶匹配。
+    # 2) 遍历所有 RO，按命名解析逐条筛选：必须是 ``_ang0`` 之外、1.75/2d、波长匹配、曝光桶匹配。
     for candidate_wavelength_nm in wavelength_candidates:
         candidates: list[tuple[int, str]] = []
         for index, name in running_orders:
@@ -515,7 +661,7 @@ def find_best_running_order(
                 continue
             if parsed["wavelength_nm"] != candidate_wavelength_nm:
                 continue
-            if parsed["pitch"] != "3.5":
+            if float(parsed["pitch"]) != target_radius:
                 continue
             if parsed["mode"] != "2d":
                 continue
@@ -536,7 +682,8 @@ def find_best_running_order(
     # 4) 没有候选 → 把"找不到 RO"作为 warning 返回，让上层翻译成对话框文本。
     warnings.append(
         "No matching SLM running order found for "
-        f"{int(wavelength_nm)} nm, {target_exposure_ms} ms bucket, pitch 3.5, mode 2d."
+        f"{int(wavelength_nm)} nm, {target_exposure_ms} ms bucket, radius {radius_token} mm, mode 2d. "
+        "Load the radius-named repertoire in MetroCon, compile and Send to board."
     )
     return None, "", warnings
 
@@ -709,6 +856,10 @@ def _iter_r11_flash_pages(bitplane_data: bytes):
 
 
 # 这一层只包装 R11CommLib 的 ctypes 调用，让上层 KopinSlmAdapter 不直接处理函数签名。
+class SlmTestPatternUnsupported(HardwareError):
+    """The R11 DLL lacks the RPCs required to write and verify a test pattern."""
+
+
 class _R11CommLib:
     """``R11CommLib`` 的 ctypes 薄包装。
 
@@ -726,6 +877,12 @@ class _R11CommLib:
     # SDK 约定的两种返回码：0 表示成功，0x12 表示"从机异常"（需要进一步取消息）。
     FDD_SUCCESS = 0
     FDD_SLAVE_EXCEPTION = 0x12
+    # MetroCon 4.1 writes and reads 0x10 for enable with the same 1.8 DLL;
+    # AN0027AD §3.32 lists a different bit. White is selector 2 in bits 3–2.
+    TEST_PATTERN_ENABLE = 0x10
+    TEST_PATTERN_SELECTOR = 0x0C
+    TEST_PATTERN_WHITE = 0x08
+    IMAGE_FLIP_MASK = 0x03
 
     def __init__(self, dll_path: Path):
         # 1) 保存 DLL 路径用于后续日志；同时把 DLL 所在目录注册给 Windows 加载器。
@@ -784,6 +941,12 @@ class _R11CommLib:
         if hasattr(self.dll, "R11_RpcRoGetActivationState"):
             self.dll.R11_RpcRoGetActivationState.argtypes = [ctypes.POINTER(ctypes.c_uint8)]
             self.dll.R11_RpcRoGetActivationState.restype = ctypes.c_int
+        if hasattr(self.dll, "R11_RpcFlipTpGet"):
+            self.dll.R11_RpcFlipTpGet.argtypes = [ctypes.POINTER(ctypes.c_uint8)]
+            self.dll.R11_RpcFlipTpGet.restype = ctypes.c_int
+        if hasattr(self.dll, "R11_RpcFlipTpSet"):
+            self.dll.R11_RpcFlipTpSet.argtypes = [ctypes.c_uint8]
+            self.dll.R11_RpcFlipTpSet.restype = ctypes.c_int
         self.dll.R11_RpcRoActivate.argtypes = []
         self.dll.R11_RpcRoActivate.restype = ctypes.c_int
         self.dll.R11_RpcRoDeactivate.argtypes = []
@@ -933,6 +1096,26 @@ class _R11CommLib:
     def activate_running_order(self) -> None:
         """让 SLM 真正运行当前选定的 Running Order。"""
         self._check(self.dll.R11_RpcRoActivate(), "R11_RpcRoActivate")
+
+    def set_white_test_pattern(self, enabled: bool) -> None:
+        read = getattr(self.dll, "R11_RpcFlipTpGet", None)
+        write = getattr(self.dll, "R11_RpcFlipTpSet", None)
+        if read is None or write is None:
+            raise SlmTestPatternUnsupported("This R11CommLib DLL does not support verified SLM test patterns.")
+
+        value = ctypes.c_uint8()
+        self._check(read(ctypes.byref(value)), "R11_RpcFlipTpGet")
+        expected = value.value & ~self.TEST_PATTERN_ENABLE
+        verify_mask = self.TEST_PATTERN_ENABLE | self.IMAGE_FLIP_MASK
+        if enabled:
+            expected = (expected & ~self.TEST_PATTERN_SELECTOR) | self.TEST_PATTERN_WHITE | self.TEST_PATTERN_ENABLE
+            verify_mask |= self.TEST_PATTERN_SELECTOR
+        self._check(write(ctypes.c_uint8(expected)), "R11_RpcFlipTpSet")
+        self._check(read(ctypes.byref(value)), "R11_RpcFlipTpGet")
+        if (value.value & verify_mask) != (expected & verify_mask):
+            raise HardwareError(
+                f"SLM test pattern readback mismatch: wrote 0x{expected:02X}, read 0x{value.value:02X}."
+            )
 
     def reload_repertoire(self) -> None:
         """重新加载 repertoire（烧录完位平面后必须调用）。"""
@@ -1938,6 +2121,72 @@ class FusionBtCameraAdapter:
         except Exception:
             logger.warning("Failed to release DCAM snapshot buffer during disarm.", exc_info=True)
 
+    def disarm_strict(self) -> None:
+        """Use the SDK capture state to stop capture and release its buffer."""
+        camera = self._dcam_camera
+        if camera is None or self._dcamapi4 is None:
+            raise HardwareError("Connect the camera before confirming DCAM capture is idle.")
+        states = self._dcamapi4.DCAMCAP_STATUS
+        released = (states.STABLE, states.UNSTABLE)
+        status = camera.cap_status()
+        if status == states.BUSY:
+            if not camera.cap_stop():
+                error = camera.lasterr().name
+                if error != "NOTBUSY":
+                    raise HardwareError(f"DCAM cap_stop failed: {error}")
+                # A one-frame snapshot can finish between cap_status and cap_stop.
+            status = camera.cap_status()
+        if status is False:
+            raise HardwareError(f"DCAM cap_status failed: {camera.lasterr().name}")
+        if status == states.READY:
+            # READY means capture stopped with a DCAM buffer still allocated.
+            if not camera.buf_release():
+                raise HardwareError(f"DCAM buf_release failed: {camera.lasterr().name}")
+        elif status not in released:
+            raise HardwareError(f"DCAM capture could not be confirmed idle: {status!r}")
+        self._armed = False
+        self._frame_count = 0
+        self._preview_active = False
+
+    def capture_single_frame(self, config: CameraConfig, *, stop_event: Event) -> tuple[np.ndarray, int]:
+        """Capture one internally triggered frame and return the applied exposure in microseconds."""
+        if not self.is_connected():
+            raise HardwareError("Connect the SIM camera before taking a single frame.")
+        if config.device_index != self._connected_device_index:
+            raise HardwareError("Single-frame capture must use the connected camera.")
+        if stop_event.is_set():
+            raise HardwareError("Single-frame capture cancelled.")
+
+        self._disarm_single_capture()
+        try:
+            dcamapi4 = self._dcamapi4
+            self._configure_camera(
+                config,
+                trigger_source=dcamapi4.DCAMPROP.TRIGGERSOURCE.INTERNAL,
+                trigger_active=dcamapi4.DCAMPROP.TRIGGERACTIVE.EDGE,
+            )
+            exposure_s = self._get_property(dcamapi4.DCAM_IDPROP.EXPOSURETIME)
+            if not math.isfinite(exposure_s) or exposure_s <= 0:
+                raise HardwareError(f"Invalid DCAM exposure readback: {exposure_s!r} seconds.")
+            applied_exposure_us = int(round(exposure_s * 1_000_000))
+            if stop_event.is_set():
+                raise HardwareError("Single-frame capture cancelled.")
+            self.arm(1)
+            frames, _ = self._read_armed_frames(
+                1, frame_callback=None, stop_event=stop_event,
+                exposure_us=applied_exposure_us,
+                failure_hint=" Check the camera connection and exposure settings.",
+            )
+        finally:
+            self._disarm_single_capture()
+        return frames[0], applied_exposure_us
+
+    def _disarm_single_capture(self) -> None:
+        try:
+            self.disarm_strict()
+        except Exception as exc:
+            raise SingleCaptureCleanupError(f"Single-frame camera cleanup failed: {exc}") from exc
+
     def read_frame_sequence(
         self,
         frame_count: int,
@@ -1959,6 +2208,21 @@ class FusionBtCameraAdapter:
             ``HardwareError``：超时或 SDK 返回非 TIMEOUT 错误时；附带 ``captured X/Y``
             诊断便于排查触发 TTL/触发模式/接线问题。
         """
+        return self._read_armed_frames(
+            frame_count, frame_callback, stop_event,
+            exposure_us=self._camera_config.exposure_us,
+            failure_hint=" Confirm camera trigger TTL, trigger mode, and DAQ camera_trigger_line wiring.",
+        )
+
+    def _read_armed_frames(
+        self,
+        frame_count: int,
+        frame_callback: Any | None,
+        stop_event: Any | None,
+        *,
+        exposure_us: int,
+        failure_hint: str,
+    ) -> tuple[np.ndarray, list[float]]:
         if not self._armed:
             raise HardwareError("Camera must be armed before reading frame sequence.")
         self._last_hardware_timestamps = None
@@ -1967,9 +2231,9 @@ class FusionBtCameraAdapter:
         # 1) 计算总等待时长：取用户超时与"9 × (曝光+50ms) + 1s"中较大的一个。
         overall_timeout_ms = max(
             self._camera_config.timeout_ms,
-            int(frame_count * max(self._camera_config.exposure_us / 1000.0 + 50.0, 10.0) + 1000.0),
+            int(frame_count * max(exposure_us / 1000.0 + 50.0, 10.0) + 1000.0),
         )
-        started_at = time.time()
+        started_at = time.monotonic()
         # 2) 主循环：直到拿够 frame_count 帧。
         while captured < frame_count:
             # 2a) stop_event 优先；任何位置取消都立刻抛错走 finally 收尾。
@@ -1990,13 +2254,12 @@ class FusionBtCameraAdapter:
                 continue
 
             # 2c) 没有新增帧 → 看总超时是否到。
-            elapsed_ms = int((time.time() - started_at) * 1000.0)
+            elapsed_ms = int((time.monotonic() - started_at) * 1000.0)
             remaining_ms = overall_timeout_ms - elapsed_ms
             if remaining_ms <= 0:
                 raise HardwareError(
                     f"DCAM frame wait failed: {self._dcam_camera.lasterr().name}; "
-                    f"captured {captured}/{frame_count} frames. Confirm camera trigger TTL, trigger mode, "
-                    "and DAQ camera_trigger_line wiring."
+                    f"captured {captured}/{frame_count} frames.{failure_hint}"
                 )
             # 2d) 分片 wait（最多 50 ms），便于 stop_event 与 transferinfo 间歇复查。
             wait_ms = max(1, min(remaining_ms, 50))
@@ -2009,8 +2272,7 @@ class FusionBtCameraAdapter:
                 if error_name.upper() != "TIMEOUT":
                     raise HardwareError(
                         f"DCAM frame wait failed: {error_name}; "
-                        f"captured {captured}/{frame_count} frames. Confirm camera trigger TTL, trigger mode, "
-                        "and DAQ camera_trigger_line wiring."
+                        f"captured {captured}/{frame_count} frames.{failure_hint}"
                     )
                 transfer = self._dcam_camera.cap_transferinfo()
                 if transfer is False:
@@ -2019,15 +2281,14 @@ class FusionBtCameraAdapter:
                 # 2g) 期间已有新帧到达 → 继续主循环 emit 它们。
                 if transferred > captured:
                     continue
-                elapsed_ms = int((time.time() - started_at) * 1000.0)
+                elapsed_ms = int((time.monotonic() - started_at) * 1000.0)
                 # 2h) 仍未到总超时 → 再循环一次（避免单次 TIMEOUT 立即放弃）。
                 if elapsed_ms < overall_timeout_ms:
                     continue
                 # 2i) 真的超时 → 抛错告知。
                 raise HardwareError(
                     f"DCAM frame wait failed: {self._dcam_camera.lasterr().name}; "
-                    f"captured {captured}/{frame_count} frames. Confirm camera trigger TTL, trigger mode, "
-                    "and DAQ camera_trigger_line wiring."
+                    f"captured {captured}/{frame_count} frames.{failure_hint}"
                 )
 
         # 3) 拿够 frame_count 帧后，从 buffer 中逐帧拷贝出 NumPy 数组拼成 (N, H, W) uint16。
@@ -2120,6 +2381,20 @@ class KopinSlmAdapter:
     def connection_info(self) -> dict[str, Any]:
         return dict(self._device_info)
 
+    def read_repertoire_name(self) -> str:
+        """Read the current board name through R11 rather than the connect cache."""
+        if not self._device_open:
+            raise HardwareError("Connect to an SLM before reading its repertoire name.")
+        name = self._sdk.get_repertoire_name()
+        self._device_info["repertoire_name"] = name
+        return name
+
+    def set_white_test_pattern(self, enabled: bool) -> None:
+        """Toggle the R11 display test pattern independently of the selected RO."""
+        if not self._device_open or self._sdk is None:
+            raise HardwareError("Connect to an SLM before changing its test pattern.")
+        self._sdk.set_white_test_pattern(enabled)
+
     def connect(self, device_path: str | None = None) -> dict[str, Any]:
         """连接 R11 设备；同 device_path 已连接直接返回，避免重复打开。"""
         if not self._initialized:
@@ -2149,10 +2424,10 @@ class KopinSlmAdapter:
             "device_id": device["id"],
             "device_path": device["path"],
             "device_serial_hint": device["serial"],
-            "serial_number": self._sdk.get_serial_number(),
-            "repertoire_name": self._sdk.get_repertoire_name(),
         }
         self._device_open = True
+        self._device_info["serial_number"] = self._sdk.get_serial_number()
+        self._device_info["repertoire_name"] = self.read_repertoire_name()
         return self.connection_info()
 
     def disconnect(self) -> None:

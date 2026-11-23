@@ -111,6 +111,7 @@ class _DaqHost(QtWidgets.QWidget):
         self.stop_sim_preview = mock.Mock(name="stop_sim_preview", return_value=True)
         self.start_sim_preview = mock.Mock(name="start_sim_preview")
         self.refresh_sim_settings_summary = mock.Mock(name="refresh_sim_settings_summary")
+        self.update_sim_slm_controls = mock.Mock(name="update_sim_slm_controls")
 
     # --- 委托被测方法 ---
     def setup_sim_daq_module(self):
@@ -162,6 +163,8 @@ def _fake_controller():
         daq_adapter=mock.Mock(name="daq_adapter"),
         _immediate_ro_indices=set(),
         apply_daq_config=mock.Mock(name="apply_daq_config"),
+        require_slm_repertoire=mock.Mock(name="require_slm_repertoire"),
+        invalidate_slm_repertoire=mock.Mock(name="invalidate_slm_repertoire"),
     )
 
 
@@ -290,15 +293,18 @@ class MainWindowDaqModuleTests(unittest.TestCase):
             self.assertFalse(hasattr(ui, "lbl_main_daq_test"))
             self.assertEqual(ui.cmb_main_daq_test_target.maximumWidth(), 235)
             self.assertEqual(ui.btn_main_daq_test.maximumWidth(), 52)
-            # 设备行收窄：Refresh 改 "↻" 固定 36、Red(nm) 标签 maxWidth 60、device/Red 下拉微缩。
-            self.assertEqual(ui.btn_main_daq_refresh.text(), "↻")
-            self.assertEqual(ui.btn_main_daq_refresh.maximumWidth(), 36)
+            # 设备行使用文字按钮，设备和红光下拉均限宽 60。
+            self.assertEqual(ui.btn_main_daq_refresh.text(), "Refresh")
+            self.assertEqual(ui.btn_main_daq_refresh.minimumWidth(), 36)
+            self.assertEqual(ui.btn_main_daq_refresh.maximumWidth(), 60)
+            self.assertEqual(ui.lbl_main_red_laser.text(), "Laser Red:")
             self.assertEqual(ui.lbl_main_red_laser.maximumWidth(), 60)
-            self.assertEqual(ui.cmb_main_daq_device.maximumWidth(), 95)
-            self.assertEqual(ui.cmb_main_red_laser.maximumWidth(), 78)
-            # 几何：保留 Save Path，但 SIM Configuration 列宽恢复到本轮前的窄面板尺寸。
-            self.assertEqual(ui.grp_simConfiguration.geometry().width(), 314)
-            self.assertEqual(ui.layoutWidget_simConfiguration.geometry().width(), 302)
+            self.assertEqual(ui.cmb_main_daq_device.minimumWidth(), 40)
+            self.assertEqual(ui.cmb_main_daq_device.maximumWidth(), 60)
+            self.assertEqual(ui.cmb_main_red_laser.maximumWidth(), 60)
+            # SIM Configuration 及相邻摘要列的静态几何。
+            self.assertEqual(ui.grp_simConfiguration.geometry().width(), 330)
+            self.assertEqual(ui.layoutWidget_simConfiguration.geometry().width(), 355)
             self.assertEqual(ui.grp_simSummary.geometry().x(), 809)
         finally:
             host.close()

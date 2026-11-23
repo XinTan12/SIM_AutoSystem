@@ -10,7 +10,7 @@
            40 immediate + 6 正式(647 机) + 12 个新增多波长 z-scan，与命名规则一致），且 ``select_running_order`` 能返回 ``handles=[-1]``
            的 PatternPreparationResult。
         5. ``select_running_order_for_task`` 在 controller 路径上也能为 488nm/11ms 选出
-           ``"488_3.5_2d_10ms"`` 并广播 ``running_order_selected``。
+           ``"488_1.75_2d_10ms"`` 并广播 ``running_order_selected``。
 
 协作关系：
     上游：``unittest``、``numpy``。
@@ -139,25 +139,25 @@ class SimulationModeTests(unittest.TestCase):
         result = slm.select_running_order(7)
 
         self.assertEqual(len(running_orders), 86)
-        self.assertEqual(running_orders[7][1], "488_3.5_2d_10ms_ang0")
+        self.assertEqual(running_orders[7][1], "488_1.75_2d_10ms_ang0")
         # immediate 段保留既有 488 块的 index 28..37，再追加 405/561/647。
-        self.assertIn((28, "488_3.5_2d_imm_f1"), running_orders)
-        self.assertIn((37, "488_3.5_2d_imm_3dir"), running_orders)
-        self.assertIn((38, "405_3.5_2d_imm_f1"), running_orders)
-        self.assertIn((48, "561_3.5_2d_imm_f1"), running_orders)
-        self.assertIn((67, "647_3.5_2d_imm_3dir"), running_orders)
-        self.assertIn((25, "488_3.5_2d_zscan3p_8ms"), running_orders)
+        self.assertIn((28, "488_1.75_2d_imm_f1"), running_orders)
+        self.assertIn((37, "488_1.75_2d_imm_3dir"), running_orders)
+        self.assertIn((38, "405_1.75_2d_imm_f1"), running_orders)
+        self.assertIn((48, "561_1.75_2d_imm_f1"), running_orders)
+        self.assertIn((67, "647_1.75_2d_imm_3dir"), running_orders)
+        self.assertIn((25, "488_1.75_2d_zscan3p_8ms"), running_orders)
         # 新增 647 红光机正式 SIM 段在末尾 68..73（与 638 正式段同样 3 曝光 × {normal,_ang0}）。
-        self.assertIn((68, "647_3.5_2d_10ms"), running_orders)
-        self.assertIn((73, "647_3.5_2d_50ms_ang0"), running_orders)
+        self.assertIn((68, "647_1.75_2d_10ms"), running_orders)
+        self.assertIn((73, "647_1.75_2d_50ms_ang0"), running_orders)
         # 新增多波长 z-scan 只追加到末尾，不移动现有绝对索引。
-        self.assertIn((74, "405_3.5_2d_zscan3p_5ms"), running_orders)
-        self.assertIn((77, "405_3.5_2d_zscan3p_20ms"), running_orders)
-        self.assertIn((78, "561_3.5_2d_zscan3p_5ms"), running_orders)
-        self.assertIn((81, "561_3.5_2d_zscan3p_20ms"), running_orders)
-        self.assertIn((82, "647_3.5_2d_zscan3p_5ms"), running_orders)
-        self.assertIn((85, "647_3.5_2d_zscan3p_20ms"), running_orders)
-        self.assertEqual(result["running_order_name"], "488_3.5_2d_10ms_ang0")
+        self.assertIn((74, "405_1.75_2d_zscan3p_5ms"), running_orders)
+        self.assertIn((77, "405_1.75_2d_zscan3p_20ms"), running_orders)
+        self.assertIn((78, "561_1.75_2d_zscan3p_5ms"), running_orders)
+        self.assertIn((81, "561_1.75_2d_zscan3p_20ms"), running_orders)
+        self.assertIn((82, "647_1.75_2d_zscan3p_5ms"), running_orders)
+        self.assertIn((85, "647_1.75_2d_zscan3p_20ms"), running_orders)
+        self.assertEqual(result["running_order_name"], "488_1.75_2d_10ms_ang0")
         self.assertEqual(result["activation_type"], 0x04)
         self.assertEqual(slm.select_running_order(28)["activation_type"], 0x01)
         self.assertEqual(slm.select_running_order(67)["activation_type"], 0x01)
@@ -165,7 +165,7 @@ class SimulationModeTests(unittest.TestCase):
         self.assertEqual(result["pattern_result"].handles, [-1])
 
     def test_controller_selects_running_order_for_task_in_simulation_mode(self):
-        """``select_running_order_for_task(488, 11_000us)`` 应选 ``488_3.5_2d_10ms``。"""
+        """``select_running_order_for_task(488, 11_000us)`` 应选 ``488_1.75_2d_10ms``。"""
         from sim_control.controller import SimAcquisitionController
         from sim_control.models import BackendConfig
 
@@ -174,15 +174,17 @@ class SimulationModeTests(unittest.TestCase):
         statuses = []
         controller.signal_status_changed.connect(lambda status, payload: statuses.append((status, payload)))
         try:
-            # 2) 11 ms 曝光 → 落到 10 ms 桶，选 ``488_3.5_2d_10ms`` 而非 _ang0 变体。
+            controller.connect_slm()
+            # 2) 11 ms 曝光 → 落到 10 ms 桶，选 ``488_1.75_2d_10ms`` 而非 _ang0 变体。
             result = controller.select_running_order_for_task(488, 11_000)
+            pattern_result = controller.pattern_result
         finally:
             controller.shutdown()
 
         # 3) RO 名 / handles / pattern_files 全部由 select 流程产生，状态信号也应抛出。
-        self.assertEqual(result["running_order_name"], "488_3.5_2d_10ms")
-        self.assertEqual(controller.pattern_result.handles, [-1])
-        self.assertEqual(controller.pattern_result.pattern_files, ["488_3.5_2d_10ms"] * 9)
+        self.assertEqual(result["running_order_name"], "488_1.75_2d_10ms")
+        self.assertEqual(pattern_result.handles, [-1])
+        self.assertEqual(pattern_result.pattern_files, ["488_1.75_2d_10ms"] * 9)
         self.assertTrue(any(status == "running_order_selected" for status, _payload in statuses))
 
 

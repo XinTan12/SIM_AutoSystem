@@ -1,5 +1,5 @@
 import time
-from PyQt5.QtCore import QObject, pyqtSignal, QThread, pyqtSlot
+from PyQt5.QtCore import QObject, pyqtSignal, QThread, pyqtSlot, Qt
 from datetime import datetime
 import mvsdk
 import cv2
@@ -7,6 +7,8 @@ import numpy as np
 import math
 import os
 import platform
+import queue
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from PublicClassCamera import RingBuffer,TriggerBuffer,VideoSaver
@@ -17,6 +19,10 @@ class FastCameraWorker(QObject):
     signal_fastCmameraScan_QThread      = pyqtSignal(object)     # 定义接受相机参数的信号（名称、曝光时间、帧率、ROI(待定)）
     signal_triggerReady                 = pyqtSignal(list,int,str)  # 需要保存图像的索引,当前帧率,最大灰度值,保存类型
     signal_sendImageProcessorIndex      = pyqtSignal(int, int)   # 用于图像处理分析ROI区域细胞的时候，发给图像处理线程 和
+    signal_sendImageProcessorFrame      = pyqtSignal(int, object, int)  # 索引、帧快照、时间戳
+    signal_cameraSnapshot               = pyqtSignal(object, int)   # 在保存线程中异步保存单帧图像
+    signal_sendFastCameraFrameSnapshot  = pyqtSignal(object, int)   # GUI latest-frame-wins 显示快照
+    signal_finished                    = pyqtSignal()
     def __init__(self, camera_para,ring_buffer):
         super().__init__()
         self.camera_info    = camera_para["camera_info"]           # 相机设备信息
@@ -30,6 +36,11 @@ class FastCameraWorker(QObject):
         self.trigger_buffer = TriggerBuffer(camera_para["pre_trigger"], camera_para["post_trigger"])    # 触发缓冲区
         self.hCamera        = None                   # 相机句柄
         self.running        = False                  # 运行标志
+        self._stop_event    = threading.Event()
+        self._cleanup_lock  = threading.Lock()
+        self._cleanup_done  = False
+        self._camera_playing = False
+        self.frame_buffer   = None
         self.frame_count    = 0                      # 帧计数器
         self.cameraSnap_state = False                # 相机保存单张图片，直接在程序中运行，会影响帧率
         self.enterImageProcessor_state = False       # 开启图像处理的线程
@@ -40,22 +51,31 @@ class FastCameraWorker(QObject):
         print(f"maxGray = {maxGray}")
 
     def camera_snap(self,index,average_fps):
-        """利用OpenCV保存单张照片"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]  # 去掉最后三位微秒，保留到毫秒
-        folder_name = str(time.strftime("%Y%m%d"))+"_image"
-            # 创建日期文件夹
-        if not os.path.exists(folder_name):
-            os.makedirs(folder_name)
-        filename = f"{folder_name}/{timestamp}_FastCamera_({average_fps}fps).jpg"  
-        cv2.imwrite(filename, self.ring_buffer.get_frame(index))
-        print("图像已成功保存到")
+        """把单帧保存请求交给保存线程，避免阻塞采集循环。"""
+        frame = self.ring_buffer.get_frame(int(index))
+        if frame is not None:
+            self.signal_cameraSnapshot.emit(np.array(frame, copy=True), int(average_fps))
         self.cameraSnap_state = False
+
+    def prepare_for_start(self):
+        """清理一次性启动状态；停止请求不会在 ``run`` 中被覆盖。"""
+        self._stop_event.clear()
+        self.running = False
+        self._cleanup_done = False
+
+    def stop(self):
+        self._stop_event.set()
+        self.running = False
 
     def run(self):
         """主采集循环"""
         try:
+            if self._stop_event.is_set():
+                return
             # 初始化相机
             self.hCamera = mvsdk.CameraInit(self.camera_info, -1, -1)
+            if self._stop_event.is_set():
+                return
             # 获取相机参数
             cap = mvsdk.CameraGetCapability(self.hCamera)
             #设置相机
@@ -106,15 +126,24 @@ class FastCameraWorker(QObject):
             self.frame_buffer = mvsdk.CameraAlignMalloc(frame_buffer_size, 16)
             # 开始连续采集
             mvsdk.CameraPlay(self.hCamera)
+            self._camera_playing = True
+            if self._stop_event.is_set():
+                return
             self.running = True
             last_FrameHead_TimeStamp = None  #帧头的时间戳 单位0.1ms
             frame_count = 0                  # 帧计数器
             sum_fps = 0                      # 累积帧率
             average_fps = 0                  # 平均帧率
-            while self.running:
+            fps = 0.0                        # 首帧/坏时间戳时也保持可用
+            while self.running and not self._stop_event.is_set():
+                pRawData = None
                 try:
+                    if self._stop_event.is_set():
+                        break
                     # 获取图像帧 FrameHead: 图像帧的元信息（例如宽度、高度、像素格式等）
                     pRawData, FrameHead = mvsdk.CameraGetImageBuffer(self.hCamera, 200)  
+                    if self._stop_event.is_set():
+                        break
 
                     # 处理图像数据（原始为MONO12格式）       
 
@@ -122,7 +151,6 @@ class FastCameraWorker(QObject):
                     #通知相机 SDK 释放与 pRawData 关联的内存资源。
                     #避免内存泄漏，确保程序运行稳定。
 
-                    mvsdk.CameraReleaseImageBuffer(self.hCamera, pRawData)
                     # linux下直接输出正的，不需要上下翻转
                     if platform.system() == "Windows":
                         mvsdk.CameraFlipFrameBuffer(self.frame_buffer, FrameHead, 1)
@@ -143,8 +171,11 @@ class FastCameraWorker(QObject):
                     current_FrameHead_TimeStamp = FrameHead.uiTimeStamp 
 
                     #如果开启基于图像识别的细胞筛选就发送当前帧索引给图像处理线程
-                    if self.enterImageProcessor_state:
+                    if self.enterImageProcessor_state and not self._stop_event.is_set():
                         self.signal_sendImageProcessorIndex.emit(current_pos,int(current_FrameHead_TimeStamp))
+                        self.signal_sendImageProcessorFrame.emit(
+                            int(current_pos), np.array(frame, copy=True), int(current_FrameHead_TimeStamp)
+                        )
                     #通过进入视频保存按钮开始保存pre_trigger的index
                     if self.trigger_buffer.btn_videoSavingModel_state:
                         self.trigger_buffer.add_pre(current_pos)
@@ -172,9 +203,13 @@ class FastCameraWorker(QObject):
                     frame_count += 1          # 增加帧计数
                     #print("开始运行了")
                     #发送ring_buffer的指针位置，用于ui界面显示图像,还发送相机的平均帧率，以40FPS的帧率显示
-                    if frame_count % math.ceil(fps/40) == 0:
+                    display_stride = max(1, math.ceil(max(float(fps), 1.0) / 40.0))
+                    if frame_count % display_stride == 0:
                         average_fps = math.floor(sum_fps/frame_count)
                         self.signal_send_FastCameraFrameIndex_FPS.emit(current_pos,average_fps)
+                        self.signal_sendFastCameraFrameSnapshot.emit(
+                            np.array(frame, copy=True), int(average_fps)
+                        )
                         sum_fps = 0
                         frame_count = 0
     
@@ -182,17 +217,43 @@ class FastCameraWorker(QObject):
                     if e.error_code != mvsdk.CAMERA_STATUS_TIME_OUT:
                         print(f"采集错误: {e.message}")
                         break
+                finally:
+                    if pRawData is not None and self.hCamera is not None:
+                        try:
+                            mvsdk.CameraReleaseImageBuffer(self.hCamera, pRawData)
+                        except Exception:
+                            print("释放相机帧缓冲失败")
         finally: 
             self.fastCameraCleanup()
-
-    def stop(self):
-        self.running = False
+            self.signal_finished.emit()
 
     def fastCameraCleanup(self):
-        if self.frame_buffer:
-            mvsdk.CameraAlignFree(self.frame_buffer)
-        if self.hCamera:
-            mvsdk.CameraUnInit(self.hCamera)
+        with self._cleanup_lock:
+            if self._cleanup_done:
+                return
+            self._cleanup_done = True
+            frame_buffer = self.frame_buffer
+            h_camera = self.hCamera
+            camera_playing = self._camera_playing
+            self.frame_buffer = None
+            self.hCamera = None
+            self._camera_playing = False
+            self.running = False
+        if camera_playing and h_camera:
+            try:
+                mvsdk.CameraStop(h_camera)
+            except Exception as exc:
+                print(f"停止相机采集失败: {exc}")
+        if frame_buffer:
+            try:
+                mvsdk.CameraAlignFree(frame_buffer)
+            except Exception as exc:
+                print(f"释放相机图像缓冲失败: {exc}")
+        if h_camera:
+            try:
+                mvsdk.CameraUnInit(h_camera)
+            except Exception as exc:
+                print(f"关闭相机失败: {exc}")
         
 class ImageProcessor(QObject):
     """图像处理线程，用于分析细胞的数量"""
@@ -218,7 +279,17 @@ class ImageProcessor(QObject):
         self.cellArea = 0
         self.close_times = 2
         self.elapsed_times = []
-        self.executor = ThreadPoolExecutor(max_workers=4)  # 利用线程池多线程处理接收的图像，实现每帧图像都分析
+        # 识别状态机包含计数器和 MCU 触发状态，单飞执行可以保持决策顺序；
+        # 新帧只在算法忙时替换尚未执行的旧帧。
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        # 采集线程可能远快于 ROI 算法。队列只保留一个尚未提交的最新索引，
+        # 避免旧版本 SimpleQueue/ThreadPoolExecutor 的无界积压。
+        self._frame_queue = queue.Queue(maxsize=1)
+        self._dispatch_stop = threading.Event()
+        self._dispatch_thread = None
+        self._executor_shutdown = False
+        self._queue_lock = Lock()
+        self.dropped_frame_count = 0
         self.lock = Lock()  # 创建一个线程锁
         #把ROI图像处理的圆度（0-1）、长宽比误差（0-1）、
         self.ID = 0 # 用于标记不同筛选框是不是同一个细胞，只有Capture的时候+1
@@ -364,13 +435,59 @@ class ImageProcessor(QObject):
         #图像算法用到运算核
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3,3)) #生成一个3*3的圆型结构运算核
     
+    def _enqueue_frame(self, index, timestamp, frame_snapshot=None):
+        with self._queue_lock:
+            if self._executor_shutdown:
+                return
+            if self._dispatch_thread is None:
+                self._dispatch_thread = threading.Thread(
+                    target=self._dispatch_loop,
+                    name="fast-camera-image-dispatch",
+                    daemon=True,
+                )
+                self._dispatch_thread.start()
+            item = (int(index), int(timestamp), frame_snapshot)
+            try:
+                self._frame_queue.put_nowait(item)
+            except queue.Full:
+                # 只替换尚未开始处理的旧帧；正在运行的识别任务不会被强行中断。
+                try:
+                    self._frame_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._frame_queue.put_nowait(item)
+                    self.dropped_frame_count += 1
+                except queue.Full:
+                    # 另一个线程刚刚取走/填入时，保持有界并记录丢弃。
+                    self.dropped_frame_count += 1
+
     @pyqtSlot(int,int)
     def slot_basic_image_processor(self,index,TimeStamp):
-        """接收新索引，提交任务到线程池"""
-        self.executor.submit(self.actual_basic_image_processing, index,TimeStamp)
+        """兼容旧调用点；新采集路径使用带快照的槽。"""
+        self._enqueue_frame(index, TimeStamp)
+
+    @pyqtSlot(int, object, int)
+    def slot_basic_image_processor_frame(self, index, frame, TimeStamp):
+        """接收采集线程复制的帧快照，避免环形缓冲回绕覆盖。"""
+        self._enqueue_frame(index, TimeStamp, np.array(frame, copy=True))
+
+    def _dispatch_loop(self):
+        while not self._dispatch_stop.is_set():
+            try:
+                index, timestamp, frame_snapshot = self._frame_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                # 直接在唯一 dispatcher 线程执行识别，避免把有界队列再次
+                # 转移到 ThreadPoolExecutor 的无界内部 work queue。
+                # 算法运行期间新帧只会替换 ``_frame_queue`` 中的一个待处理项。
+                self.actual_basic_image_processing(index, timestamp, frame_snapshot)
+            except Exception as exc:
+                print(f"图像识别线程异常: {exc}")
 
         #执行逻辑应该在这里进行
-    def actual_basic_image_processing(self,index,TimeStamp):
+    def actual_basic_image_processing(self,index,TimeStamp,frame_snapshot=None):
         self.start_time = time.perf_counter()  # 记录开始时间
         """细胞检测的核心算法,简单的基本图像处理"""
         # 1.根据self.imageProcessor_state确定处理哪个区域的ROI，# -1->不处理, 0->capture, 1->trapped, 2->release, 3->sort
@@ -390,7 +507,7 @@ class ImageProcessor(QObject):
         try:
             #print("3")
             # 根据索引提取目标帧
-            frame = self.ring_buffer.get_frame(index)
+            frame = frame_snapshot if frame_snapshot is not None else self.ring_buffer.get_frame(index)
             # 提取 ROI坐标
             roi_x, roi_y, roi_w, roi_h = self.roi_params[roi_choice]
             # 选择背景图像的对应区域ROI，已经高斯模糊后了
@@ -863,13 +980,44 @@ class ImageProcessor(QObject):
             print(f"图像分析错误capture_ROI: {str(e)}")
 
 
-    def shutdown_executor(self):
-        "用于关闭线程池"
-        self.executor.shutdown(wait=True)
+    def shutdown_executor(self, wait=True):
+        """停止最新帧分发器和 ROI 线程池。
 
-class FastCameraThread:
+        ``wait`` 只应在后台收尾线程中使用；GUI 关闭路径通过
+        :class:`FastCameraThread` 的 reaper 调用，避免把算法收尾时间带回主线程。
+        """
+        with self._queue_lock:
+            if self._executor_shutdown:
+                return
+            self._executor_shutdown = True
+            self._dispatch_stop.set()
+            dispatcher = self._dispatch_thread
+        if dispatcher is not None and dispatcher is not threading.current_thread():
+            # The dispatcher executes the recognition function itself.  A bounded
+            # join here would let the facade report ``finished`` while an old
+            # frame is still touching shared recognition state. ``wait=True``
+            # is only used by the background shutdown reaper, so waiting here
+            # cannot block the GUI; if a user supplied algorithm never returns,
+            # the reaper keeps the complete camera object alive.
+            dispatcher.join()
+        # 清掉尚未提交的旧帧；已经运行的任务由 executor 自己安全收尾。
+        try:
+            while True:
+                self._frame_queue.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self.executor.shutdown(wait=wait, cancel_futures=True)
+        except TypeError:  # 兼容旧版 Python 的 ThreadPoolExecutor
+            self.executor.shutdown(wait=wait)
+
+class FastCameraThread(QObject):
     """相机系统总控制器"""
+    signal_finished = pyqtSignal()
+    signal_stop_timeout = pyqtSignal()
+
     def __init__(self, camera_para):
+        super().__init__()
         #def __init__(self, camera_info, exposure_time,frame_rate,ring_buffer_capacity,pre_trigger,post_trigger):
         #创建共享缓冲区
         # 其他初始化代码...
@@ -877,38 +1025,91 @@ class FastCameraThread:
         
         #创建保存线程
         self.video_saver = VideoSaver(self.ring_buffer)
-        self.saver_thread = QThread()
+        self.saver_thread = QThread(self)
         self.video_saver.moveToThread(self.saver_thread)
 
         #创建图像处理线程
         self.image_processor = ImageProcessor(self.ring_buffer)
-        self.imageProcessor_thread = QThread()
+        self.imageProcessor_thread = QThread(self)
         self.image_processor.moveToThread(self.imageProcessor_thread)
         #创建采集线程
-        self.camera_thread = QThread()
+        self.camera_thread = QThread(self)
         self.camera_worker = FastCameraWorker(camera_para, self.ring_buffer)
         self.camera_worker.moveToThread(self.camera_thread)
         #连接信号
         self.camera_worker.signal_triggerReady.connect(self.video_saver.slot_start_save_video) # 保存视频的信号
+        self.camera_worker.signal_cameraSnapshot.connect(self.video_saver.slot_save_camera_snapshot)
         self.camera_thread.started.connect(self.camera_worker.run)
+        self.camera_worker.signal_finished.connect(self.camera_thread.quit, Qt.DirectConnection)
+        self.camera_thread.finished.connect(self._on_camera_thread_finished)
 
-        self.camera_worker.signal_sendImageProcessorIndex.connect(self.image_processor.slot_basic_image_processor) #发送ringbuffer的图像索引给图像分析线程      
+        self.camera_worker.signal_sendImageProcessorFrame.connect(
+            self.image_processor.slot_basic_image_processor_frame
+        )
 
         self.image_processor.signal_saveMissEventVideo.connect(self.video_saver.slot_start_save_miss_event_video) # 保存missEvent的图像
+        self._state_lock = threading.Lock()
+        self._started = False
+        self._stop_requested = False
+        self._finished_event = threading.Event()
+        self._reaper_thread = None
+
+    def _on_camera_thread_finished(self):
+        # 初始化失败或 SDK 主动结束时也要走统一异步收尾，避免保存/识别线程遗留。
+        with self._state_lock:
+            stopping = self._stop_requested
+        if not stopping and self._started and not self._finished_event.is_set():
+            self.stop(wait=False)
+
     def start(self):
         """启动系统"""
+        with self._state_lock:
+            if self._started:
+                # 一个 facade 只负责一次硬件生命周期；重连由主界面创建新实例，
+                # 避免复用已 shutdown 的 executor/dispatcher。
+                return
+            self._started = True
+            self._stop_requested = False
+            self._finished_event.clear()
+        self.camera_worker.prepare_for_start()
         self.imageProcessor_thread.start()
         self.saver_thread.start()
         self.camera_thread.start()
 
-    def stop(self):
-        """停止系统"""
-        self.camera_worker.running = False
+    def isRunning(self):
+        """兼容旧 GUI 的运行状态查询。"""
+        return bool(self._started and not self._finished_event.is_set())
+
+    def stop(self, wait=False, timeout_ms=2000):
+        """请求停止系统；默认异步，避免 GUI 等待厂商 SDK 返回。"""
+        with self._state_lock:
+            if self._finished_event.is_set():
+                return True
+            if self._stop_requested:
+                return self.wait(timeout_ms) if wait else True
+            self._stop_requested = True
+        self.camera_worker.stop()
         self.camera_thread.quit()
-        self.saver_thread.quit()
-        # 关闭图像处理器的线程池
-        self.image_processor.shutdown_executor()
+        self._reaper_thread = threading.Thread(
+            target=self._finish_stop,
+            name="fast-camera-stop-reaper",
+            daemon=True,
+        )
+        self._reaper_thread.start()
+        return self.wait(timeout_ms) if wait else True
+
+    def _finish_stop(self):
+        # 相机可能正在 SDK 调用中；等待只能发生在后台 reaper，不能发生在 GUI。
+        self.camera_thread.wait()
+        self.image_processor.shutdown_executor(wait=True)
         self.imageProcessor_thread.quit()
         self.imageProcessor_thread.wait()
-        self.camera_thread.wait()
+        self.saver_thread.quit()
         self.saver_thread.wait()
+        self._finished_event.set()
+        self.signal_finished.emit()
+
+    def wait(self, timeout_ms=None):
+        """等待异步收尾，仅供测试或后台协调器使用。"""
+        timeout = None if timeout_ms is None else max(0.0, float(timeout_ms) / 1000.0)
+        return bool(self._finished_event.wait(timeout))

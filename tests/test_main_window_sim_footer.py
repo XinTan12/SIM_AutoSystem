@@ -31,16 +31,19 @@ class SimFooterHarmonizationTests(unittest.TestCase):
         ui = Ui_Single_Cell_Sorting()
         ui.setupUi(host)
 
-        # 灰阶上限容器是 pyuic5 自动命名（layoutWidgetNN）的布局宿主，名字会随 .ui 改动
-        # 漂移；通过其稳定子控件 spb_sCMOS_displayGray_max / label_79 的 parentWidget 定位，
-        # 避免硬编码漂移自动名（旧写法 ui.layoutWidget27 会在容器重排后指向别的控件）。
-        gray_max_host = ui.spb_sCMOS_displayGray_max.parentWidget()
-        self.assertIsNotNone(gray_max_host, "spb_sCMOS_displayGray_max 缺少父容器")
+        # 最大灰度读数容器由稳定子控件定位，避免依赖 pyuic5 自动命名的布局宿主。
+        max_value_host = ui.lbl_sCMOS_maxRawValue.parentWidget()
+        self.assertIsNotNone(max_value_host, "SIM Camera 最大灰度读数缺少父容器")
+        host_geometry = max_value_host.geometry()
+        self.assertEqual((host_geometry.width(), host_geometry.height()), (128, 26))
         self.assertIs(
-            ui.label_79.parentWidget(),
-            gray_max_host,
-            "label_79 / spb_sCMOS_displayGray_max 应同属 footer 灰阶上限容器",
+            ui.lbl_sCMOS_maxRawLabel.parentWidget(),
+            max_value_host,
+            "max：标签与最大灰度读数应同属 footer 容器",
         )
+        self.assertEqual(ui.lbl_sCMOS_maxRawLabel.text(), "max：")
+        self.assertEqual(ui.lbl_sCMOS_maxRawValue.text(), "--")
+        self.assertTrue(hasattr(ui, "spb_fastCamera_displayGray_max"))
 
         widgets = [
             ui.lb_sCMOS_FPSshow,
@@ -48,9 +51,8 @@ class SimFooterHarmonizationTests(unittest.TestCase):
             ui.chb_sCMOS_autoContrast,
             ui.lbl_z_position_label,
             ui.lbl_z_position_value,
-            gray_max_host,
-            ui.label_79,
-            ui.spb_sCMOS_displayGray_max,
+            ui.lbl_sCMOS_maxRawLabel,
+            ui.lbl_sCMOS_maxRawValue,
         ]
         for widget in widgets:
             self.assertEqual(widget.geometry().height(), 24, widget.objectName())
@@ -61,7 +63,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
             ui.chb_sCMOS_autoContrast,
             ui.lbl_z_position_label,
             ui.lbl_z_position_value,
-            gray_max_host,
+            max_value_host,
         )
         for widget in outer:
             self.assertEqual(widget.geometry().y(), 486, widget.objectName())
@@ -185,7 +187,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
 
     def test_static_slm_2x2_layout_and_wiring(self):
         """SLM 连接区 2×2 由 CellSorting_ui 静态定义——第一行 [设备名 110 | Connect SLM 154]、
-        第二行 [Refresh 90 | RO 下拉 154，无 "RO:" 标签]；grid spacing(6/4)+边距(6,4,6,4) 静态、
+        第二行 [Refresh 90–110 | RO 下拉 154，无 "RO:" 标签]；grid spacing(6/4)+边距(6,4,6,4) 静态、
         列宽(col0=110/col1=154)/col2 吸收余量由 _build 运行时补；lbl_SLM_status 移出布局作 layout
         外 hidden 子。先验 setupUi 静态结构（immediateRO 在 (1,1)、status 不在 grid），再验 _build
         接线（列参数、view popup 190+ElideRight、(none) tooltip、信号）。B-1 护栏只用 grid 最小宽
@@ -260,7 +262,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
             self.assertTrue(hasattr(host.ui, "lbl_SLM_status"))
             self.assertEqual(grid.indexOf(host.ui.lbl_SLM_status), -1, "状态标签应移出栅格布局")
 
-            # 4) 字体 / 固定尺寸：设备缩短 110、Connect 154、Refresh 不变 90、RO 154。
+            # 4) 字体和尺寸：设备 110、Connect 154、Refresh 90–110、RO 154。
             self.assertEqual(host.ui.cmb_SLM_immediateRO.font().family(), "Times New Roman")
             self.assertEqual(host.ui.cmb_SLM_immediateRO.font().pointSize(), 12)
             self.assertEqual(host.ui.cmb_SLM_device.minimumWidth(), 110)
@@ -268,7 +270,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
             self.assertEqual(host.ui.btn_SLM_connection.minimumWidth(), 154)
             self.assertEqual(host.ui.btn_SLM_connection.maximumWidth(), 154)
             self.assertEqual(host.ui.btn_SLM_refresh.minimumWidth(), 90)
-            self.assertEqual(host.ui.btn_SLM_refresh.maximumWidth(), 90)
+            self.assertEqual(host.ui.btn_SLM_refresh.maximumWidth(), 110)
             self.assertEqual(host.ui.cmb_SLM_immediateRO.minimumWidth(), 154)
             self.assertEqual(host.ui.cmb_SLM_immediateRO.maximumWidth(), 154)
             self.assertEqual(host.ui.cmb_SLM_immediateRO.maximumHeight(), 25)
@@ -300,7 +302,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
             host.close()
 
     def test_immediate_ro_dropdown_allows_647_item_for_638_wavelength_only(self):
-        """638 nm 找样品可选旧 647 命名 immediate RO；其它波长仍禁用同一项。"""
+        """638 nm 可选择兼容的 647 nm 图案，561 nm 隐藏该图案。"""
         legacy_main = importlib.import_module("control_wangbo.main")
 
         def _populate_for_wavelength(wavelength):
@@ -310,7 +312,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
                 sim_app_config=types.SimpleNamespace(selected_laser_nm=wavelength),
                 sim_immediate_ro_items=[
                     {
-                        "name": "647_3.5_2d_imm_f1",
+                        "name": "647_1.75_2d_imm_f1",
                         "index": 17,
                         "parsed_wavelength_nm": 647,
                         "is_immediate": True,
@@ -322,16 +324,14 @@ class SimFooterHarmonizationTests(unittest.TestCase):
             return combo
 
         combo_638 = _populate_for_wavelength(638)
-        self.assertEqual(combo_638.itemText(1), "647_3.5_2d_imm_f1")
-        self.assertTrue(combo_638.model().item(1).isEnabled())
-        combo_638.setCurrentIndex(1)
+        self.assertEqual(combo_638.itemText(2), "647_1.75_2d_imm_f1")
+        self.assertTrue(combo_638.model().item(2).isEnabled())
+        combo_638.setCurrentIndex(2)
         self.assertEqual(combo_638.currentData(), 17)
 
         combo_561 = _populate_for_wavelength(561)
-        self.assertIn("(λ=647)", combo_561.itemText(1))
-        self.assertFalse(combo_561.model().item(1).isEnabled())
-        combo_561.setCurrentIndex(1)
-        self.assertIsNone(combo_561.currentData())
+        self.assertEqual(combo_561.findData(17), -1)
+        self.assertEqual(combo_561.count(), 2)
 
     def test_static_laser_dropdown_populated_and_single_callback(self):
         """波长下拉由 CellSorting_ui 静态定义；_build 填充 405/488/561/638（带 itemData）、

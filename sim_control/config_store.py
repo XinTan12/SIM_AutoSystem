@@ -36,6 +36,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from decimal import Decimal
 import json
 import math
 from numbers import Real
@@ -43,6 +44,8 @@ from pathlib import Path
 
 from .models import (
     AppConfig,
+    DEFAULT_MASK_RADIUS_MM,
+    DEFAULT_SIM_OBJECTIVE_ID,
     BackendConfig,
     CameraConfig,
     DaqLineConfig,
@@ -51,6 +54,7 @@ from .models import (
     RED_EQUIVALENT_WAVELENGTHS,
     RED_LASER_CHOICES,
     ReconstructionConfig,
+    SIM_OBJECTIVES,
     SLM_ENABLE_GUARD_RECOMMENDED_US,
     SUPPORTED_LASERS,
     TimingConfig,
@@ -79,7 +83,7 @@ LEGACY_CONFIG_PATH = APP_ROOT / "sim_control_config.json"
 
 # 当前 schema 版本号；新增字段时此值递增并配合 ``_MIGRATIONS`` 增加迁移。
 # 必须与 ``models.AppConfig.config_version`` 默认值保持一致。
-CURRENT_CONFIG_VERSION = 19
+CURRENT_CONFIG_VERSION = 23
 DEFAULT_RECONSTRUCTION_OUTPUT_DIR = "data/reconstruction"
 RECONSTRUCTION_SAVED_PARAMS_FALLBACKS = {"fail", "estimate"}
 
@@ -514,7 +518,7 @@ def _migrate_v17_to_v18(payload: dict) -> dict:
 
 
 def validate_led_power_config(config: LedPowerConfig) -> None:
-    """校验可选 LED 外设参数；由解析/连接边界调用，不参与 SIM 采集门禁。"""
+    """仅校验串口参数；工作预设错误不能阻断连接和关闭输出。"""
     if not isinstance(config.port, str):
         raise ValueError("led_power.port must be a string.")
     for field_name in ("baud_rate", "timeout_ms"):
@@ -525,6 +529,25 @@ def validate_led_power_config(config: LedPowerConfig) -> None:
         value = getattr(config, field_name)
         if type(value) is not int or not 0 <= value <= 0xFFFF:
             raise ValueError(f"led_power.{field_name} must be an integer between 0 and 65535.")
+
+
+def validate_led_power_output_config(config: LedPowerConfig) -> None:
+    """确认 OFF 后校验预设；按十进制分辨率检查，不静默四舍五入。"""
+    for field_name, units, precision in (
+        ("voltage_v", 100, "0.01 V"), ("current_a", 1000, "0.001 A"),
+    ):
+        value = getattr(config, field_name)
+        if type(value) not in (int, float):
+            raise ValueError(f"led_power.{field_name} must be a number (not a boolean).")
+        decimal_value = Decimal(str(value))
+        if not decimal_value.is_finite() or decimal_value < 0:
+            raise ValueError(f"led_power.{field_name} must be finite and non-negative.")
+        numerator, denominator = decimal_value.as_integer_ratio()
+        if (numerator * units) % denominator:
+            raise ValueError(f"led_power.{field_name} must have {precision} precision.")
+    for field_name in ("ovp_enabled", "ocp_enabled"):
+        if type(getattr(config, field_name)) is not bool:
+            raise ValueError(f"led_power.{field_name} must be a boolean.")
 
 
 def _parse_led_power_payload(payload: object) -> LedPowerConfig:
@@ -546,10 +569,48 @@ def _migrate_v18_to_v19(payload: dict) -> dict:
     if not isinstance(led_payload, dict):
         raise ValueError("led_power must be an object.")
     led_power = dict(led_payload)
-    for name, value in asdict(LedPowerConfig()).items():
-        led_power.setdefault(name, value)
+    defaults = asdict(LedPowerConfig())
+    for name in ("port", "baud_rate", "timeout_ms", "usb_vid", "usb_pid"):
+        led_power.setdefault(name, defaults[name])
     payload["led_power"] = led_power
     payload["config_version"] = 19
+    return payload
+
+
+def _migrate_v19_to_v20(payload: dict) -> dict:
+    """仅补缺失工作预设，保留已有值；非法预设在确认关闭输出后报错。"""
+    led_payload = payload.get("led_power", {})
+    if not isinstance(led_payload, dict):
+        raise ValueError("led_power must be an object.")
+    led_power = dict(led_payload)
+    defaults = asdict(LedPowerConfig())
+    for name in ("voltage_v", "current_a", "ovp_enabled", "ocp_enabled"):
+        led_power.setdefault(name, defaults[name])
+    payload["led_power"] = led_power
+    payload["config_version"] = 20
+    return payload
+
+
+def _migrate_v20_to_v21(payload: dict) -> dict:
+    """Add the radius selector without changing existing machine or calibration settings."""
+    payload.setdefault("mask_radius_mm", DEFAULT_MASK_RADIUS_MM)
+    payload["config_version"] = 21
+    return payload
+
+
+def _migrate_v21_to_v22(payload: dict) -> dict:
+    """Derive mask radius from the connected SLM instead of saved settings."""
+    payload.pop("mask_radius_mm", None)
+    payload["config_version"] = 22
+    return payload
+
+
+def _migrate_v22_to_v23(payload: dict) -> dict:
+    """Persist the selected objective used by the illumination NA calculation."""
+    reconstruction = dict(payload.get("reconstruction") or {})
+    reconstruction.setdefault("objective_id", DEFAULT_SIM_OBJECTIVE_ID)
+    payload["reconstruction"] = reconstruction
+    payload["config_version"] = 23
     return payload
 
 
@@ -574,6 +635,10 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (16, _migrate_v16_to_v17),
     (17, _migrate_v17_to_v18),
     (18, _migrate_v18_to_v19),
+    (19, _migrate_v19_to_v20),
+    (20, _migrate_v20_to_v21),
+    (21, _migrate_v21_to_v22),
+    (22, _migrate_v22_to_v23),
 ]
 
 
@@ -679,6 +744,9 @@ def app_config_from_dict(payload: dict) -> AppConfig:
         ),
     )
     reconstruction_payload = payload.get("reconstruction") or {}
+    objective_id = str(reconstruction_payload.get("objective_id", DEFAULT_SIM_OBJECTIVE_ID))
+    if objective_id not in SIM_OBJECTIVES:
+        raise ValueError(f"Unknown SIM objective: {objective_id!r}")
     theta_values = tuple(int(value) for value in reconstruction_payload.get("theta_ratio", (1, 1, 1)))
     if len(theta_values) != 3:
         theta_values = (1, 1, 1)
@@ -697,6 +765,7 @@ def app_config_from_dict(payload: dict) -> AppConfig:
         wiener=float(reconstruction_payload.get("wiener", 2.0)),
         pixel_size_nm=float(reconstruction_payload.get("pixel_size_nm", 65.0)),
         excitation_na=float(reconstruction_payload.get("excitation_na", 1.49)),
+        objective_id=objective_id,
         theta_ratio=theta_values,
         recon_group_batch=int(reconstruction_payload.get("recon_group_batch", 1)),
         use_saved_params=bool(reconstruction_payload.get("use_saved_params", False)),
@@ -819,6 +888,8 @@ def validate_app_config(config: AppConfig) -> list[str]:
         errors.append("reconstruction.pixel_size_nm must be greater than 0.")
     if reconstruction.excitation_na <= 0:
         errors.append("reconstruction.excitation_na must be greater than 0.")
+    if reconstruction.objective_id not in SIM_OBJECTIVES:
+        errors.append("reconstruction.objective_id must identify a supported SIM objective.")
     if reconstruction.recon_group_batch < 1:
         errors.append("reconstruction.recon_group_batch must be >= 1.")
     if reconstruction.output_path.strip().lower().endswith((".tif", ".tiff")):

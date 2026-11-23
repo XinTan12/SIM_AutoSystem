@@ -1,7 +1,7 @@
-"""Add sample-finding (preview) immediate RO skeletons into patterns/2d_3.5.repz11.
+"""Add sample-finding (preview) immediate RO skeletons into patterns/2d_1.75.repz11.
 
 为"实时找样品"在主 repertoire 追加 40 个 immediate RO 骨架（405/488/561/647 四个波长，
-各自 ``*_3.5_2d_imm_f1``..``f9`` 单图案 + ``*_3.5_2d_imm_3dir`` 三图案）：操作者
+各自 ``*_1.75_2d_imm_f1``..``f9`` 单图案 + ``*_1.75_2d_imm_3dir`` 三图案）：操作者
 select 后让 SLM 立即循环显示指定波长结构光、光透过 MASK 做相机 free-run 实时预览找样品。
 
 关键约束（详见 plan / SDK 文档，均已坐实）：
@@ -33,7 +33,7 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_REPZ = REPO_ROOT / "patterns" / "2d_3.5.repz11"
+DEFAULT_REPZ = REPO_ROOT / "patterns" / "2d_1.75.repz11"
 
 # 现有 Lit Pair 别名（48030 500us），成对做 DC 平衡。
 PAIR_POS = "A+"
@@ -48,13 +48,13 @@ PREVIEW_IMAGE_BASES = (
     (561, 18),
     (647, 27),
 )
-# 3direction 三方向各一相位：每个波长的第 1/4/7 张（base+0/base+3/base+6）。
+# 三方向各一相位的 RO 使用第 1/4/7 张。561 nm 使用三个方向的全部三相位。
 # 若要严格复刻旧 F6.8014 顺序，改成 (0, 6, 3)。
 DIR3_OFFSETS = (0, 3, 6)
 
 PREVIEW_RO_SUFFIXES = tuple(f"f{i}" for i in range(1, 10)) + ("3dir",)
 PREVIEW_RO_NAMES = [
-    f"{wavelength}_3.5_2d_imm_{suffix}"
+    f"{wavelength}_1.75_2d_imm_{suffix}"
     for wavelength, _base in PREVIEW_IMAGE_BASES
     for suffix in PREVIEW_RO_SUFFIXES
 ]
@@ -130,17 +130,17 @@ def _preview_block(name: str, frames: list[tuple[str, int]]) -> str:
 
 
 def _ro_specs() -> list[tuple[str, list[tuple[str, int]]]]:
-    """40 个找样品 RO 的 (name, frames)；每图案成对 (A+,n) (A-,n)。"""
+    """40 个找样品 RO 的 (name, frames)，每张图在同一帧组内正反配对。"""
     specs: list[tuple[str, list[tuple[str, int]]]] = []
     for wavelength, base in PREVIEW_IMAGE_BASES:
         for i in range(1, 10):
             n = base + (i - 1)
-            specs.append((f"{wavelength}_3.5_2d_imm_f{i}", [(PAIR_POS, n), (PAIR_NEG, n)]))
-        dir3: list[tuple[str, int]] = []
-        for off in DIR3_OFFSETS:
-            n = base + off
-            dir3 += [(PAIR_POS, n), (PAIR_NEG, n)]
-        specs.append((f"{wavelength}_3.5_2d_imm_3dir", dir3))
+            specs.append((f"{wavelength}_1.75_2d_imm_f{i}", [(PAIR_POS, n), (PAIR_NEG, n)]))
+        if wavelength == 561:
+            dir3 = [(alias, base + offset) for alias in (PAIR_POS, PAIR_NEG) for offset in range(9)]
+        else:
+            dir3 = [(alias, base + offset) for offset in DIR3_OFFSETS for alias in (PAIR_POS, PAIR_NEG)]
+        specs.append((f"{wavelength}_1.75_2d_imm_3dir", dir3))
     return specs
 
 
@@ -148,7 +148,7 @@ def _reject_old_merge_residue(rep_text: str) -> None:
     if 'L "48088' in rep_text or "(L," in rep_text:
         raise RuntimeError(
             "Old merge residue detected (L alias / (L,*) refs). "
-            "Revert patterns/2d_3.5.repz11 to the clean pre-merge version first, then re-run."
+            "Revert patterns/2d_1.75.repz11 to the clean pre-merge version first, then re-run."
         )
 
 
@@ -272,7 +272,7 @@ def add_preview_ro(repz_path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repz", type=Path, default=DEFAULT_REPZ, help="目标 repertoire（默认 patterns/2d_3.5.repz11）")
+    parser.add_argument("--repz", type=Path, default=DEFAULT_REPZ, help="目标 repertoire（默认 patterns/2d_1.75.repz11）")
     args = parser.parse_args()
     add_preview_ro(args.repz.resolve())
     print(f"added preview ROs -> {args.repz}")

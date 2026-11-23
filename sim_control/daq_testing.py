@@ -32,7 +32,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import tifffile
@@ -42,6 +42,7 @@ from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 from .adapters import HardwareError, R11_ACTIVATION_STATE_ACTIVE, find_best_running_order
 from .config_store import app_config_from_dict, app_config_to_dict
 from .models import AppConfig, DaqLineConfig, effective_inter_frame_gap_us
+from .slm_repertoire import SlmRepertoireProfile, validate_slm_repertoire, verify_running_order_selection
 from .waveform import NIDaqWaveformBuilder, parse_line_name
 
 logger = logging.getLogger(__name__)
@@ -154,7 +155,7 @@ class _PulseTestWorker(QObject):
         - fn 接受 ``threading.Event`` 参数，fn 内各测试方法的 finally 块负责 DAQ 全低收尾。
     """
 
-    signal_success = pyqtSignal(str)   # 测试通过；payload 为显示消息
+    signal_success = pyqtSignal(object)   # 成功 payload；可为显示消息或设备列表
     signal_error = pyqtSignal(str)     # 失败；payload 为错误描述（取消时不发出）
     signal_finished = pyqtSignal()     # 成功 / 失败 / 取消三条路径均发出
 
@@ -206,6 +207,8 @@ class DaqTestRunner:
         immediate_ro_indices: set[int] | None = None,
         camera_externally_owned: bool = True,
         selected_laser_nm: int | None = None,
+        slm_repertoire_profile: SlmRepertoireProfile | None = None,
+        on_slm_repertoire_invalid: Callable[[str], None] | None = None,
     ) -> None:
         self.camera_adapter = camera_adapter
         self.slm_adapter = slm_adapter
@@ -215,8 +218,28 @@ class DaqTestRunner:
         self._camera_externally_owned = bool(camera_externally_owned)
         self._selected_laser_nm_snapshot = selected_laser_nm
         self._loaded_pattern_result = None
+        self.slm_repertoire_profile = slm_repertoire_profile
+        self._on_slm_repertoire_invalid = on_slm_repertoire_invalid
 
     # ------------------------------------------------------------------ helpers
+    def _validate_slm_repertoire(self) -> SlmRepertoireProfile:
+        try:
+            return validate_slm_repertoire(self.slm_adapter, self.slm_repertoire_profile)
+        except Exception as exc:
+            if self._on_slm_repertoire_invalid is not None:
+                self._on_slm_repertoire_invalid(str(exc))
+            raise
+
+    def _select_test_running_order(self, index: int, name: str) -> dict[str, Any]:
+        try:
+            result = self.slm_adapter.select_running_order(index)
+            verify_running_order_selection(result, index, name)
+            return result
+        except Exception as exc:
+            if self._on_slm_repertoire_invalid is not None:
+                self._on_slm_repertoire_invalid(str(exc))
+            raise
+
     def _selected_laser_nm(self) -> int:
         if self._selected_laser_nm_snapshot is not None:
             return int(self._selected_laser_nm_snapshot)
@@ -318,6 +341,7 @@ class DaqTestRunner:
         # 2) 必须先连接 SLM；否则没有 RO 列表可挑。
         if not self.slm_adapter.is_connected():
             raise HardwareError("SIM采集测试前需要先连接 SLM。")
+        profile = self._validate_slm_repertoire()
         # 3) 使用调用方快照的波长（worker 场景），或从 runner 快照读取。
         laser_nm = selected_laser_nm if selected_laser_nm is not None else self._selected_laser_nm()
         camera_config = _clone_app_config(self.config).camera
@@ -325,16 +349,17 @@ class DaqTestRunner:
         camera_config.exposure_us = SIM_ACQUISITION_TEST_EXPOSURE_US
         timing_config = _clone_app_config(self.config).timing
         # 5) 列举 + 选择 RO；排除 ACT_IMMEDIATE RO，复用正式采集过滤语义（B5）。
-        running_orders = self.slm_adapter.list_running_orders()
+        running_orders = list(profile.running_orders)
         ro_index, ro_name, warnings = find_best_running_order(
             running_orders,
             wavelength_nm=laser_nm,
             exposure_us=camera_config.exposure_us,
             exclude_indices=self.immediate_ro_indices or None,
+            mask_radius_mm=profile.mask_radius_mm,
         )
         if ro_index is None:
             raise HardwareError("; ".join(warnings) or "未找到匹配的 SLM Running Order。")
-        result = self.slm_adapter.select_running_order(ro_index)
+        result = self._select_test_running_order(ro_index, ro_name)
         self._loaded_pattern_result = result["pattern_result"]
         self.config.selected_running_order = ro_name
 
@@ -409,17 +434,19 @@ class DaqTestRunner:
         # 1) 必须先连接 SLM；选 RO 沿用 SIM 采集测试的波长 + 500ms 曝光桶。
         if not self.slm_adapter.is_connected():
             raise HardwareError("SLM激活时序测试前需要先连接 SLM。")
+        profile = self._validate_slm_repertoire()
         laser_nm = selected_laser_nm if selected_laser_nm is not None else self._selected_laser_nm()
-        running_orders = self.slm_adapter.list_running_orders()
+        running_orders = list(profile.running_orders)
         ro_index, ro_name, ro_warnings = find_best_running_order(
             running_orders,
             wavelength_nm=laser_nm,
             exposure_us=SIM_ACQUISITION_TEST_EXPOSURE_US,
             exclude_indices=self.immediate_ro_indices or None,
+            mask_radius_mm=profile.mask_radius_mm,
         )
         if ro_index is None:
             raise HardwareError("; ".join(ro_warnings) or "未找到匹配的 SLM Running Order。")
-        self.slm_adapter.select_running_order(int(ro_index))
+        self._select_test_running_order(int(ro_index), ro_name)
         self.slm_adapter.activate_prepared_patterns()
         _, _, enable_line_index = parse_line_name(daq_config.slm_enable_line)
         # 2) 软件 activate 后、enable 拉高前的基线状态。

@@ -20,7 +20,7 @@
     - ``np.random.default_rng(12345)``：固定随机数种子保证 ``_generate_frame``
       在同一进程内可重复（便于 visual diff 与回归测试）。
     - ``SIMULATED_RUNNING_ORDERS``：覆盖默认机器（638）4 波长 × 3 曝光 ×
-      {normal, _ang0} 的 24 个正式名字（注意 ``638/3.5/2d/1ms`` 这类），再追加
+      {normal, _ang0} 的 24 个正式名字（注意 ``638/1.75/2d/1ms`` 这类），再追加
       z-scan、immediate 找样品 RO，并在列表最末尾追加 647 红光机器的 6 个正式 RO
       （3 曝光 × {normal, _ang0}）和 405/561/647 共 12 个多波长 z-scan RO；新增块只追加，
       使原有正式/z-scan/immediate 索引保持不变。
@@ -37,14 +37,16 @@
 from __future__ import annotations
 
 import time
+from copy import deepcopy
 from dataclasses import asdict
+from threading import Event
 from typing import Any
 
 import numpy as np
 
 from .camera_timing import calculate_camera_trigger_gap
 from .errors import HardwareError
-from .models import CameraConfig, LedPowerConfig, PatternPreparationResult
+from .models import CameraConfig, LedPowerConfig, PatternPreparationResult, normalize_mask_radius_mm
 from .waveform import WaveformPlan, parse_line_name
 
 
@@ -59,36 +61,39 @@ from .waveform import WaveformPlan, parse_line_name
 # **必须追加到整个列表的最末尾（immediate 段之后）**，绝不能插在 immediate 段之前，
 # 否则会整体平移 immediate RO 的索引、破坏 0..27 与 28.. 的既有断言。
 SIMULATED_RUNNING_ORDERS = [
-    f"{wavelength}_3.5_2d_{exposure}{suffix}"
+    f"{wavelength}_1.75_2d_{exposure}{suffix}"
     for wavelength in (405, 488, 561, 638)
     for exposure in ("10ms", "1ms", "50ms")
     for suffix in ("", "_ang0")
 ] + [
-    f"488_3.5_2d_zscan3p_{preset}ms"
+    f"488_1.75_2d_zscan3p_{preset}ms"
     for preset in (5, 8, 14, 20)
 ] + [
     # immediate 段保持 488 既有 f1..f9/3dir 顺序，再追加新增波长块；0..27 索引不变。
     name
     for wavelength in (488, 405, 561, 647)
     for name in [
-        *(f"{wavelength}_3.5_2d_imm_f{i}" for i in range(1, 10)),
-        f"{wavelength}_3.5_2d_imm_3dir",
+        *(f"{wavelength}_1.75_2d_imm_f{i}" for i in range(1, 10)),
+        f"{wavelength}_1.75_2d_imm_3dir",
     ]
 ] + [
     # 647 红光机器的正式 SIM RO：与上方 638 正式段同样的 pitch/mode/曝光桶 × {normal,
     # _ang0}，仅波长换成旧命名 647，使 647 机器也能端到端跑通正式采集并覆盖 638↔647
     # 双向 fallback。**刻意追加在整个列表最末尾（immediate 段之后）**，保证正式段
     # 0..23、z-scan 24..27、immediate 28.. 的既有索引契约不被打乱。
-    f"647_3.5_2d_{exposure}{suffix}"
+    f"647_1.75_2d_{exposure}{suffix}"
     for exposure in ("10ms", "1ms", "50ms")
     for suffix in ("", "_ang0")
 ] + [
     # 多波长 z-scan RO 只能追加到末尾，保证原有正式、z-scan 与
     # immediate 的绝对索引不变。488 四档仍保留在 24..27，不在此重复。
-    f"{wavelength}_3.5_2d_zscan3p_{preset}ms"
+    f"{wavelength}_1.75_2d_zscan3p_{preset}ms"
     for wavelength in (405, 561, 647)
     for preset in (5, 8, 14, 20)
 ]
+# A simulated board exposes one repertoire while retaining the original indices.
+_DEFAULT_RADIUS_RUNNING_ORDERS = tuple(SIMULATED_RUNNING_ORDERS)
+
 # 仿真相机支持的 bit depth；与真实 Hamamatsu Fusion BT 的常用集合保持一致。
 SIMULATED_CAMERA_BIT_DEPTHS = [8, 12, 16]
 
@@ -99,6 +104,11 @@ class SimulatedLedPowerAdapter:
     def __init__(self) -> None:
         self._connected = False
         self._output = False
+        self._config = LedPowerConfig()
+        self._voltage_v: float | None = None
+        self._current_a: float | None = None
+        self._ovp_enabled = False
+        self._ocp_enabled = False
 
     @property
     def is_connected(self) -> bool:
@@ -112,6 +122,7 @@ class SimulatedLedPowerAdapter:
         except Exception as exc:
             self._connected = False
             raise HardwareError(f"LED 电源配置无效：{exc}") from exc
+        self._config = deepcopy(config)
         self._connected = True
 
     def read_output(self) -> bool:
@@ -119,12 +130,47 @@ class SimulatedLedPowerAdapter:
             raise HardwareError("LED 电源未连接，请重新连接并确认关闭状态。")
         return self._output
 
-    def set_output(self, enabled: bool) -> bool:
+    @staticmethod
+    def _check_cancel(cancel_event: Event | None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise HardwareError("LED 电源准备已取消，输出保持关闭。")
+
+    def prepare_output(self, cancel_event: Event | None = None) -> bool:
+        from .config_store import validate_led_power_output_config
+
+        try:
+            # OFF is always attempted before rejecting working parameters or cancellation.
+            self.set_output(False)
+            validate_led_power_output_config(self._config)
+            self._check_cancel(cancel_event)
+            self._voltage_v = self._config.voltage_v
+            self._check_cancel(cancel_event)
+            self._current_a = self._config.current_a
+            self._check_cancel(cancel_event)
+            self._ovp_enabled = self._config.ovp_enabled
+            self._check_cancel(cancel_event)
+            self._ocp_enabled = self._config.ocp_enabled
+            self._check_cancel(cancel_event)
+            return self.read_output()
+        except Exception as exc:
+            self.disconnect()
+            raise HardwareError(f"LED 电源准备失败：{exc}") from exc
+
+    def set_output(self, enabled: bool, cancel_event: Event | None = None) -> bool:
         self.read_output()
         if type(enabled) is not bool:
             raise HardwareError("LED 电源输出状态必须为布尔值。")
+        if enabled:
+            try:
+                self.prepare_output(cancel_event)
+                self._check_cancel(cancel_event)
+            except Exception:
+                if self._connected:
+                    self._output = False
+                self.disconnect()
+                raise
         self._output = enabled
-        return self._output
+        return self.read_output()
 
     def disconnect(self) -> None:
         self._connected = False
@@ -266,6 +312,20 @@ class SimulatedCameraAdapter:
     def stop_preview(self) -> None:
         self._preview_active = False
 
+    def capture_single_frame(self, config: CameraConfig, *, stop_event: Event) -> tuple[np.ndarray, int]:
+        if not self.is_connected():
+            raise HardwareError("Connect the SIM camera before taking a single frame.")
+        if config.device_index != self._connection_info["index"]:
+            raise HardwareError("Single-frame capture must use the connected camera.")
+        if stop_event.is_set():
+            raise HardwareError("Single-frame capture cancelled.")
+        self.stop_preview()
+        self.disarm()
+        self.apply_config(config)
+        if stop_event.wait(config.exposure_us / 1_000_000.0):
+            raise HardwareError("Single-frame capture cancelled.")
+        return self._generate_frame(), config.exposure_us
+
     def arm(self, frame_count: int) -> None:
         # 记录帧数并切到 armed；read_frame_sequence 严格检查这个状态。
         self._frame_count = int(frame_count)
@@ -333,7 +393,7 @@ class SimulatedSlmAdapter:
         与 ``SimulatedCameraAdapter`` 一道支撑 ``simulation_mode=True`` 下的端到端
         SIM 采集；正式采集走 ``select_running_order``，旧调试路径走 ``program_patterns``。
     """
-    def __init__(self, strict_connection: bool = False):
+    def __init__(self, strict_connection: bool = False, *, mask_radius_mm: float = 1.75):
         self._initialized = False
         self._connected = False
         # strict_connection=True 时 select/activate 等在未连接时抛 HardwareError，
@@ -344,6 +404,18 @@ class SimulatedSlmAdapter:
         self._prepared = PatternPreparationResult()
         self._connection_info: dict[str, Any] = {}
         # 仿真激活状态：False 时报告 MHW（硬件未激活），True 时报告 ACT。
+        self._activated = False
+        self.white_test_pattern_enabled = False
+        self.load_repertoire(mask_radius_mm)
+
+    def load_repertoire(self, mask_radius_mm: float, repertoire_name: str | None = None) -> None:
+        """Replace the virtual board package for offline reload/refresh scenarios."""
+        radius = normalize_mask_radius_mm(mask_radius_mm)
+        self._repertoire_name = repertoire_name or f"2d_{radius}.repz11"
+        self._running_orders = [
+            name.replace("_1.75_", f"_{radius}_") for name in _DEFAULT_RADIUS_RUNNING_ORDERS
+        ]
+        self._prepared = PatternPreparationResult()
         self._activated = False
 
     def initialize(self) -> None:
@@ -360,6 +432,17 @@ class SimulatedSlmAdapter:
     def connection_info(self) -> dict[str, Any]:
         return dict(self._connection_info)
 
+    def read_repertoire_name(self) -> str:
+        if not self._connected:
+            raise HardwareError("Connect to the simulated SLM before reading its repertoire name.")
+        self._connection_info["repertoire_name"] = self._repertoire_name
+        return self._repertoire_name
+
+    def set_white_test_pattern(self, enabled: bool) -> None:
+        if not self._connected:
+            raise HardwareError("Connect to the simulated SLM before changing its test pattern.")
+        self.white_test_pattern_enabled = bool(enabled)
+
     def connect(self, device_path: str | None = None) -> dict[str, Any]:
         # 1) 标记 connected 并填入 connection_info；接受任意 device_path 字符串。
         self.initialize()
@@ -369,7 +452,7 @@ class SimulatedSlmAdapter:
             "device_path": device_path or "simulated-r11",
             "device_serial_hint": "SIM-SLM-001",
             "serial_number": "SIM-SLM-001",
-            "repertoire_name": "simulation",
+            "repertoire_name": self._repertoire_name,
             "simulation": True,
         }
         return dict(self._connection_info)
@@ -378,19 +461,20 @@ class SimulatedSlmAdapter:
         self._connected = False
         self._connection_info = {}
         self._activated = False
+        self.white_test_pattern_enabled = False
 
     def list_running_orders(self) -> list[tuple[int, str]]:
         # 返回 (index, name) 元组列表；命名与真实 R11 repertoire 同模式，可被 find_best_running_order 解析。
         self.initialize()
-        return list(enumerate(SIMULATED_RUNNING_ORDERS))
+        return list(enumerate(self._running_orders))
 
     def list_running_orders_with_activation(self) -> list[dict]:
         # 合成激活方式：找样品 ``_imm_f*`` / ``_imm_3dir`` 报 ACT_IMMEDIATE(0x01)，其余报 ACT_HARDWARE(0x04)。
         # 与 list_running_orders 一致只要求 initialize（不强制 connect），便于离线扫描测试。
         self.initialize()
         results: list[dict] = []
-        for index, name in enumerate(SIMULATED_RUNNING_ORDERS):
-            activation_type = 0x01 if "_3.5_2d_imm_" in name else 0x04
+        for index, name in enumerate(self._running_orders):
+            activation_type = 0x01 if "_2d_imm_" in name else 0x04
             results.append(
                 {
                     "index": index,
@@ -412,7 +496,7 @@ class SimulatedSlmAdapter:
         ro_index = int(ro_index)
         # 2) 越界直接抛错；上层 GUI 会把异常翻译成对话框文本。
         try:
-            ro_name = SIMULATED_RUNNING_ORDERS[ro_index]
+            ro_name = self._running_orders[ro_index]
         except IndexError as exc:
             raise HardwareError(f"Simulated running order index out of range: {ro_index}") from exc
         # 3) 把"RO 已选中"打包成 PatternPreparationResult，统一接口给 acquisition_core。
@@ -431,7 +515,7 @@ class SimulatedSlmAdapter:
         return {
             "running_order_index": ro_index,
             "running_order_name": ro_name,
-            "activation_type": 0x01 if "_3.5_2d_imm_" in ro_name else 0x04,
+            "activation_type": 0x01 if "_2d_imm_" in ro_name else 0x04,
             "pattern_result": self._prepared,
             "simulation": True,
         }

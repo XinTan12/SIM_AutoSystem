@@ -155,7 +155,8 @@ class SimAcquisitionTimingFlowTests(unittest.TestCase):
 
     def _run_timing_case(self, apply_result):
         from sim_control.daq_testing import DaqTestRunner
-        from sim_control.models import AppConfig, TimingConfig
+        from sim_control.models import AppConfig, PatternPreparationResult, TimingConfig
+        from sim_control.slm_repertoire import read_slm_repertoire
 
         events = []
         observed = {}
@@ -163,10 +164,16 @@ class SimAcquisitionTimingFlowTests(unittest.TestCase):
 
         slm_adapter = mock.Mock()
         slm_adapter.is_connected.return_value = True
-        slm_adapter.list_running_orders.return_value = [(1, "488_3.5_2d_50ms")]
+        slm_adapter.read_repertoire_name.return_value = "2d_1.75.repz11"
+        slm_adapter.list_running_orders.return_value = [(1, "488_1.75_2d_50ms")]
         slm_adapter.select_running_order.return_value = {
-            "running_order_name": "488_3.5_2d_50ms",
-            "pattern_result": mock.Mock(pattern_files=["488_3.5_2d_50ms"] * 9, handles=[-1]),
+            "running_order_index": 1,
+            "running_order_name": "488_1.75_2d_50ms",
+            "pattern_result": PatternPreparationResult(
+                pattern_files=["488_1.75_2d_50ms"] * 9,
+                handles=[-1],
+                metadata={"running_order_name": "488_1.75_2d_50ms", "running_order_index": 1},
+            ),
         }
 
         camera_adapter = mock.Mock()
@@ -199,6 +206,7 @@ class SimAcquisitionTimingFlowTests(unittest.TestCase):
             daq_adapter=mock.Mock(),
             config=config,
             selected_laser_nm=488,
+            slm_repertoire_profile=read_slm_repertoire(slm_adapter),
         )
 
         with mock.patch.object(
@@ -446,6 +454,7 @@ class SlmActivationTimingTestFlowTests(unittest.TestCase):
         from sim_control.config_store import app_config_from_dict
         from sim_control.daq_testing import DaqTestRunner
         from sim_control.sim_adapters import SimulatedDaqAdapter, SimulatedSlmAdapter
+        from sim_control.slm_repertoire import read_slm_repertoire
 
         app_config = app_config_from_dict({"config_version": 9})
         slm = SimulatedSlmAdapter()
@@ -460,6 +469,7 @@ class SlmActivationTimingTestFlowTests(unittest.TestCase):
             daq_adapter=daq,
             config=app_config,
             selected_laser_nm=488,
+            slm_repertoire_profile=read_slm_repertoire(slm),
         )
         result = runner._run_slm_activation_timing_test(app_config.daq)
 
@@ -468,7 +478,7 @@ class SlmActivationTimingTestFlowTests(unittest.TestCase):
         self.assertGreaterEqual(result.poll_count, 1)
         # 仿真 SLM 软件激活即视为 ACT，因此初始状态就是 0x56。
         self.assertEqual(result.initial_state["code"], 0x56)
-        self.assertIn("488_3.5_2d_50ms", result.running_order_name)
+        self.assertIn("488_1.75_2d_50ms", result.running_order_name)
         # slm_enable 先拉高、finally 拉低，随后 set_all_low 安全归位。
         self.assertEqual(daq.set_line_calls, [("Dev1", 0, True), ("Dev1", 0, False)])
         self.assertEqual(daq.set_all_low_calls, 1)

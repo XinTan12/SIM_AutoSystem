@@ -40,6 +40,8 @@ from typing import Any, Callable, Literal, Protocol
 import numpy as np
 
 from .adapters import HardwareError
+from .illumination_na import mask_radius_from_running_order_name
+from .slm_repertoire import verify_running_order_selection
 from .models import (
     AcquisitionBatch,
     CameraConfig,
@@ -48,6 +50,7 @@ from .models import (
     SimTaskConfig,
     ZScanConfig,
     new_task_id,
+    normalize_mask_radius_mm,
 )
 from .protocols import CameraAdapter, DaqAdapter, SlmAdapter
 from .z_acquisition_monitor import ZAcquisitionMonitor
@@ -207,6 +210,16 @@ def run_single_acquisition(
     position_monitor: Any | None = None,
 ) -> AcquisitionBatch:
     """Capture SIM9, owning a position session when autofocus is enabled."""
+    radius = normalize_mask_radius_mm(task.mask_radius_mm)
+    prepared_name = str(pattern_result.metadata.get("running_order_name") or "")
+    names = [str(task.running_order_name or ""), prepared_name]
+    if z_scan_config is not None and z_scan_config.enabled and z_scan_pattern_result is not None:
+        names.append(str(z_scan_pattern_result.metadata.get("running_order_name") or ""))
+    for name in filter(None, names):
+        if mask_radius_from_running_order_name(name) != radius:
+            raise HardwareError("Prepared Running Order does not match the task mask radius.")
+    if task.running_order_name and prepared_name and task.running_order_name != prepared_name:
+        raise HardwareError("Prepared Running Order identity differs from the selected task.")
     kwargs = dict(
         task=task, daq_config=daq_config, pattern_result=pattern_result,
         camera=camera, slm=slm, daq=daq, waveform_builder=waveform_builder,
@@ -323,7 +336,11 @@ def _run_single_acquisition_impl(
             return
         formal_ro_index = pattern_result.metadata.get("running_order_index")
         if formal_ro_index is not None:
-            slm.select_running_order(int(formal_ro_index))
+            result = slm.select_running_order(int(formal_ro_index))
+            formal_ro_name = task.running_order_name or str(
+                pattern_result.metadata.get("running_order_name") or ""
+            )
+            verify_running_order_selection(result, int(formal_ro_index), formal_ro_name)
             on_status(
                 status,
                 {
@@ -520,6 +537,7 @@ def _run_single_acquisition_impl(
         metadata = {
             "pattern_handles": list(pattern_result.handles),
             "pattern_mode": pattern_result.metadata.get("mode", ""),
+            "mask_radius_mm": task.mask_radius_mm,
             "running_order_name": task.running_order_name
             or str(pattern_result.metadata.get("running_order_name", "")),
             "waveform": plan.metadata,

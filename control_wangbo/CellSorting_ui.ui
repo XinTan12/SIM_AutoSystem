@@ -5009,7 +5009,7 @@
            </font>
           </property>
           <property name="text">
-           <string>Prefix</string>
+           <string>Suffix</string>
           </property>
          </widget>
         </item>
@@ -5081,7 +5081,7 @@
            </font>
           </property>
           <property name="text">
-           <string>Next: SIM9_0001.tif</string>
+          <string>Next: 1_NA_NA_100X-NA1.49-Oil_NAms_NA.tif</string>
           </property>
           <property name="alignment">
            <set>Qt::AlignLeading|Qt::AlignLeft|Qt::AlignVCenter</set>
@@ -5133,30 +5133,78 @@
           </property>
          </widget>
         </item>
-        <item row="3" column="1">
-         <widget class="QSpinBox" name="spb_main_savePath_startNumber">
-          <property name="minimumSize">
-           <size>
-            <width>76</width>
-            <height>25</height>
-           </size>
+        <item row="3" column="1" colspan="2">
+         <layout class="QHBoxLayout" name="horizontalLayout_savePath_startObjective">
+          <property name="spacing">
+           <number>4</number>
           </property>
-          <property name="font">
-           <font>
-            <family>Arial</family>
-            <pointsize>12</pointsize>
-           </font>
-          </property>
-          <property name="minimum">
-           <number>1</number>
-          </property>
-          <property name="maximum">
-           <number>99999</number>
-          </property>
-          <property name="value">
-           <number>1</number>
-          </property>
-         </widget>
+          <item>
+           <widget class="QSpinBox" name="spb_main_savePath_startNumber">
+            <property name="minimumSize">
+             <size>
+              <width>50</width>
+              <height>25</height>
+             </size>
+            </property>
+            <property name="maximumSize">
+             <size>
+              <width>50</width>
+              <height>16777215</height>
+             </size>
+            </property>
+            <property name="font">
+             <font>
+              <family>Arial</family>
+              <pointsize>9</pointsize>
+             </font>
+            </property>
+            <property name="buttonSymbols">
+             <enum>QAbstractSpinBox::NoButtons</enum>
+            </property>
+            <property name="minimum">
+             <number>1</number>
+            </property>
+            <property name="maximum">
+             <number>99999</number>
+            </property>
+            <property name="value">
+             <number>1</number>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="lbl_main_savePath_objective">
+            <property name="font">
+             <font>
+              <family>Arial</family>
+              <pointsize>10</pointsize>
+             </font>
+            </property>
+            <property name="text">
+             <string>OBJ</string>
+            </property>
+            <property name="buddy">
+             <cstring>cmb_main_savePath_objective</cstring>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QComboBox" name="cmb_main_savePath_objective">
+            <property name="sizePolicy">
+             <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+              <horstretch>0</horstretch>
+              <verstretch>0</verstretch>
+             </sizepolicy>
+            </property>
+            <property name="font">
+             <font>
+              <family>Arial</family>
+              <pointsize>9</pointsize>
+             </font>
+            </property>
+           </widget>
+          </item>
+         </layout>
         </item>
        </layout>
       </widget>
@@ -6266,7 +6314,7 @@
            <double>0.100000000000000</double>
           </property>
           <property name="maximum">
-           <double>2.000000000000000</double>
+           <double>3.000000000000000</double>
           </property>
           <property name="singleStep">
            <double>0.010000000000000</double>
@@ -6379,13 +6427,13 @@
          <widget class="QComboBox" name="cmb_main_recon_wavelength">
           <property name="minimumSize">
            <size>
-            <width>60</width>
+            <width>80</width>
             <height>0</height>
            </size>
           </property>
           <property name="maximumSize">
            <size>
-            <width>60</width>
+            <width>80</width>
             <height>16777215</height>
            </size>
           </property>
@@ -6641,7 +6689,82 @@
     <string>SIM9帧采集</string>
    </property>
   </widget>
+  <widget class="QPushButton" name="btn_single_capture">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="geometry">
+    <rect>
+     <x>1370</x>
+     <y>20</y>
+     <width>100</width>
+     <height>36</height>
+    </rect>
+   </property>
+   <property name="font">
+    <font>
+     <family>Times New Roman</family>
+     <pointsize>12</pointsize>
+    </font>
+   </property>
+   <property name="toolTip">
+    <string>使用 SIM Camera Settings 曝光，在当前照明下采集一帧并保存原始 TIFF。</string>
+   </property>
+   <property name="text">
+    <string>采集</string>
+   </property>
+  </widget>
+  <widget class="QPushButton" name="btn_widefield_acquire">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="geometry">
+    <rect>
+     <x>1370</x>
+     <y>66</y>
+     <width>100</width>
+     <height>36</height>
+    </rect>
+   </property>
+   <property name="font">
+    <font>
+     <family>Times New Roman</family>
+     <pointsize>12</pointsize>
+    </font>
+   </property>
+   <property name="toolTip">
+    <string>使用全白 Test Pattern 和 SIM Camera Settings 曝光。开启 Z-Scan 时每层拍摄并保存一张。</string>
+   </property>
+   <property name="text">
+    <string>宽场采集</string>
+   </property>
+  </widget>
+  <widget class="QPushButton" name="btn_led_connect">
+   <property name="geometry">
+    <rect>
+     <x>1370</x>
+     <y>112</y>
+     <width>100</width>
+     <height>36</height>
+    </rect>
+   </property>
+   <property name="font">
+    <font>
+     <family>Times New Roman</family>
+     <pointsize>12</pointsize>
+    </font>
+   </property>
+   <property name="toolTip">
+    <string>点击连接 LED 电源；连接后确认关闭，再设置并回读工作预设和保护状态。</string>
+   </property>
+   <property name="text">
+    <string>LED连接</string>
+   </property>
+  </widget>
   <widget class="QPushButton" name="btn_led_power">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
    <property name="geometry">
     <rect>
      <x>1370</x>
@@ -6657,7 +6780,7 @@
     </font>
    </property>
    <property name="toolTip">
-    <string>启动时连接 LED 电源并确认关闭；点击切换电源输出。</string>
+    <string>LED 尚未连接；请先点击“LED连接”。当前未回读电源实际输出状态。</string>
    </property>
    <property name="text">
     <string>LED：OFF</string>
@@ -8917,7 +9040,7 @@
       <number>0</number>
      </property>
      <item row="0" column="0">
-      <widget class="QLabel" name="label_79">
+      <widget class="QLabel" name="lbl_sCMOS_maxRawLabel">
        <property name="sizePolicy">
         <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
          <horstretch>0</horstretch>
@@ -8945,12 +9068,12 @@
         </font>
        </property>
        <property name="text">
-        <string>#max_gray</string>
+        <string>max：</string>
        </property>
       </widget>
      </item>
      <item row="0" column="1">
-      <widget class="QSpinBox" name="spb_sCMOS_displayGray_max">
+      <widget class="QLabel" name="lbl_sCMOS_maxRawValue">
        <property name="sizePolicy">
         <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
          <horstretch>0</horstretch>
@@ -8977,17 +9100,11 @@
          <bold>false</bold>
         </font>
        </property>
-       <property name="minimum">
-        <number>1</number>
+       <property name="text">
+        <string>--</string>
        </property>
-       <property name="maximum">
-        <number>65535</number>
-       </property>
-       <property name="singleStep">
-        <number>100</number>
-       </property>
-       <property name="value">
-        <number>65535</number>
+       <property name="alignment">
+        <set>Qt::AlignCenter</set>
        </property>
       </widget>
      </item>

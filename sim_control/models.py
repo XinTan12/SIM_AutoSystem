@@ -53,6 +53,26 @@ import uuid
 from .z_stability import ZAcquisitionPositionSettings, ZStabilitySettings
 
 
+DEFAULT_MASK_RADIUS_MM = 1.75
+SUPPORTED_MASK_RADII_MM = (
+    1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.75, 1.8,
+    2.0, 2.2, 2.4, 2.6, 2.7,
+)
+
+
+def normalize_mask_radius_mm(value: Any) -> float:
+    """Return a supported physical mask radius; reject legacy diameter names."""
+    if isinstance(value, bool):
+        raise ValueError("mask_radius_mm must be a supported radius in mm.")
+    try:
+        radius = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("mask_radius_mm must be a supported radius in mm.") from exc
+    if not math.isfinite(radius) or radius not in SUPPORTED_MASK_RADII_MM:
+        raise ValueError(f"mask_radius_mm must be one of {SUPPORTED_MASK_RADII_MM}.")
+    return radius
+
+
 # DAQ 角色名顺序：波形构建、配置文件 schema、UI 摘要都按此顺序枚举 8 路 TTL。
 # 顺序固定为「SLM 三线 + 相机触发 + 四档激光」，与项目接线约定对齐。
 DAQ_ROLE_ORDER = [
@@ -319,13 +339,17 @@ class BackendConfig:
 
 @dataclass
 class LedPowerConfig:
-    """KA 系列 LED 电源的本机串口参数；不保存输出开关状态。"""
+    """KA 系列 LED 电源的本机连接和工作预设；不保存输出开关状态。"""
 
     port: str = ""
     baud_rate: int = 9600
     timeout_ms: int = 1000
     usb_vid: int = 0x0416
     usb_pid: int = 0x5011
+    voltage_v: float = 2.7
+    current_a: float = 0.3
+    ovp_enabled: bool = True
+    ocp_enabled: bool = True
 
 
 @dataclass
@@ -345,6 +369,7 @@ class SimTaskConfig:
     running_order_name: str = ""
     camera: CameraConfig = field(default_factory=CameraConfig)
     timing: TimingConfig = field(default_factory=TimingConfig)
+    mask_radius_mm: float = DEFAULT_MASK_RADIUS_MM
 
 
 @dataclass
@@ -456,6 +481,31 @@ class ZScanConfig:
         return Z_SCAN_EXPOSURE_PRESETS_US[int(self.exposure_preset_ms)]
 
 
+@dataclass(frozen=True)
+class ObjectiveProfile:
+    magnification: int
+    numerical_aperture: float
+    immersion: str
+    design_tube_lens_mm: float
+
+    @property
+    def label(self) -> str:
+        return f"{self.magnification}X NA{self.numerical_aperture:g} {self.immersion}"
+
+    @property
+    def filename_token(self) -> str:
+        return self.label.replace(" ", "-")
+
+
+# 参数关系计算公式表格-SIM.xlsx, r_mask求, rows 8, 42 and 77 (Huairou first floor).
+SIM_OBJECTIVES = {
+    "oil_100x": ObjectiveProfile(100, 1.49, "Oil", 200.0),
+    "sil_100x": ObjectiveProfile(100, 1.35, "Sil", 200.0),
+    "wi_60x": ObjectiveProfile(60, 1.2, "WI", 200.0),
+}
+DEFAULT_SIM_OBJECTIVE_ID = "oil_100x"
+
+
 @dataclass
 class ReconstructionConfig:
     """Configuration for the SIM9 reconstruction stage."""
@@ -490,6 +540,7 @@ class ReconstructionConfig:
     save_reconstruction_output: bool = True
     async_save_reconstruction_output: bool = True
     save_queue_maxsize: int = 4
+    objective_id: str = DEFAULT_SIM_OBJECTIVE_ID
 
     def otf_path_for_wavelength(self, wavelength_nm: int) -> str:
         """Return the configured OTF path for a supported laser wavelength."""
@@ -535,7 +586,7 @@ class AppConfig:
     # 默认值必须与 ``config_store.CURRENT_CONFIG_VERSION`` 保持一致（由
     # ``test_legacy_sim_config_migration`` 钉死）；写盘路径 ``app_config_to_dict``
     # 另有强制兜底，即使此处漂移也不会写出过期版本号。
-    config_version: int = 19
+    config_version: int = 23
     config_path: str = ""
 
     def resolved_config_path(self) -> Path | None:

@@ -65,8 +65,8 @@ class EfficiencyOptimizationTests(unittest.TestCase):
             timestamps=[float(index) for index in range(9)],
             laser_wavelength_nm=488,
             exposure_us=10_000,
-            pattern_files=["488_3.5_2d_10ms"] * 9,
-            metadata={"running_order_name": "488_3.5_2d_10ms"},
+            pattern_files=["488_1.75_2d_10ms"] * 9,
+            metadata={"running_order_name": "488_1.75_2d_10ms"},
         )
 
     def test_raw_stack_save_worker_writes_uint16_tiff_stack(self):
@@ -94,8 +94,8 @@ class EfficiencyOptimizationTests(unittest.TestCase):
                     timestamps=[float(index) for index in range(9)],
                     laser_wavelength_nm=488,
                     exposure_us=10_000,
-                    pattern_files=["488_3.5_2d_10ms"] * 9,
-                    metadata={"running_order_name": "488_3.5_2d_10ms"},
+                    pattern_files=["488_1.75_2d_10ms"] * 9,
+                    metadata={"running_order_name": "488_1.75_2d_10ms"},
                 )
             )
 
@@ -106,8 +106,8 @@ class EfficiencyOptimizationTests(unittest.TestCase):
             # 落盘改为按当天日期(%Y%m%d)归档：文件落在 output_dir/<YYYYMMDD>/ 子目录下。
             self.assertEqual(saved_path.parent.parent, output_dir)
             self.assertRegex(saved_path.parent.name, r"^\d{8}$")
-            # 新命名规则：采集波长_直径_曝光_图像大小(WxH)_时间戳(YYYYMMDDHHMMSS).tif
-            self.assertRegex(saved_path.name, r"^488_3\.5_10ms_5x4_\d{14}\.tif$")
+            # 新命名规则：采集波长_半径_曝光_图像大小(WxH)_时间戳(YYYYMMDDHHMMSS).tif
+            self.assertRegex(saved_path.name, r"^488_1\.75_10ms_5x4_\d{14}\.tif$")
             self.assertTrue(saved_path.exists())
             loaded = tifffile.imread(saved_path)
 
@@ -166,7 +166,7 @@ class EfficiencyOptimizationTests(unittest.TestCase):
             saved_path = Path(saved[0][1])
             self.assertEqual(saved_path.parent.parent, output_dir)
             self.assertRegex(saved_path.parent.name, r"^\d{8}$")
-            self.assertRegex(saved_path.name, r"^488_3\.5_10ms_5x4_\d{14}\.tif$")
+            self.assertRegex(saved_path.name, r"^488_1\.75_10ms_5x4_\d{14}\.tif$")
 
     def test_raw_stack_save_to_path_rejects_bad_stack_before_creating_parent(self):
         from tempfile import TemporaryDirectory
@@ -229,7 +229,7 @@ class EfficiencyOptimizationTests(unittest.TestCase):
         self.assertFalse(output_dir_created)
 
     def test_raw_stack_filename_follows_wavelength_pitch_exposure_size_timestamp(self):
-        """命名规则护栏：采集波长_直径_曝光(ms)_图像大小(WxH)_时间戳(14 位).tif。"""
+        """命名规则护栏：采集波长_半径_曝光(ms)_图像大小(WxH)_时间戳(14 位).tif。"""
         from sim_control.models import AcquisitionBatch
         from sim_control.pipeline import _build_raw_stack_filename
 
@@ -242,12 +242,12 @@ class EfficiencyOptimizationTests(unittest.TestCase):
                 laser_wavelength_nm=561,
                 exposure_us=500_000,
                 pattern_files=[],
-                metadata={"running_order_name": "561_3.5_2d_50ms"},
+                metadata={"running_order_name": "561_1.75_2d_50ms"},
             ),
             stack,
         )
-        # 561_3.5_500ms_2048x1024_<YYYYMMDDHHMMSS>.tif（曝光 us→ms 去尾零、尺寸 WxH）
-        self.assertRegex(name, r"^561_3\.5_500ms_2048x1024_\d{14}\.tif$")
+        # 561_1.75_500ms_2048x1024_<YYYYMMDDHHMMSS>.tif（曝光 us→ms 去尾零、尺寸 WxH）
+        self.assertRegex(name, r"^561_1\.75_500ms_2048x1024_\d{14}\.tif$")
 
     def test_raw_stack_filename_falls_back_to_pattern_files_for_pitch(self):
         """无 running_order_name 时，从 pattern_files[0] 的 basename 解析 pitch；
@@ -263,20 +263,20 @@ class EfficiencyOptimizationTests(unittest.TestCase):
                 timestamps=[],
                 laser_wavelength_nm=488,
                 exposure_us=10_000,
-                pattern_files=["/some_dir/with_under/488_3.5_2d_imm_f1"],
+                pattern_files=["/some_dir/with_under/488_1.75_2d_imm_f1"],
             ),
             stack,
         )
-        self.assertRegex(name, r"^488_3\.5_10ms_8x8_\d{14}\.tif$")
+        self.assertRegex(name, r"^488_1\.75_10ms_8x8_\d{14}\.tif$")
 
     def test_parse_pitch_token_requires_leading_numeric_wavelength(self):
-        """pitch 取第 2 段，但首段必须是数字波长，否则回退 NA（杜绝 lus_3.5_x 误判）。"""
+        """pitch 取第 2 段，但首段必须是数字波长，否则回退 NA（杜绝 lus_1.75_x 误判）。"""
         from sim_control.pipeline import _parse_pitch_token
 
-        self.assertEqual(_parse_pitch_token("488_3.5_2d_10ms"), "3.5")
-        self.assertEqual(_parse_pitch_token("488_3.5_2d_imm_f1"), "3.5")
+        self.assertEqual(_parse_pitch_token("488_1.75_2d_10ms"), "1.75")
+        self.assertEqual(_parse_pitch_token("488_1.75_2d_imm_f1"), "1.75")
         self.assertEqual(_parse_pitch_token("512_4_2d_10ms"), "4")
-        for bad in ("lus_3.5_xxx", "_3.5_x", "488", ""):
+        for bad in ("lus_1.75_xxx", "_1.75_x", "488", ""):
             self.assertEqual(_parse_pitch_token(bad), "NA", bad)
 
     def test_unique_output_path_avoids_overwrite(self):
@@ -287,14 +287,14 @@ class EfficiencyOptimizationTests(unittest.TestCase):
 
         with TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir)
-            name = "488_3.5_10ms_5x4_20260625143022.tif"
+            name = "488_1.75_10ms_5x4_20260625143022.tif"
             self.assertEqual(_unique_output_path(output_dir, name), output_dir / name)
             (output_dir / name).write_bytes(b"x")
             p2 = _unique_output_path(output_dir, name)
-            self.assertEqual(p2.name, "488_3.5_10ms_5x4_20260625143022_2.tif")
+            self.assertEqual(p2.name, "488_1.75_10ms_5x4_20260625143022_2.tif")
             p2.write_bytes(b"x")
             p3 = _unique_output_path(output_dir, name)
-            self.assertEqual(p3.name, "488_3.5_10ms_5x4_20260625143022_3.tif")
+            self.assertEqual(p3.name, "488_1.75_10ms_5x4_20260625143022_3.tif")
 
     def test_dated_output_dir_appends_today(self):
         """``_dated_output_dir`` 在 base 下追加 ``%Y%m%d`` 日期子目录；用传入的时间快照，不依赖墙钟。"""
@@ -330,7 +330,7 @@ class EfficiencyOptimizationTests(unittest.TestCase):
                 laser_wavelength_nm=488,
                 exposure_us=10_000,
                 pattern_files=[],
-                metadata={"running_order_name": "488_3.5_2d_10ms"},
+                metadata={"running_order_name": "488_1.75_2d_10ms"},
             )
 
         with TemporaryDirectory() as temp_dir:
@@ -354,8 +354,8 @@ class EfficiencyOptimizationTests(unittest.TestCase):
             self.assertEqual(p1.parent, date_dir)
             self.assertEqual(p2.parent, date_dir)
             # 同秒同名：第二个由 _unique_output_path 追加 _2，不覆盖第一个。
-            self.assertEqual(p1.name, "488_3.5_10ms_5x4_20260629154023.tif")
-            self.assertEqual(p2.name, "488_3.5_10ms_5x4_20260629154023_2.tif")
+            self.assertEqual(p1.name, "488_1.75_10ms_5x4_20260629154023.tif")
+            self.assertEqual(p2.name, "488_1.75_10ms_5x4_20260629154023_2.tif")
             self.assertTrue(p1.exists())
             self.assertTrue(p2.exists())
 
@@ -1090,8 +1090,8 @@ class EfficiencyOptimizationTests(unittest.TestCase):
         warm.warmup.assert_called_once()
         self.assertFalse(warm.warmup.call_args.kwargs["use_saved_params"])
 
-    def test_slot_warmup_saved_params_fail_fallback_skips_when_mat_missing(self):
-        """saved+fail-fallback 且 .mat 缺失：直接 warning+return，不构造热实例、不预热。"""
+    def test_slot_warmup_uses_fresh_estimation_without_replacing_saved_config(self):
+        """F180 预热忽略旧标定策略，以估计模式使用独立配置快照。"""
         from sim_control.models import ReconstructionConfig
         from sim_control.pipeline import ReconstructionWorker
 
@@ -1105,9 +1105,17 @@ class EfficiencyOptimizationTests(unittest.TestCase):
                 estimated_params_488_path="this/path/does/not/exist.mat",
             )
         )
-        worker._get_warm_reconstructor = mock.MagicMock()
+        original = worker.reconstruction_config.snapshot()
+        warm = mock.MagicMock()
+        worker._get_warm_reconstructor = mock.MagicMock(return_value=warm)
         worker.slot_warmup(488)
-        worker._get_warm_reconstructor.assert_not_called()
+        effective = worker._get_warm_reconstructor.call_args.args[0]
+        self.assertFalse(effective.use_saved_params)
+        self.assertIsNot(effective, worker.reconstruction_config)
+        warm.warmup.assert_called_once()
+        self.assertFalse(warm.warmup.call_args.kwargs["use_saved_params"])
+        self.assertEqual(warm.warmup.call_args.kwargs["estimated_params_path"], "")
+        self.assertEqual(worker.reconstruction_config, original)
 
     def test_feature_worker_uses_opencv_statistics_when_available(self):
         """OpenCV 可用时，``FeatureWorker`` 应走 ``cv2.meanStdDev``，不走 numpy 回退。"""

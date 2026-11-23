@@ -60,6 +60,7 @@ from .adapter_factory import create_adapter_bundle
 from .adapters import (
     HardwareError,
     R11_ACTIVATION_TYPE_NAMES,
+    SlmTestPatternUnsupported,
     find_best_running_order,
     find_z_scan_running_order,
     is_immediate_activation_type,
@@ -72,6 +73,7 @@ from .models import (
     CameraConfig,
     DaqLineConfig,
     DEFAULT_RED_LASER_NM,
+    normalize_mask_radius_mm,
     LASER_ROLE_MAP,
     PatternPreparationResult,
     ReconstructionConfig,
@@ -80,7 +82,15 @@ from .models import (
     effective_inter_frame_gap_us,
     new_task_id,
 )
+from .illumination_na import effective_reconstruction_config, mask_radius_from_running_order_name
+from .slm_repertoire import (
+    SlmRepertoireProfile,
+    read_slm_repertoire,
+    validate_slm_repertoire,
+    verify_running_order_selection,
+)
 from .waveform import NIDaqWaveformBuilder, parse_line_name, validate_daq_line_config
+from .widefield import WidefieldCleanup, run_widefield_acquisition
 from .z_scan_core import (
     FocusFrameRecord,
     ZReturnOutcome,
@@ -99,12 +109,21 @@ from .z_stack_io import (
 
 logger = logging.getLogger(__name__)
 
-_IMMEDIATE_LIVE_RO_RE = re.compile(r"^(?P<wavelength>\d+)_3\.5_2d_imm_(?P<slot>f[1-9]|3dir)$")
+_IMMEDIATE_LIVE_RO_RE = re.compile(r"^(?P<wavelength>\d+)_(?P<radius>\d+(?:\.\d+)?)_2d_imm_(?P<slot>f[1-9]|3dir)$")
+WHITE_TEST_PATTERN = "white_test_pattern"
+
+
+class NoMatchingFormalRunningOrder(HardwareError):
+    """The SLM repertoire is valid but has no formal RO for the requested settings."""
 
 
 def _parse_immediate_live_ro_name(name: str) -> dict[str, Any] | None:
     match = _IMMEDIATE_LIVE_RO_RE.match(str(name))
     if not match:
+        return None
+    try:
+        normalize_mask_radius_mm(match.group("radius"))
+    except ValueError:
         return None
     return {"wavelength_nm": int(match.group("wavelength")), "slot": match.group("slot")}
 
@@ -146,6 +165,10 @@ def _acquisition_summary_payload(batch: Any) -> dict[str, Any]:
         "stack_dtype": str(dtype),
         "metadata": position_summary(metadata),
     }
+
+
+def _position_report_directory(base: str | Path, task_id: str) -> Path:
+    return Path(base) / "z_position_records" / f"{datetime.now():%Y%m%d_%H%M%S_%f}_{task_id}"
 
 
 def _finalize_series_writer(
@@ -235,6 +258,10 @@ class SimAcquisitionWorker(QObject):
     signal_z_scan_complete = pyqtSignal(float, object)
     signal_z_stack_progress = pyqtSignal(dict)
     signal_z_stack_result_ready = pyqtSignal(object)
+    signal_widefield_result_ready = pyqtSignal(dict)
+    # 关闭握手信号：只在后台清理真正完成后发出；GUI 不需要同步 join 原生调用。
+    signal_shutdown_finished = pyqtSignal()
+    signal_shutdown_timeout = pyqtSignal()
 
     @pyqtSlot(object)
     def slot_start(self, payload: dict[str, Any]) -> None:
@@ -247,6 +274,10 @@ class SimAcquisitionWorker(QObject):
             - initialize_hardware / apply_daq_config / apply_camera_config /
               prepare_running_order / prepare_only：开关，控制本次跑哪些阶段。
         """
+        mode = payload.get("acquisition_mode")
+        if mode in {"widefield", "widefield_cleanup"}:
+            self._run_widefield(payload, cleanup_only=mode == "widefield_cleanup")
+            return
         # 1) 拆解 payload，命中类型注解便于 IDE 检查（运行时不强校验）。
         task: SimTaskConfig = payload["task"]
         task_id: str = payload["task_id"]
@@ -279,6 +310,7 @@ class SimAcquisitionWorker(QObject):
         formal_restore_pending = False
         formal_ro_index: int | None = None
         formal_ro_name = ""
+        slm_preflight_passed = False
 
         def emit_status(status: str, data: dict[str, Any]) -> None:
             self.signal_status_changed.emit(status, data)
@@ -301,20 +333,9 @@ class SimAcquisitionWorker(QObject):
             nonlocal position_report
             if position_writer is None:
                 return None
-            if position_report is None:
-                position_report = position_writer.finalize({"status": outcome, "error": message, **details})
-            if not position_report.get("writer_finished", False):
-                emit_status("z_position_report_finalizing", {
-                    "task_id": task_id, "message": "Waiting for the position report writer to finish.",
-                })
-                # Remain in the acquisition worker: a timeout is not permission
-                # to release the task or let GUI shutdown outlive its writer.
-                while not position_writer.wait_for_terminal(timeout_s=0.25):
-                    pass
-                position_report = position_writer.report()
-            emit_status(
-                "z_position_report_saved" if position_report["save_status"] == "saved" else "z_position_report_failed",
-                {"task_id": task_id, **position_report},
+            position_report = self._finish_position_report(
+                position_writer, {"status": outcome, "error": message, **details},
+                task_id=task_id, report=position_report,
             )
             if position_report["save_status"] != "saved":
                 raise ZPositionSaveError("; ".join(position_report.get("errors", [])) or "Position report incomplete")
@@ -364,12 +385,14 @@ class SimAcquisitionWorker(QObject):
                     "missing running_order_index."
                 )
             try:
-                slm.select_running_order(int(formal_ro_index))
+                result = slm.select_running_order(int(formal_ro_index))
+                verify_running_order_selection(result, formal_ro_index, formal_ro_name)
             except Exception as exc:
                 message = (
                     "Failed to restore formal SIM running order "
                     f"{formal_ro_name!r} (index {int(formal_ro_index)}): {exc}"
                 )
+                emit_status("slm_repertoire_invalid", {"message": message})
                 emit_status(
                     "running_order_restore_warning",
                     {"task_id": task_id, "message": message},
@@ -541,12 +564,21 @@ class SimAcquisitionWorker(QObject):
             return merged, terminal_error
 
         try:
+            expected_profile = payload.get("slm_repertoire_profile")
+            try:
+                validate_slm_repertoire(slm, expected_profile)
+                if task.mask_radius_mm != expected_profile.mask_radius_mm:
+                    raise HardwareError("Task radius differs from identified SLM patterns. Click Refresh.")
+            except Exception as exc:
+                emit_status("slm_repertoire_invalid", {"message": str(exc)})
+                raise
+            slm_preflight_passed = True
             if z_scan_enabled and not payload.get("prepare_only"):
                 base = payload.get("position_output_directory")
                 if base is None:
                     image_path = payload.get("raw_output_path") or payload.get("z_stack_output_path") or payload.get("focus_output_path")
                     base = Path(image_path).parent if image_path else Path(__file__).resolve().parents[1] / "data"
-                report_dir = Path(base) / "z_position_records" / f"{datetime.now():%Y%m%d_%H%M%S_%f}_{task_id}"
+                report_dir = _position_report_directory(base, task_id)
                 factory = payload.get("position_writer_factory") or ZPositionAsyncWriter
                 position_writer = factory(report_dir, {
                     "task_id": task_id, "acquisition_mode": acquisition_mode,
@@ -607,7 +639,7 @@ class SimAcquisitionWorker(QObject):
                 )
             # 5) 可选阶段 4：自动选择匹配波长 + 曝光的 Running Order。
             if payload.get("prepare_running_order") or z_scan_enabled:
-                running_orders = slm.list_running_orders()
+                running_orders = list(expected_profile.running_orders)
                 ro_index, ro_name, warnings = find_best_running_order(
                     running_orders,
                     wavelength_nm=int(task.laser_wavelength_nm),
@@ -615,13 +647,18 @@ class SimAcquisitionWorker(QObject):
                     # 排除找样品 immediate RO（索引集合随 payload 从 controller 带入），
                     # 否则正式 9 帧采集可能误选 ACT_IMMEDIATE RO。
                     exclude_indices=set(payload.get("immediate_ro_indices") or ()),
+                    mask_radius_mm=task.mask_radius_mm,
                 )
                 if ro_index is None:
                     # 没匹配到 RO → 抛错让 GUI 提示用户检查 SLM 烧录内容。
                     raise HardwareError("; ".join(warnings) or "No matching SLM running order found.")
-                result = slm.select_running_order(ro_index)
                 # 5a) 规整成统一 PatternPreparationResult，下游 acquisition_core 才能消费。
-                pattern_result = _coerce_running_order_pattern_result(result, ro_index, ro_name)
+                try:
+                    result = slm.select_running_order(ro_index)
+                    pattern_result = _coerce_running_order_pattern_result(result, ro_index, ro_name)
+                except Exception as exc:
+                    emit_status("slm_repertoire_invalid", {"message": str(exc)})
+                    raise
                 task.running_order_name = ro_name
                 task.pattern_files = list(pattern_result.pattern_files)
                 emit_status(
@@ -749,11 +786,12 @@ class SimAcquisitionWorker(QObject):
                     info = stage.connect()
                     emit_status("z_stage_connected", dict(info or {}))
                 z_scan_plan = preflight_z_scan_plan(stage, z_scan_config)
-                running_orders = slm.list_running_orders()
+                running_orders = list(expected_profile.running_orders)
                 z_ro_index, z_ro_name, z_warnings = find_z_scan_running_order(
                     running_orders,
                     wavelength_nm=int(task.laser_wavelength_nm),
                     exposure_preset_ms=int(z_scan_config.exposure_preset_ms),
+                    mask_radius_mm=task.mask_radius_mm,
                 )
                 if z_ro_index is None:
                     raise HardwareError("; ".join(z_warnings) or "No matching z-scan running order found.")
@@ -768,8 +806,12 @@ class SimAcquisitionWorker(QObject):
                 # The select call may fail after partially changing hardware state,
                 # so establish the restore obligation before invoking the adapter.
                 formal_restore_pending = True
-                z_result = slm.select_running_order(z_ro_index)
-                z_scan_pattern_result = _coerce_running_order_pattern_result(z_result, z_ro_index, z_ro_name)
+                try:
+                    z_result = slm.select_running_order(z_ro_index)
+                    z_scan_pattern_result = _coerce_running_order_pattern_result(z_result, z_ro_index, z_ro_name)
+                except Exception as exc:
+                    emit_status("slm_repertoire_invalid", {"message": str(exc)})
+                    raise
                 emit_status(
                     "z_scan_running_order_selected",
                     _running_order_payload(z_result, z_scan_pattern_result, z_ro_index, z_ro_name, z_warnings),
@@ -850,6 +892,9 @@ class SimAcquisitionWorker(QObject):
                 position_record_sink=position_writer,
                 z_scan_plan=z_scan_plan,
             )
+            objective_id = payload.get("objective_id")
+            if objective_id is not None:
+                batch.metadata["objective_id"] = objective_id
             restore_formal_running_order()
             finalize_focus_diagnostics("complete")
             try:
@@ -913,7 +958,7 @@ class SimAcquisitionWorker(QObject):
                     finalize_position_records("failed", "Acquisition ended before normal report finalization")
                 except Exception:
                     logger.warning("Position report finalization failed.", exc_info=True)
-            if is_z_stack:
+            if is_z_stack and slm_preflight_passed:
                 try:
                     camera.disarm()
                 except Exception:
@@ -922,6 +967,157 @@ class SimAcquisitionWorker(QObject):
                     daq.set_all_low(daq_config.device_name)
                 except Exception:
                     logger.warning("Failed to set DAQ low during Z-stack worker cleanup.", exc_info=True)
+
+
+    def _finish_position_report(
+        self,
+        writer: ZPositionAsyncWriter,
+        result: dict[str, Any],
+        *,
+        task_id: str,
+        report: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if report is None:
+            report = writer.finalize(result)
+        if not report.get("writer_finished", False):
+            self.signal_status_changed.emit("z_position_report_finalizing", {
+                "task_id": task_id, "message": "Waiting for the position report writer to finish.",
+            })
+            # Keep the acquisition worker active until the report writer exits.
+            while not writer.wait_for_terminal(timeout_s=0.25):
+                pass
+            report = writer.report()
+        self.signal_status_changed.emit(
+            "z_position_report_saved" if report["save_status"] == "saved" else "z_position_report_failed",
+            {"task_id": task_id, **report},
+        )
+        return report
+
+    def _run_widefield(self, payload: dict[str, Any], *, cleanup_only: bool) -> None:
+        task_id = payload["task_id"]
+        cleanup: WidefieldCleanup = payload["cleanup"]
+        if cleanup_only:
+            message = ""
+            try:
+                cleanup.retry()
+            except Exception as exc:
+                message = str(exc)
+            self.signal_widefield_result_ready.emit({
+                "task_id": task_id, "cleanup_only": True, "message": message,
+            })
+            return
+
+        task: SimTaskConfig = payload["task"]
+        camera = payload["camera_adapter"]
+        slm = payload["slm_adapter"]
+        daq_config = payload["daq_config"]
+        stage = payload["stage_adapter"]
+        z_config = payload["z_scan_config"]
+        stop_event = payload["stop_event"]
+        output_path = Path(payload["output_path"])
+        writer = payload["series_writer"]
+        writer_started = False
+        position_writer: ZPositionAsyncWriter | None = None
+        total_layers = z_config.num_steps + 1 if z_config.enabled else 1
+        result = ZStackAcquisitionResult(
+            task_id=task_id, requested_z_um=(), measured_z_um=(), completed_layers=0,
+            total_layers=total_layers, layer_shape=None, status="failed",
+        )
+        try:
+            _raise_if_cancelled(stop_event)
+            if not camera.is_connected() or not slm.is_connected():
+                raise HardwareError("宽场采集需要连接 SIM 相机和 SLM。")
+            z_plan = None
+            if z_config.enabled:
+                if stage is None:
+                    raise HardwareError("宽场层扫需要 ZDrive。")
+                report_dir = _position_report_directory(output_path.parent, task_id)
+                position_writer = ZPositionAsyncWriter(report_dir, {
+                    "task_id": task_id,
+                    "acquisition_mode": "widefield",
+                    "z_scan_config": asdict(z_config),
+                    "z_stack_output_path": str(output_path),
+                })
+                position_writer.start()
+                self.signal_status_changed.emit(
+                    "z_position_report_ready", {"task_id": task_id, "output_directory": str(report_dir)},
+                )
+                _raise_if_cancelled(stop_event)
+                if not stage.is_connected:
+                    self.signal_status_changed.emit("z_stage_connected", dict(stage.connect() or {}))
+                _raise_if_cancelled(stop_event)
+                z_plan = preflight_z_scan_plan(stage, z_config)
+            _raise_if_cancelled(stop_event)
+            cleanup.prepare_camera()
+            applied = camera.apply_config(task.camera) or {}
+            _apply_camera_result_to_config(task.camera, applied)
+            self.signal_status_changed.emit("camera_config_applied", {
+                **applied, "camera_config": dict(task.camera.__dict__),
+            })
+            _raise_if_cancelled(stop_event)
+            writer.begin_job(SeriesWriteJob(
+                job_id=task_id, kind="widefield", output_path=output_path,
+                total_layers=total_layers,
+                frame_shape=(task.camera.roi_height, task.camera.roi_width),
+                wavelength_nm=task.laser_wavelength_nm, exposure_us=task.camera.exposure_us,
+                running_order="Test Pattern",
+            ))
+            writer_started = True
+            result = run_widefield_acquisition(
+                task=task, daq_config=daq_config, camera=camera, slm=slm,
+                daq=payload["daq_adapter"], cleanup=cleanup, layer_sink=writer,
+                waveform_builder=payload["waveform_builder"], task_id=task_id,
+                stop_event=stop_event, stage_adapter=stage, z_scan_config=z_config,
+                z_scan_plan=z_plan, position_record_sink=position_writer, on_status=self.signal_status_changed.emit,
+            )
+        except (ZStackAcquisitionCancelled, ZStackAcquisitionFailed) as exc:
+            result = exc.partial_result
+        except AcquisitionCancelled as exc:
+            result = replace(result, status="cancelled", message=str(exc))
+        except Exception as exc:
+            logger.warning("Widefield acquisition failed for %s", task_id, exc_info=True)
+            result = replace(result, status="failed", message=str(exc))
+
+        if writer_started:
+            try:
+                saved = _finalize_series_writer(writer, result.status, message=result.message)
+                committed = saved.completed_layers
+                status = saved.outcome
+                message = saved.message or result.message
+                if saved.spool_path is not None and status == "failed":
+                    message = f"{message}\n已保留的临时图像目录：{saved.spool_path}".strip()
+                if result.status == "complete" and (status != "complete" or committed != total_layers):
+                    status = "failed"
+                    message = message or "宽场 TIFF 未保存所有采集层。"
+                result = replace(
+                    result, status=status, message=message, completed_layers=committed,
+                    measured_z_um=result.measured_z_um[:committed],
+                    output_paths=tuple(str(path) for path in saved.output_paths),
+                )
+            except Exception as exc:
+                logger.warning("Widefield TIFF finalization failed for %s", task_id, exc_info=True)
+                result = replace(result, status="failed", message=(
+                    f"{result.message}\n宽场 TIFF 保存失败：{exc}".strip()
+                ))
+        if position_writer is not None:
+            try:
+                report = self._finish_position_report(
+                    position_writer, {
+                        "status": result.status,
+                        "error": result.message,
+                        "return_outcome": result.return_outcome.as_dict(),
+                        "actual_image_outputs": list(result.output_paths),
+                    },
+                    task_id=task_id,
+                )
+                if report["save_status"] != "saved":
+                    raise ZPositionSaveError("; ".join(report["errors"]) or "Position report incomplete")
+            except Exception as exc:
+                logger.warning("Widefield position report finalization failed for %s", task_id, exc_info=True)
+                result = replace(result, status="failed", message=(
+                    f"{result.message}\nZ 位置报告保存失败：{exc}".strip()
+                ))
+        self.signal_widefield_result_ready.emit({"task_id": task_id, "result": result})
 
 
 def _raise_if_cancelled(stop_event: Any | None) -> None:
@@ -978,6 +1174,7 @@ def _coerce_running_order_pattern_result(
         ``PatternPreparationResult``，也可能只返回元数据字典；本函数把后者补全
         为标准 PatternPreparationResult，下游 acquisition_core 才能直接消费。
     """
+    verify_running_order_selection(result, ro_index, ro_name)
     # 1) 如果 adapter 已直接返回 PatternPreparationResult，直接转交。
     pattern_result = result.get("pattern_result")
     if isinstance(pattern_result, PatternPreparationResult):
@@ -1039,6 +1236,10 @@ class SimAcquisitionController(QObject):
     signal_z_scan_complete = pyqtSignal(float, object)
     signal_z_stack_progress = pyqtSignal(dict)
     signal_z_stack_result_ready = pyqtSignal(object)
+    signal_widefield_result_ready = pyqtSignal(dict)
+    # 关闭握手在 controller 的后台 reaper 完成 adapter / writer 收尾后发出。
+    signal_shutdown_finished = pyqtSignal()
+    signal_shutdown_timeout = pyqtSignal()
     # 跨线程信号：把 payload 投递给 worker 的 ``slot_start``。
     signal_start_worker = pyqtSignal(object)
 
@@ -1059,6 +1260,7 @@ class SimAcquisitionController(QObject):
         # 机器红光身份必须来自 AppConfig，不能由 task 波长反推；启动任务时
         # 原样写入 validation AppConfig，让统一配置校验负责拒绝 638/647 机器身份冲突。
         self.red_laser_nm = int(red_laser_nm)
+        self.repertoire_profile: SlmRepertoireProfile | None = None
         # 3) 单实例波形 builder，避免每次采集都重建。
         self.waveform_builder = NIDaqWaveformBuilder()
         # 4) 创建 3 个 adapter（真实 or 仿真，由 backend.simulation_mode 决定）。
@@ -1079,8 +1281,13 @@ class SimAcquisitionController(QObject):
         # 7) shutdown 与 stop_event 簿记：``_active_stop_events`` 按 task_id 索引，
         #    ``_current_stop_event`` 是最近一次启动的 event 引用。
         self._shutdown_requested = False
+        self._shutdown_started = False
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_finished = threading.Event()
+        self._shutdown_reaper: threading.Thread | None = None
         self._active_stop_events: dict[str, threading.Event] = {}
         self._current_stop_event: threading.Event | None = None
+        self._widefield_cleanup: WidefieldCleanup | None = None
         self._series_writer = z_stack_writer
         self._series_writer_factory = z_stack_writer_factory or ZStackAsyncWriter
         self._position_writer_factory = position_writer_factory or ZPositionAsyncWriter
@@ -1095,6 +1302,7 @@ class SimAcquisitionController(QObject):
         self._immediate_live_ro_indices: set[int] = set()
         self._immediate_live_active = False
         self._immediate_live_line: tuple[str, int] | None = None
+        self._white_test_pattern_needs_disable = False
 
         # 8) 创建独立 QThread + worker，绑定一组信号路由，再启动线程。
         self._thread = QThread(self)
@@ -1116,6 +1324,7 @@ class SimAcquisitionController(QObject):
         self._worker.signal_acquisition_failed.connect(self._clear_stop_event_for_task)
         self._worker.signal_acquisition_cancelled.connect(self._clear_stop_event_for_task)
         self._worker.signal_z_stack_result_ready.connect(self._clear_stop_event_for_z_stack_result)
+        self._worker.signal_widefield_result_ready.connect(self._handle_widefield_result)
         # 8b) ``signal_start_worker`` 触发 worker.slot_start；跨线程投递。
         self.signal_start_worker.connect(self._worker.slot_start)
         self._thread.start()
@@ -1128,7 +1337,16 @@ class SimAcquisitionController(QObject):
             camera_config = payload_copy.get("camera_config")
             if isinstance(camera_config, dict):
                 self._latest_camera_timing = payload_copy
+        elif status == "slm_repertoire_invalid":
+            self._clear_slm_repertoire()
         self.signal_status_changed.emit(str(status), payload_copy)
+
+    @pyqtSlot(dict)
+    def _handle_widefield_result(self, payload: dict[str, Any]) -> None:
+        if not self.widefield_cleanup_pending:
+            self._widefield_cleanup = None
+        self._clear_stop_event_for_task(payload["task_id"])
+        self.signal_widefield_result_ready.emit(payload)
 
     @staticmethod
     def _create_adapters(backend: BackendConfig):
@@ -1146,63 +1364,102 @@ class SimAcquisitionController(QObject):
             self._series_writer = self._series_writer_factory()
         return self._series_writer
 
-    def shutdown(self) -> None:
-        """停止后台 worker、按 Qt 生命周期顺序断开相机、SLM 与 DAQ。"""
-        # 1) 标记 shutdown，使其它槽函数知道不要再启动新任务。
+    def shutdown(self, *, wait: bool = True, timeout_ms: int = 2000) -> bool:
+        """异步停止采集并在后台按生命周期顺序断开硬件。
+
+        ``wait`` 只供旧的同步调用方/测试使用，并且有明确上限；GUI 应传
+        ``wait=False``。原生 SDK 调用可能永不返回时，后台 reaper 会保留所有
+        adapter/thread 引用，绝不会从另一个线程强行断开正在使用的句柄。
+        """
+        if self.widefield_cleanup_pending and not self.is_busy and not self._shutdown_requested:
+            return False
         self._shutdown_requested = True
-        # 2) 取消所有活跃 stop_event；忽略异常，确保后续清理动作不被中断。
         try:
             self.stop()
         except Exception:
             logger.warning("Failed to request stop during controller shutdown.", exc_info=True)
-        # 3) 退出 QThread。``wait(2000)`` 给 worker 2 秒优雅退出窗口。
-        self._thread.quit()
-        if not self._thread.wait(2000):
-            # 取舍（审查报告 #21）：worker 在 2 秒内未退出（可能卡在某个硬件调用）时，
-            # 这里只广播 shutdown_timeout 并提前返回，**不**强行断开 camera/SLM/stage——
-            # 卡住的 worker 很可能仍持有同一硬件句柄，并发断开会与之竞争、可能损坏
-            # R11 WinUSB / DCAM 会话或句柄状态；句柄交由进程退出兜底回收。真机复现
-            # shutdown 超时、确认卡住时句柄状态后，再评估是否改为 best-effort 断开。
-            self.signal_status_changed.emit("shutdown_timeout", {})
-            return
-        # 4) Worker 已退出后才可有界关闭共享 writer，避免与仍在 submit 的 worker 竞争。
-        if self._series_writer is not None:
-            try:
-                self._series_writer.shutdown(timeout=2.0)
-            except SeriesWriteTimeout as timeout_error:
+        with self._shutdown_lock:
+            if not self._shutdown_started:
+                self._shutdown_started = True
+                self._thread.quit()
+                self._shutdown_reaper = threading.Thread(
+                    target=self._finish_shutdown,
+                    name="sim-controller-shutdown",
+                    daemon=True,
+                )
+                self._shutdown_reaper.start()
+        if wait:
+            completed = self._shutdown_finished.wait(max(0.0, float(timeout_ms) / 1000.0))
+            if not completed:
+                self.signal_status_changed.emit("shutdown_timeout", {})
+                self.signal_shutdown_timeout.emit()
+            return completed
+        return self._shutdown_finished.is_set()
+
+    def _finish_shutdown(self) -> None:
+        """后台清理器：等待采集线程结束，再关闭 writer 和硬件 adapter。"""
+        cleanup_failed = False
+        try:
+            # 无 timeout 的 wait 发生在 daemon reaper，不会冻结 GUI；若 SDK 永不返回，
+            # 此线程及其引用会一直保留，避免并发释放硬件资源。
+            self._thread.wait()
+            cleanup = self._widefield_cleanup
+            if cleanup is not None and cleanup.pending:
                 try:
-                    self._series_writer.wait_for_terminal(timeout=2.0)
+                    cleanup.retry()
                 except Exception:
-                    logger.warning(
-                        "Series writer shutdown timed out and terminal recovery failed: %s",
-                        timeout_error,
-                        exc_info=True,
-                    )
-            except RuntimeError:
-                # A finalize command may already be pending after its caller timed out.
+                    cleanup_failed = True
+                    logger.error("Keeping SIM hardware connected after widefield cleanup failed.", exc_info=True)
+                    return
+            if self._series_writer is not None:
                 try:
-                    self._series_writer.wait_for_terminal(timeout=2.0)
                     self._series_writer.shutdown(timeout=2.0)
+                except SeriesWriteTimeout as timeout_error:
+                    try:
+                        self._series_writer.wait_for_terminal(timeout=2.0)
+                    except Exception:
+                        logger.warning(
+                            "Series writer shutdown timed out and terminal recovery failed: %s",
+                            timeout_error,
+                            exc_info=True,
+                        )
+                except RuntimeError:
+                    try:
+                        self._series_writer.wait_for_terminal(timeout=2.0)
+                        self._series_writer.shutdown(timeout=2.0)
+                    except Exception:
+                        logger.warning("Failed to close series writer during shutdown.", exc_info=True)
                 except Exception:
                     logger.warning("Failed to close series writer during shutdown.", exc_info=True)
+            slm_safe_to_disconnect = True
+            try:
+                self.stop_immediate_live()
             except Exception:
-                logger.warning("Failed to close series writer during shutdown.", exc_info=True)
-        # 5) 主动断相机和 SLM；DAQ 没有显式 disconnect 接口。
-        try:
-            self.camera_adapter.disconnect()
-        except Exception:
-            logger.warning("Failed to disconnect camera during controller shutdown.", exc_info=True)
-        try:
-            self.slm_adapter.disconnect()
-        except Exception:
-            logger.warning("Failed to disconnect SLM during controller shutdown.", exc_info=True)
-        try:
-            self.stage_adapter.disconnect()
-        except Exception:
-            logger.warning("Failed to disconnect stage during controller shutdown.", exc_info=True)
+                slm_safe_to_disconnect = False
+                logger.warning("Keeping SLM connected after illumination cleanup failed.", exc_info=True)
+            for name, adapter in (
+                ("camera", self.camera_adapter),
+                ("SLM", self.slm_adapter),
+                ("stage", self.stage_adapter),
+            ):
+                if name == "SLM" and not slm_safe_to_disconnect:
+                    continue
+                try:
+                    adapter.disconnect()
+                except Exception:
+                    logger.warning("Failed to disconnect %s during controller shutdown.", name, exc_info=True)
+        finally:
+            if cleanup_failed:
+                with self._shutdown_lock:
+                    self._shutdown_started = False
+                self.signal_shutdown_timeout.emit()
+            else:
+                self._shutdown_finished.set()
+                self.signal_shutdown_finished.emit()
 
     def initialize_hardware(self) -> None:
         """同步初始化相机和 SLM，并广播状态。注：真实硬件可能阻塞数秒。"""
+        self._require_widefield_released()
         self.signal_status_changed.emit("hardware_initializing", {})
         self.camera_adapter.initialize()
         self.slm_adapter.initialize()
@@ -1219,6 +1476,7 @@ class SimAcquisitionController(QObject):
 
     def connect_camera(self, device_index: int | None = None, device_label: str = "") -> dict[str, Any]:
         """连接相机并在成功后广播 ``camera_connected`` 状态。"""
+        self._require_widefield_released()
         self._latest_camera_timing = {}
         info = self.camera_adapter.connect(device_index=device_index, device_label=device_label)
         self.signal_status_changed.emit("camera_connected", info)
@@ -1226,6 +1484,7 @@ class SimAcquisitionController(QObject):
 
     def disconnect_camera(self) -> None:
         """断开相机并广播 ``camera_disconnected`` 状态，GUI 据此切换按钮可用性。"""
+        self._require_widefield_released()
         try:
             self.camera_adapter.disconnect()
         finally:
@@ -1261,6 +1520,7 @@ class SimAcquisitionController(QObject):
         副作用：
             ``validate_daq_line_config`` 失败时直接抛 ValueError，GUI 应当捕获并提示用户。
         """
+        self._require_widefield_released()
         validate_daq_line_config(config)
         self.daq_config = config
         self.signal_status_changed.emit("daq_config_applied", {"device_name": config.device_name})
@@ -1272,6 +1532,7 @@ class SimAcquisitionController(QObject):
             - 调 ``camera.apply_config`` 触发 DCAM 写属性，可能阻塞数十 ms。
             - 把 adapter 回报的 timing 缓存到 ``_latest_camera_timing``，供下次启动 worker 计算有效帧间隔。
         """
+        self._require_widefield_released()
         # 1) 触发模式限制：项目目前只支持 external_level。
         if config.trigger_mode != "external_level":
             raise HardwareError("Only external_level trigger mode is supported.")
@@ -1301,23 +1562,22 @@ class SimAcquisitionController(QObject):
 
     def connect_slm(self, device_path: str | None = None) -> dict[str, Any]:
         """连接 SLM；成功后广播 ``slm_connected`` 状态。"""
+        self._require_widefield_released()
+        if self.is_busy or self.is_immediate_live_engaged:
+            raise HardwareError("Stop acquisition and immediate live before connecting SLM.")
+        self._clear_slm_repertoire()
         info = self.slm_adapter.connect(device_path=device_path)
         self.signal_status_changed.emit("slm_connected", info)
+        profile = self.refresh_slm_repertoire()
+        info = {**info, "repertoire_name": profile.repertoire_name,
+                "mask_radius_mm": profile.mask_radius_mm, "radius_source": profile.source}
         return info
 
     def disconnect_slm(self) -> None:
         """断开 SLM；GUI 据此切按钮颜色 + 阻止后续 RO 选择。"""
-        # 先关找样品激光（no-op 安全），再清缓存的 immediate 扫描结果——否则陈旧 immediate
-        # index 会继续喂给正式选择的 exclude_indices（即便 GUI 也会清，这里保证 controller 自洽）。
-        # 关光失败（DAQ 拉低异常）不应阻断 SLM 断开（激光线在 DAQ 侧，断 SLM 不影响它）；
-        # 记录后继续，stop_immediate_live 内部已保留状态供后续入口重试拉低。
-        try:
-            self.stop_immediate_live()
-        except Exception as stop_error:  # noqa: BLE001
-            logger.warning("stop_immediate_live failed during SLM disconnect (laser may still be ON): %s", stop_error)
-        self._immediate_ro_scan = []
-        self._immediate_ro_indices = set()
-        self._immediate_live_ro_indices = set()
+        self._require_widefield_released()
+        self.stop_immediate_live()
+        self._clear_slm_repertoire()
         self.slm_adapter.disconnect()
         self.signal_status_changed.emit("slm_disconnected", {})
 
@@ -1326,11 +1586,13 @@ class SimAcquisitionController(QObject):
 
     def connect_stage(self) -> dict[str, Any]:
         """Connect the Nikon Ti2 ZDrive adapter and broadcast the current position."""
+        self._require_widefield_released()
         info = self.stage_adapter.connect()
         self.signal_status_changed.emit("z_stage_connected", dict(info or {}))
         return info
 
     def disconnect_stage(self) -> None:
+        self._require_widefield_released()
         self.stage_adapter.disconnect()
         self.signal_status_changed.emit("z_stage_disconnected", {})
 
@@ -1338,6 +1600,7 @@ class SimAcquisitionController(QObject):
         return float(self.stage_adapter.get_position_um())
 
     def move_stage_to_um(self, target_um: float) -> None:
+        self._require_widefield_released()
         self.stage_adapter.move_z_um(float(target_um))
         self.signal_status_changed.emit("z_stage_moved", {"z_um": float(target_um)})
 
@@ -1355,6 +1618,57 @@ class SimAcquisitionController(QObject):
         )
         return self.pattern_result
 
+    @property
+    def mask_radius_mm(self) -> float | None:
+        profile = self.repertoire_profile
+        return profile.mask_radius_mm if profile is not None else None
+
+    def _clear_slm_repertoire(self) -> None:
+        self.repertoire_profile = None
+        self.pattern_result = PatternPreparationResult()
+        self._immediate_ro_scan = []
+        self._immediate_ro_indices = set()
+        self._immediate_live_ro_indices = set()
+
+    def invalidate_slm_repertoire(self, message: str = "") -> None:
+        if self.is_immediate_live_engaged:
+            try:
+                self.stop_immediate_live()
+            except Exception:
+                logger.warning("Failed to stop immediate illumination after SLM patterns became invalid.", exc_info=True)
+        self._clear_slm_repertoire()
+        self.signal_status_changed.emit("slm_repertoire_invalid", {"message": message})
+
+    def refresh_slm_repertoire(self) -> SlmRepertoireProfile:
+        """Identify current board patterns while idle, clearing stale selections first."""
+        if self.is_busy or self.is_immediate_live_engaged:
+            raise HardwareError("Stop acquisition and immediate live before refreshing SLM patterns.")
+        self._clear_slm_repertoire()
+        try:
+            profile = read_slm_repertoire(self.slm_adapter)
+        except Exception as exc:
+            self.invalidate_slm_repertoire(str(exc))
+            raise HardwareError(f"SLM patterns could not be identified. Click Refresh. {exc}") from exc
+        self.repertoire_profile = profile
+        self.signal_status_changed.emit("slm_repertoire_ready", {
+            "repertoire_name": profile.repertoire_name,
+            "mask_radius_mm": profile.mask_radius_mm, "source": profile.source,
+        })
+        return profile
+
+    def require_slm_repertoire(self) -> SlmRepertoireProfile:
+        """Return the identified runtime snapshot without issuing SDK commands."""
+        if not self.slm_adapter.is_connected() or self.repertoire_profile is None:
+            raise HardwareError("SLM patterns have not been identified. Connect SLM or click Refresh.")
+        return self.repertoire_profile
+
+    def validate_slm_repertoire(self) -> SlmRepertoireProfile:
+        try:
+            return validate_slm_repertoire(self.slm_adapter, self.require_slm_repertoire())
+        except Exception as exc:
+            self.invalidate_slm_repertoire(str(exc))
+            raise HardwareError(f"SLM patterns require Refresh. {exc}") from exc
+
     def select_running_order_for_task(self, wavelength_nm: int, exposure_us: int) -> dict[str, Any]:
         """按任务波长 + 曝光自动选择预烧录 Running Order 并写入 controller。
 
@@ -1362,19 +1676,28 @@ class SimAcquisitionController(QObject):
             ``HardwareError``：没匹配到 RO 或 SLM 未连接时；GUI 据此弹错误对话框。
         """
         # 1) 枚举 SLM 上烧录的 RO 列表 → 调命名解析器找出最佳匹配；显式排除找样品 immediate RO。
-        running_orders = self.slm_adapter.list_running_orders()
+        if self.is_busy or self.is_immediate_live_engaged:
+            raise HardwareError("Stop acquisition and immediate live before selecting a formal Running Order.")
+        profile = self.validate_slm_repertoire()
+        self.pattern_result = PatternPreparationResult()
+        running_orders = list(profile.running_orders)
         ro_index, ro_name, warnings = find_best_running_order(
             running_orders,
             wavelength_nm=int(wavelength_nm),
             exposure_us=int(exposure_us),
             exclude_indices=set(self._immediate_ro_indices),
+            mask_radius_mm=self.mask_radius_mm,
         )
         if ro_index is None:
-            raise HardwareError("; ".join(warnings) or "No matching SLM running order found.")
+            raise NoMatchingFormalRunningOrder("; ".join(warnings) or "No matching SLM running order found.")
         # 2) 把选中的 RO 写到 SLM；返回值可能包含 PatternPreparationResult 或仅元数据。
-        result = self.slm_adapter.select_running_order(ro_index)
         # 3) 规整成统一 PatternPreparationResult；下游 acquisition_core 才能消费。
-        pattern_result = _coerce_running_order_pattern_result(result, ro_index, ro_name)
+        try:
+            result = self.slm_adapter.select_running_order(ro_index)
+            pattern_result = _coerce_running_order_pattern_result(result, ro_index, ro_name)
+        except Exception as exc:
+            self.invalidate_slm_repertoire(str(exc))
+            raise
         self.pattern_result = pattern_result
         # 4) 打包 GUI 显示用 payload 并广播。
         payload = _running_order_payload(result, self.pattern_result, ro_index, ro_name, warnings)
@@ -1392,7 +1715,17 @@ class SimAcquisitionController(QObject):
         只在后台连接 worker 里调用（逐个 select 读 activation type，有 USB 往返）。
         缓存供 GUI 线程纯读（``list_immediate_running_orders``）与正式选择排除使用。
         """
-        scan = list(self.slm_adapter.list_running_orders_with_activation())
+        if self.is_busy or self.is_immediate_live_engaged:
+            raise HardwareError("Stop acquisition and immediate live before scanning SLM patterns.")
+        self.validate_slm_repertoire()
+        try:
+            scan = list(self.slm_adapter.list_running_orders_with_activation())
+            profile = self.validate_slm_repertoire()
+            if tuple((int(item["index"]), str(item["name"])) for item in scan) != profile.running_orders:
+                raise HardwareError("SLM patterns changed during activation scan. Click Refresh.")
+        except Exception as exc:
+            self.invalidate_slm_repertoire(str(exc))
+            raise
         self._immediate_ro_scan = scan
         self._immediate_ro_indices = {
             int(item["index"]) for item in scan if item.get("is_immediate")
@@ -1401,14 +1734,14 @@ class SimAcquisitionController(QObject):
             int(item["index"])
             for item in scan
             if item.get("is_immediate")
-            and _parse_immediate_live_ro_name(str(item.get("name", ""))) is not None
+            and self._preview_ro_item_from_scan(item) is not None
         }
         return self._immediate_running_orders_from_cache()
 
     def _preview_ro_item_from_scan(self, item: dict[str, Any]) -> dict[str, Any] | None:
         name = str(item.get("name", ""))
         parsed = _parse_immediate_live_ro_name(name)
-        if parsed is None:
+        if parsed is None or mask_radius_from_running_order_name(name) != self.mask_radius_mm:
             return None
         enriched = dict(item)
         enriched["parsed_wavelength_nm"] = int(parsed["wavelength_nm"])
@@ -1475,16 +1808,71 @@ class SimAcquisitionController(QObject):
 
     @property
     def is_immediate_live_engaged(self) -> bool:
-        """controller 是否仍可能持有"已写高/已 arming"的找样品激光线（fail-safe 权威判定）。
+        """Whether illumination or an SLM override still owns the hardware."""
+        return bool(
+            self._immediate_live_active
+            or self._immediate_live_line is not None
+            or self._white_test_pattern_needs_disable
+        )
 
-        = 激活态 ``OR`` 仍记着 arming line。后者覆盖"激活失败但清理拉低也失败、保留 line 待
-        重试"的情形：此时 ``_immediate_live_active`` 仍为 False，但激光线可能已写高且未拉低。
-        正式采集互锁必须据本判定 fail-safe 拦截（GUI active 标志不足以反映该残留态）。
-        等价于 ``stop_immediate_live`` no-op 守卫条件的逻辑反面。
-        """
-        return bool(self._immediate_live_active or self._immediate_live_line is not None)
+    def _immediate_laser_line(self, wavelength_nm: int) -> tuple[str, int]:
+        role = LASER_ROLE_MAP.get(wavelength_nm)
+        if role is None:
+            raise HardwareError(f"Unsupported laser wavelength: {wavelength_nm} nm.")
+        device, _port, line_index = parse_line_name(getattr(self.daq_config, role))
+        return device, int(line_index)
 
-    def activate_immediate_running_order(self, ro_index: int, wavelength_nm: int) -> dict[str, Any]:
+    def activate_white_test_pattern(
+        self, wavelength_nm: int, *, cancel_event: threading.Event | None = None
+    ) -> dict[str, Any]:
+        """Enable the native SLM white test pattern before turning on the selected laser."""
+        self._require_widefield_released()
+        if self.is_busy or self._shutdown_requested:
+            raise HardwareError("Stop acquisition before activating the SLM test pattern.")
+        if not self.slm_adapter.is_connected():
+            raise HardwareError("Connect an SLM before activating the test pattern.")
+        wavelength_nm = int(wavelength_nm)
+        device, line_index = self._immediate_laser_line(wavelength_nm)
+        if cancel_event is not None and cancel_event.is_set():
+            return {}
+
+        self.stop_immediate_live()
+        # Claim the port before writing it so a failed low write remains retryable.
+        self._immediate_live_line = (device, line_index)
+        self.daq_adapter.set_all_low(device)
+        if cancel_event is not None and cancel_event.is_set():
+            self._immediate_live_line = None
+            return {}
+
+        # A USB failure can follow an applied write, so record cleanup ownership first.
+        self._white_test_pattern_needs_disable = True
+        try:
+            self.slm_adapter.set_white_test_pattern(True)
+            if cancel_event is None or not cancel_event.is_set():
+                self.daq_adapter.set_line(device, line_index, high=True)
+        except SlmTestPatternUnsupported:
+            self._white_test_pattern_needs_disable = False
+            self._immediate_live_line = None
+            raise
+        except Exception:
+            try:
+                self.stop_immediate_live()
+            except Exception:
+                logger.warning("Failed to clean up the SLM test pattern after activation failed.", exc_info=True)
+            raise
+
+        if cancel_event is not None and cancel_event.is_set():
+            self.stop_immediate_live()
+            return {}
+
+        self._immediate_live_active = True
+        result = {"running_order_name": "Test Pattern", "wavelength_nm": wavelength_nm}
+        self.signal_status_changed.emit("immediate_live_activated", result)
+        return result
+
+    def activate_immediate_running_order(
+        self, ro_index: int, wavelength_nm: int, *, cancel_event: threading.Event | None = None
+    ) -> dict[str, Any]:
         """选中并激活 immediate RO，并把对应波长激光线拉高（持续照明找样品）。
 
         controller 级校验（不依赖 GUI 过滤）：``ro_index`` 必须在命名正确且缓存确认为
@@ -1495,6 +1883,13 @@ class SimAcquisitionController(QObject):
         """
         ro_index = int(ro_index)
         wavelength_nm = int(wavelength_nm)
+        self._require_widefield_released()
+        if self.is_busy:
+            raise HardwareError("Stop acquisition before activating immediate live.")
+        if cancel_event is not None and cancel_event.is_set():
+            return {}
+        self.stop_immediate_live()
+        self.validate_slm_repertoire()
         if ro_index not in self._immediate_live_ro_indices:
             raise HardwareError(f"RO index {ro_index} is not an immediate running order.")
         entry = next(
@@ -1503,20 +1898,25 @@ class SimAcquisitionController(QObject):
         )
         ro_name = str((entry or {}).get("name", ""))
         parsed = _parse_immediate_live_ro_name(ro_name)
+        if mask_radius_from_running_order_name(ro_name) != self.mask_radius_mm:
+            raise HardwareError(f"Immediate RO '{ro_name}' does not match the selected mask radius.")
         parsed_wavelength = None if parsed is None else int(parsed["wavelength_nm"])
         if not immediate_live_wavelength_matches(parsed_wavelength, wavelength_nm):
             raise HardwareError(
                 f"Immediate RO '{ro_name}' wavelength ({parsed_wavelength}) does not match "
                 f"selected {wavelength_nm} nm; refusing to drive laser."
             )
-        role = LASER_ROLE_MAP.get(wavelength_nm)
-        if role is None:
-            raise HardwareError(f"Unsupported laser wavelength: {wavelength_nm} nm.")
-        device, _port, line_index = parse_line_name(getattr(self.daq_config, role))
-        result = self.slm_adapter.select_running_order(ro_index)
+        device, line_index = self._immediate_laser_line(wavelength_nm)
+        if cancel_event is not None and cancel_event.is_set():
+            return {}
+        try:
+            result = self.slm_adapter.select_running_order(ro_index)
+        except Exception as exc:
+            self.invalidate_slm_repertoire(str(exc))
+            raise
         selected_name = str(result.get("running_order_name", ro_name))
         if selected_name != ro_name:
-            self._immediate_live_ro_indices.discard(ro_index)
+            self.invalidate_slm_repertoire("Selected immediate Running Order changed. Click Refresh.")
             raise HardwareError(
                 f"Immediate RO index {ro_index} changed from '{ro_name}' to '{selected_name}'; "
                 "refresh SLM Running Orders before driving laser."
@@ -1538,10 +1938,13 @@ class SimAcquisitionController(QObject):
                 "set it to immediate in MetroCon, compile, Send to board, then reconnect SLM."
             )
         # 先记意图（arming）：即使 set_line 写高后抛错，stop_immediate_live 也能据此拉低。
-        self._immediate_live_line = (device, int(line_index))
+        self._immediate_live_line = (device, line_index)
         try:
             self.slm_adapter.activate_prepared_patterns()
-            self.daq_adapter.set_line(device, int(line_index), high=True)
+            if cancel_event is not None and cancel_event.is_set():
+                self._immediate_live_line = None
+                return {}
+            self.daq_adapter.set_line(device, line_index, high=True)
         except Exception:
             # best-effort 拉低（整 port），再清状态，最后上抛让 GUI 回退下拉。
             reset_ok = False
@@ -1567,33 +1970,89 @@ class SimAcquisitionController(QObject):
         return {"running_order_index": ro_index, "running_order_name": ro_name, "wavelength_nm": wavelength_nm}
 
     def stop_immediate_live(self) -> None:
-        """关掉 immediate-live 激光（整 port 拉低）并清状态；未 active 且无 arming line 时严格 no-op。
+        """Pull the laser port low, then clear any native SLM test pattern.
 
         no-op 很关键：正式采集/诊断入口会无条件调本方法，若此时并无 immediate-live，
         绝不能写 port（否则会干扰即将/正在播放的波形）。
         """
-        if not self._immediate_live_active and self._immediate_live_line is None:
+        if not self.is_immediate_live_engaged:
             return
-        device = self._immediate_live_line[0] if self._immediate_live_line else self.daq_config.device_name
-        try:
-            self.daq_adapter.set_all_low(device)
-        except Exception as reset_error:  # noqa: BLE001
-            # 关键安全：拉低失败时绝不清状态——否则下次 stop 撞 no-op、无法重试，激光可能卡高。
-            # 保留 active/line 供后续入口重试，并以 HardwareError 向上暴露硬件风险。
-            logger.error(
-                "Failed to set DAQ low while stopping immediate live; keeping state for retry: %s",
-                reset_error,
-            )
-            raise HardwareError(
-                f"Failed to pull laser line low while stopping immediate live: {reset_error}"
-            ) from reset_error
-        self._immediate_live_active = False
-        self._immediate_live_line = None
+        if self._immediate_live_active or self._immediate_live_line is not None:
+            device = self._immediate_live_line[0] if self._immediate_live_line else self.daq_config.device_name
+            try:
+                self.daq_adapter.set_all_low(device)
+            except Exception as reset_error:
+                raise HardwareError(
+                    f"Failed to pull laser line low while stopping immediate live: {reset_error}"
+                ) from reset_error
+            self._immediate_live_active = False
+            self._immediate_live_line = None
+        if self._white_test_pattern_needs_disable:
+            self.slm_adapter.set_white_test_pattern(False)
+            self._white_test_pattern_needs_disable = False
         self.signal_status_changed.emit("immediate_live_stopped", {})
 
     def reset_all_daq_low(self) -> None:
         """把 DAQ 全 port 拉低（冷启动安全复位）；调用方负责 best-effort 包裹与空闲判定。"""
+        self._require_widefield_released()
         self.daq_adapter.set_all_low(self.daq_config.device_name)
+
+    @property
+    def widefield_cleanup_pending(self) -> bool:
+        cleanup = self._widefield_cleanup
+        return bool(cleanup is not None and cleanup.pending)
+
+    def _require_widefield_released(self) -> None:
+        if self.widefield_cleanup_pending:
+            raise HardwareError("宽场采集的设备尚未安全释放，请先重试关光和清理。")
+        if self._widefield_cleanup is not None:
+            raise HardwareError("宽场采集正在占用设备。")
+
+    def start_widefield_acquisition(
+        self, task: SimTaskConfig, *, output_path: str | Path, z_scan_config: ZScanConfig,
+    ) -> str:
+        """Queue a manual white-pattern exposure or one exposure per enabled Z layer."""
+        self._require_widefield_released()
+        if self.is_busy or self.is_immediate_live_engaged or self._shutdown_requested:
+            raise HardwareError("SIM 硬件正忙，无法启动宽场采集。")
+        if not str(output_path).strip():
+            raise ValueError("宽场 TIFF 路径不能为空。")
+        daq_config = copy.copy(self.daq_config)
+        task_snapshot = replace(task, camera=copy.copy(task.camera), timing=copy.copy(task.timing))
+        if task_snapshot.camera.trigger_mode != "external_level":
+            raise ValueError("Widefield acquisition requires external level camera triggering.")
+        z_config = replace(z_scan_config, start_um=None)
+        validation_errors = validate_app_config(AppConfig(
+            daq=daq_config, camera=task_snapshot.camera, timing=task_snapshot.timing,
+            backend=self.backend, z_scan=z_config, reconstruction=ReconstructionConfig(enabled=False),
+            selected_laser_nm=task_snapshot.laser_wavelength_nm, red_laser_nm=self.red_laser_nm,
+        ))
+        if validation_errors:
+            raise ValueError("Invalid widefield acquisition config: " + "; ".join(validation_errors))
+        writer = self._get_series_writer()
+        cleanup = WidefieldCleanup(self.daq_adapter, self.camera_adapter, self.slm_adapter, daq_config.device_name)
+        self._widefield_cleanup = cleanup
+        return self._queue_widefield_task({
+            "acquisition_mode": "widefield", "cleanup": cleanup, "task": task_snapshot,
+            "output_path": Path(output_path), "series_writer": writer, "z_scan_config": z_config,
+            "daq_config": daq_config, "waveform_builder": self.waveform_builder,
+            "camera_adapter": self.camera_adapter, "slm_adapter": self.slm_adapter,
+            "daq_adapter": self.daq_adapter, "stage_adapter": self.stage_adapter,
+        })
+
+    def retry_widefield_cleanup(self) -> str:
+        cleanup = self._widefield_cleanup
+        if self.is_busy or self._shutdown_requested or cleanup is None or not cleanup.pending:
+            raise HardwareError("当前无法重试宽场采集清理。")
+        return self._queue_widefield_task({"acquisition_mode": "widefield_cleanup", "cleanup": cleanup})
+
+    def _queue_widefield_task(self, payload: dict[str, Any]) -> str:
+        task_id = new_task_id()
+        stop_event = threading.Event()
+        self._active_stop_events[task_id] = stop_event
+        self._current_stop_event = stop_event
+        self.signal_start_worker.emit({**payload, "task_id": task_id, "stop_event": stop_event})
+        return task_id
 
     def start_single_acquisition(
         self,
@@ -1734,6 +2193,11 @@ class SimAcquisitionController(QObject):
         raw_output_path: str | Path | None = None,
     ) -> str:
         """``start_*`` 系列的统一实现：组装 payload、做配置校验、生成 task_id、投递信号。"""
+        self._require_widefield_released()
+        if self.is_busy or self.is_immediate_live_engaged or self._shutdown_requested:
+            raise HardwareError("Stop acquisition and immediate live before starting another task.")
+        profile = self.require_slm_repertoire()
+        task.mask_radius_mm = profile.mask_radius_mm
         # 1) 只有完整配置签名匹配时才复用缓存；preview 的固定 1 ms timing、旧 ROI
         #    或断线前结果都不能影响本次正式 task。worker 若重新 apply，会在 build 前
         #    用本次硬件回报再次覆盖。
@@ -1783,7 +2247,9 @@ class SimAcquisitionController(QObject):
         # 2) 防御：模式语义明确后，非 RO 路径才要求既有 pattern handles。
         if not prepare_running_order and not self.pattern_result.handles:
             raise HardwareError("Patterns must be prepared before acquisition.")
-        selected_reconstruction_config = reconstruction_config or self.reconstruction_config
+        selected_reconstruction_config = effective_reconstruction_config(
+            reconstruction_config or self.reconstruction_config, task.mask_radius_mm
+        )
         # 3) 选定的 pattern_result：RO 路径稍后由 worker 重新生成；非 RO 路径用 controller 持有的。
         pattern_result = self.pattern_result if not prepare_running_order else PatternPreparationResult()
         pattern_files = list(task.pattern_files)
@@ -1795,6 +2261,9 @@ class SimAcquisitionController(QObject):
             )
             pattern_files = list(pattern_result.pattern_files)
             task.running_order_name = selected_running_order
+        if not prepare_running_order and selected_running_order:
+            if mask_radius_from_running_order_name(selected_running_order) != task.mask_radius_mm:
+                raise HardwareError("Prepared Running Order does not match the task mask radius.")
         # 4) 把所有相关字段拼成 AppConfig，并跑通用配置校验；任何失败立即拒绝启动。
         validation_config = AppConfig(
             daq=self.daq_config,
@@ -1846,6 +2315,7 @@ class SimAcquisitionController(QObject):
             "apply_camera_config": bool(apply_camera_config),
             "prepare_only": bool(prepare_only),
             "acquisition_mode": acquisition_mode,
+            "objective_id": selected_reconstruction_config.objective_id,
             "z_stack_output_path": (
                 Path(z_stack_output_path) if z_stack_output_path is not None else None
             ),
@@ -1859,6 +2329,7 @@ class SimAcquisitionController(QObject):
             "position_writer_factory": self._position_writer_factory,
             # immediate（找样品）RO 索引快照：worker 正式选 FINISH RO 时据此排除。
             "immediate_ro_indices": set(self._immediate_ro_indices),
+            "slm_repertoire_profile": profile,
         }
         # 7) 通过跨线程信号投递给 worker；本函数立即返回，GUI 不会被阻塞。
         self.signal_start_worker.emit(payload)

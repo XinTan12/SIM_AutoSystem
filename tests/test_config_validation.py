@@ -61,7 +61,7 @@ class ConfigValidationTests(unittest.TestCase):
         from sim_control.models import AppConfig
 
         # 显式 ``selected_running_order`` 非空，校验应跳过 pattern_files 长度检查。
-        config = AppConfig(pattern_files=[], selected_running_order="488_3.5_2d_1ms")
+        config = AppConfig(pattern_files=[], selected_running_order="488_1.75_2d_1ms")
 
         errors = validate_app_config(config)
 
@@ -166,6 +166,7 @@ class ConfigValidationTests(unittest.TestCase):
 
         # 1) 用仿真 backend 构造 controller，避免触发真实硬件初始化。
         controller = SimAcquisitionController(BackendConfig(simulation_mode=True))
+        controller.connect_slm()
         emitted_payloads = []
         # 2) 监听 ``signal_start_worker``；预期它在本用例中**不**被触发。
         controller.signal_start_worker.connect(lambda payload: emitted_payloads.append(payload))
@@ -191,6 +192,7 @@ class ConfigValidationTests(unittest.TestCase):
         from sim_control.models import BackendConfig, ReconstructionConfig, SimTaskConfig
 
         controller = SimAcquisitionController(BackendConfig(simulation_mode=True))
+        controller.connect_slm()
         emitted_payloads = []
         controller.signal_start_worker.connect(lambda payload: emitted_payloads.append(payload))
         controller.pattern_result.handles = list(range(9))
@@ -211,6 +213,7 @@ class ConfigValidationTests(unittest.TestCase):
         from sim_control.models import BackendConfig, ReconstructionConfig, SimTaskConfig
 
         controller = SimAcquisitionController(BackendConfig(simulation_mode=True))
+        controller.connect_slm()
         emitted_payloads = []
         try:
             try:

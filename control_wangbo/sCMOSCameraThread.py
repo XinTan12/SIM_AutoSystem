@@ -1,4 +1,4 @@
-from PyQt5.QtCore import QObject, pyqtSignal, QThread, pyqtSlot
+from PyQt5.QtCore import QObject, pyqtSignal, QThread, Qt, pyqtSlot
 import time
 import math
 from datetime import datetime
@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 import pco
 import os
 import cv2
+import threading
 from pco.camera_exception import CameraException
 
 class sCMOSCameraWorker(QObject):
@@ -20,6 +21,7 @@ class sCMOSCameraWorker(QObject):
     signal_sendImageProcessorIndex      = pyqtSignal(int, int)   # 用于图像处理分析ROI区域细胞的时候，发给图像处理线程 和
     signal_updataROIBgImage             = pyqtSignal(int)        # 发送背景提取的帧索引
     signal_functionMeasurementTrigger = pyqtSignal(int)        # 发送细胞弹性形变检测帧的索引, 当前帧的前一帧
+    signal_finished = pyqtSignal()
     def __init__(self, sCMOS_camera_para,sCMOS_ring_buffer):
         super().__init__()
         self.sCMOS_exposure_time  = sCMOS_camera_para["sCMOS_exposure_time"] / 1000  # 曝光时间(ms)转换成秒
@@ -31,6 +33,7 @@ class sCMOSCameraWorker(QObject):
         self.sCMOS_ring_buffer    = sCMOS_ring_buffer            # 环形缓冲区实例
         self.sCMOS_trigger_buffer = TriggerBuffer(sCMOS_camera_para["sCMOS_pre_trigger"], sCMOS_camera_para["sCMOS_post_trigger"])    # 触发缓冲区
         self.running        = False                  # 运行标志
+        self._stop_event    = threading.Event()
         self.frame_count    = 0                      # 帧计数器
         self.camera_settings = {}                    # 相机输出图像的属性设置
         self.cameraSnap_state = False                # 相机保存单张图片，直接在程序中运行，会影响帧率
@@ -72,6 +75,8 @@ class sCMOSCameraWorker(QObject):
         logger.setLevel(logging.WARNING)  # 只显示警告及以上级别
         """主采集循环"""
         try:
+            if self._stop_event.is_set():
+                return
             # 1. 相机初始化（2.1.1节）
             with pco.Camera() as cam:
                 max_w = 2048
@@ -88,13 +93,18 @@ class sCMOSCameraWorker(QObject):
                 }
                 cam.record(number_of_images=10, mode='ring buffer')
 
+                if self._stop_event.is_set():
+                    return
                 self.running = True
                 last_timestamp = None  
                 frame_count = 0                  # 帧计数器
                 sum_fps = 0                      # 累积帧率
                 average_fps = 0                  # 平均帧率
-                while self.running:
+                fps = 0.0
+                while self.running and not self._stop_event.is_set():
                     try:
+                        if self._stop_event.is_set():
+                            break
                         cam.wait_for_new_image(timeout=5)
                         image, meta = cam.image(0xFFFFFFFF) #获取最新的图像
                         # 转换为numpy数组并将一维数组重塑为二维灰度图像
@@ -116,7 +126,7 @@ class sCMOSCameraWorker(QObject):
                         last_timestamp = current_timeStamp  # 更新上一次时间
                         frame_count += 1          # 增加帧计数
                         #发送ring_buffer的指针位置，用于ui界面显示图像,还发送相机的平均帧率，以60FPS的帧率显示
-                        if frame_count % math.ceil(fps/15) == 0:
+                        if frame_count % max(1, math.ceil(max(float(fps), 1.0) / 15.0)) == 0:
                             average_fps = math.floor(sum_fps/frame_count)
                             self.signal_send_sCOMSFrameIndex_FPS.emit(current_pos,average_fps)
                             sum_fps = 0
@@ -150,8 +160,12 @@ class sCMOSCameraWorker(QObject):
         except Exception as e:
             logger.error(f"Unexpected error: {str(e)}")
             self.running = False
+        finally:
+            self.running = False
+            self.signal_finished.emit()
 
     def stop(self):
+        self._stop_event.set()
         self.running = False
 
 class ImageProcessor(QObject):
@@ -176,8 +190,6 @@ class ImageProcessor(QObject):
         self.maxDeltaLenth        = sCMOS_para["maxDeltaLenth"]   
         self.sCMOS_gaussianKernel = sCMOS_para["sCMOS_gaussianKernel"]
         self.sCMOS_gaussBlurSigma = sCMOS_para["sCMOS_gaussBlurSigma"]
-
-        self.displayGray_max      = sCMOS_para["displayGray_max"] 
 
         self.threshold_Bi_sCMOS   = sCMOS_para["threshold_Bi_sCMOS"]   
         self.morphologyKernel     = sCMOS_para["morphologyKernel"]
@@ -242,7 +254,7 @@ class ImageProcessor(QObject):
                 ROI_para["cell_area"]           = 0
                 ROI_para["cell_cX"]             = 0   
                 ROI_para["cell_cY"]             = 0
-                roi_frame_8bit = self.convert_16bit_to_8bit(roi_frame,self.displayGray_max)
+                roi_frame_8bit = self.convert_16bit_to_8bit(roi_frame)
                 ROI_para["max_bottom_y"]        = max_bottom_y
                 ROI_para["roi_frame"]           = roi_frame_8bit
                 ROI_para["processed_frame"]     = opened_frame
@@ -264,7 +276,7 @@ class ImageProcessor(QObject):
                 ROI_para["cell_area"]           = 0
                 ROI_para["cell_cX"]             = 0   
                 ROI_para["cell_cY"]             = 0
-                roi_frame_8bit = self.convert_16bit_to_8bit(roi_frame,self.displayGray_max)
+                roi_frame_8bit = self.convert_16bit_to_8bit(roi_frame)
                 ROI_para["max_bottom_y"]        = max_bottom_y
                 ROI_para["roi_frame"]           = roi_frame_8bit
                 ROI_para["processed_frame"]     = opened_frame
@@ -286,7 +298,7 @@ class ImageProcessor(QObject):
                 ROI_para["cell_area"]           = 0
                 ROI_para["cell_cX"]             = 0   
                 ROI_para["cell_cY"]             = 0
-                roi_frame_8bit = self.convert_16bit_to_8bit(roi_frame,self.displayGray_max)
+                roi_frame_8bit = self.convert_16bit_to_8bit(roi_frame)
                 ROI_para["max_bottom_y"]        = max_bottom_y
                 ROI_para["roi_frame"]           = roi_frame_8bit
                 ROI_para["processed_frame"]     = opened_frame
@@ -295,9 +307,9 @@ class ImageProcessor(QObject):
                 self.signal_processedROIImage_for_view_sCMOS.emit(ROI_para)
         except Exception as e:
             print(f"sCMOS图像处理报错: {str(e)}")
-    def convert_16bit_to_8bit(self,frame_16bit,maxGray):
-        # 根据显示的最大灰度值，从0线性拉伸到0-255
-        scale = 255.0 / maxGray
+    def convert_16bit_to_8bit(self,frame_16bit):
+        # 固定按 uint16 全量程映射到 8 bit 显示范围。
+        scale = 255.0 / 65535
         frame_8bit = np.clip(frame_16bit* scale, 0, 255).astype(np.uint8)
         return frame_8bit
 
@@ -326,6 +338,7 @@ class sCMOSCameraThread:
         #连接信号
         self.sCMOS_camera_worker.signal_triggerReady.connect(self.sCMOS_video_saver.slot_start_save_video) # 保存视频的信号
         self.sCMOS_camera_thread.started.connect(self.sCMOS_camera_worker.run)
+        self.sCMOS_camera_worker.signal_finished.connect(self.sCMOS_camera_thread.quit, Qt.DirectConnection)
         self.sCMOS_camera_worker.signal_updataROIBgImage.connect(self.sCMOS_image_processor.slot_updata_ROI_Bg_Image) #更新背景图
         self.sCMOS_camera_worker.signal_functionMeasurementTrigger.connect(self.sCMOS_image_processor.sCMOS_Image_processing) # 分析图像ROI中细胞的拉伸长度
         #self.sCMOS_camera_worker.signal_sendImageProcessorIndex.connect(self.image_processor.slot_basic_image_processor) #发送ringbuffer的图像索引给图像分析线程      
@@ -337,12 +350,25 @@ class sCMOSCameraThread:
         self.sCMOS_saver_thread.start()
         self.sCMOS_camera_thread.start()
 
-    def stop(self):
-        """停止系统""" 
-        self.sCMOS_camera_worker.running = False
+    def stop(self, *, wait: bool = False, timeout_ms: int = 2000):
+        """请求停止系统；GUI 默认非阻塞，旧调用可选择有界等待。"""
+        self.sCMOS_camera_worker.stop()
         self.sCMOS_camera_thread.quit()
         self.sCMOS_saver_thread.quit()
         self.sCMOS_imageProcessor_thread.quit()
-        self.sCMOS_imageProcessor_thread.wait()
-        self.sCMOS_camera_thread.wait()
-        self.sCMOS_saver_thread.wait()  
+
+        def _wait_threads():
+            self.sCMOS_camera_thread.wait()
+            self.sCMOS_imageProcessor_thread.wait()
+            self.sCMOS_saver_thread.wait()
+
+        if wait:
+            finished = threading.Event()
+            threading.Thread(
+                target=lambda: ( _wait_threads(), finished.set()),
+                name="scmos-shutdown-reaper",
+                daemon=True,
+            ).start()
+            return finished.wait(max(0.0, float(timeout_ms) / 1000.0))
+        threading.Thread(target=_wait_threads, name="scmos-shutdown-reaper", daemon=True).start()
+        return False

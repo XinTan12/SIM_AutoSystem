@@ -44,6 +44,34 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
+def _connect_test_slm(controller):
+    from sim_control.sim_adapters import SimulatedSlmAdapter
+
+    if not isinstance(controller.slm_adapter, SimulatedSlmAdapter):
+        controller.slm_adapter = SimulatedSlmAdapter()
+    prepared = controller.pattern_result
+    controller.connect_slm()
+    controller.pattern_result = prepared
+
+
+def _start_identified_worker(worker, payload):
+    """Supply a connected board snapshot before exercising existing worker behavior."""
+    from sim_control.sim_adapters import SimulatedSlmAdapter
+    from sim_control.slm_repertoire import read_slm_repertoire
+
+    slm = payload["slm_adapter"]
+    if isinstance(slm, SimulatedSlmAdapter):
+        slm.connect()
+    elif isinstance(slm, mock.Mock):
+        slm.is_connected.return_value = True
+        slm.read_repertoire_name.return_value = "2d_1.75.repz11"
+        if not isinstance(slm.list_running_orders.return_value, list):
+            slm.list_running_orders.return_value = [(0, "488_1.75_2d_10ms")]
+    payload["slm_repertoire_profile"] = read_slm_repertoire(slm)
+    payload["task"].mask_radius_mm = payload["slm_repertoire_profile"].mask_radius_mm
+    worker.slot_start(payload)
+
+
 def _start_single_acquisition_for_payload_test(controller, task, **kwargs):
     """断开 controller 默认的 ``signal_start_worker`` 信号并改接到本地 list。
 
@@ -61,6 +89,7 @@ def _start_single_acquisition_for_payload_test(controller, task, **kwargs):
     except (TypeError, RuntimeError):
         pass
     controller.signal_start_worker.connect(lambda payload: emitted_payloads.append(payload))
+    _connect_test_slm(controller)
     if not controller.reconstruction_config.otf_path_for_wavelength(task.laser_wavelength_nm):
         setattr(
             controller.reconstruction_config,
@@ -79,6 +108,7 @@ def _start_prepare_experiment_for_payload_test(controller, task, **kwargs):
     except (TypeError, RuntimeError):
         pass
     controller.signal_start_worker.connect(lambda payload: emitted_payloads.append(payload))
+    _connect_test_slm(controller)
     if not controller.reconstruction_config.otf_path_for_wavelength(task.laser_wavelength_nm):
         setattr(
             controller.reconstruction_config,
@@ -1108,13 +1138,13 @@ class SimAcquisitionControllerTests(unittest.TestCase):
             payload = emitted_payloads[-1]
             # 直接让同一 payload 走 worker 选 RO，prepare-only 避免此 API 测试追加正式 SIM9。
             payload["prepare_only"] = True
-            worker.slot_start(payload)
+            _start_identified_worker(worker, payload)
         finally:
             controller.shutdown()
 
         zscan_payload = next(data for status, data in statuses if status == "z_scan_running_order_selected")
         self.assertEqual(controller.red_laser_nm, 647)
-        self.assertEqual(zscan_payload["running_order_name"], "647_3.5_2d_zscan3p_8ms")
+        self.assertEqual(zscan_payload["running_order_name"], "647_1.75_2d_zscan3p_8ms")
         self.assertEqual(zscan_payload["warnings"], [])
 
     def test_647_machine_worker_falls_back_to_638_zscan_ro_with_warning_when_exact_missing(self):
@@ -1131,8 +1161,8 @@ class SimAcquisitionControllerTests(unittest.TestCase):
         statuses = []
         worker.signal_status_changed.connect(lambda status, payload: statuses.append((status, payload)))
         orders = {
-            4: "647_3.5_2d_10ms",
-            9: "638_3.5_2d_zscan3p_8ms",
+            4: "647_1.75_2d_10ms",
+            9: "638_1.75_2d_zscan3p_8ms",
         }
         slm = mock.Mock()
         slm.list_running_orders.return_value = list(orders.items())
@@ -1163,12 +1193,12 @@ class SimAcquisitionControllerTests(unittest.TestCase):
             payload = emitted_payloads[-1]
             payload["slm_adapter"] = slm
             payload["prepare_only"] = True
-            worker.slot_start(payload)
+            _start_identified_worker(worker, payload)
         finally:
             controller.shutdown()
 
         zscan_payload = next(data for status, data in statuses if status == "z_scan_running_order_selected")
-        self.assertEqual(zscan_payload["running_order_name"], "638_3.5_2d_zscan3p_8ms")
+        self.assertEqual(zscan_payload["running_order_name"], "638_1.75_2d_zscan3p_8ms")
         self.assertTrue(
             any("Using 638 nm" in warning and "requested 647 nm" in warning
                 for warning in zscan_payload["warnings"])
@@ -1196,16 +1226,16 @@ class SimAcquisitionControllerTests(unittest.TestCase):
 
         controller = SimAcquisitionController()
         controller.pattern_result = PatternPreparationResult(
-            pattern_files=["488_3.5_2d_1ms"] * 9,
+            pattern_files=["488_1.75_2d_1ms"] * 9,
             handles=[-1],
-            metadata={"mode": "running_order", "running_order_name": "488_3.5_2d_1ms"},
+            metadata={"mode": "running_order", "running_order_name": "488_1.75_2d_1ms"},
         )
         controller._worker.slot_start = mock.Mock(side_effect=AssertionError("internal worker should stay disconnected"))
 
         try:
             task_id, emitted_payloads = _start_single_acquisition_for_payload_test(
                 controller,
-                SimTaskConfig(running_order_name="488_3.5_2d_1ms"),
+                SimTaskConfig(running_order_name="488_1.75_2d_1ms"),
             )
         finally:
             controller._thread.quit()
@@ -1351,7 +1381,8 @@ class SimAcquisitionControllerTests(unittest.TestCase):
         camera = mock.Mock()
         camera.apply_config.return_value = {"recommended_inter_frame_gap_us": 65_000}
 
-        worker.slot_start(
+        _start_identified_worker(
+            worker,
             {
                 "task": task,
                 "task_id": "task-1",
@@ -1398,7 +1429,8 @@ class SimAcquisitionControllerTests(unittest.TestCase):
             "run_single_acquisition",
             side_effect=run_formal_acquisition,
         ):
-            worker.slot_start(
+            _start_identified_worker(
+                worker,
                 {
                     "task": task,
                     "task_id": "task-1",
@@ -1487,13 +1519,13 @@ class SimAcquisitionControllerTests(unittest.TestCase):
 
         controller = SimAcquisitionController()
         controller.pattern_result = PatternPreparationResult(
-            pattern_files=["488_3.5_2d_1ms"] * 9,
+            pattern_files=["488_1.75_2d_1ms"] * 9,
             handles=[-1],
-            metadata={"mode": "running_order", "running_order_name": "488_3.5_2d_1ms"},
+            metadata={"mode": "running_order", "running_order_name": "488_1.75_2d_1ms"},
         )
 
         try:
-            task = SimTaskConfig(running_order_name="488_3.5_2d_1ms")
+            task = SimTaskConfig(running_order_name="488_1.75_2d_1ms")
             _, emitted_payloads = _start_single_acquisition_for_payload_test(controller, task)
         finally:
             controller._thread.quit()
@@ -1507,9 +1539,9 @@ class SimAcquisitionControllerTests(unittest.TestCase):
 
         controller = SimAcquisitionController()
         controller.pattern_result = PatternPreparationResult(
-            pattern_files=["488_3.5_2d_1ms"] * 9,
+            pattern_files=["488_1.75_2d_1ms"] * 9,
             handles=[-1],
-            metadata={"mode": "running_order", "running_order_name": "488_3.5_2d_1ms"},
+            metadata={"mode": "running_order", "running_order_name": "488_1.75_2d_1ms"},
         )
         controller.daq_adapter = mock.Mock()
         controller.camera_adapter = mock.Mock()
@@ -1517,7 +1549,7 @@ class SimAcquisitionControllerTests(unittest.TestCase):
         try:
             _, emitted_payloads = _start_single_acquisition_for_payload_test(
                 controller,
-                SimTaskConfig(running_order_name="488_3.5_2d_1ms"),
+                SimTaskConfig(running_order_name="488_1.75_2d_1ms"),
             )
             stop_event = emitted_payloads[-1]["stop_event"]
 
@@ -1560,7 +1592,7 @@ class SimAcquisitionControllerTests(unittest.TestCase):
             "run_single_acquisition",
             side_effect=AcquisitionCancelled("cancel requested"),
         ):
-            worker.slot_start(payload)
+            _start_identified_worker(worker, payload)
 
         self.assertEqual([status for status, _payload in statuses], ["acquisition_cancelled"])
         self.assertEqual(cancelled, [("cancel-test", "cancel requested")])
@@ -1663,7 +1695,8 @@ class SimAcquisitionControllerTests(unittest.TestCase):
             timing=TimingConfig(inter_frame_gap_us=1_000),
         )
 
-        worker.slot_start(
+        _start_identified_worker(
+            worker,
             {
                 "task": task,
                 "task_id": "zscan-worker-test",
@@ -1691,13 +1724,13 @@ class SimAcquisitionControllerTests(unittest.TestCase):
         self.assertEqual(status_names[-1], "z_position_report_saved")
         self.assertEqual(len(ready_batches), 1)
         self.assertEqual(ready_batches[0].stack.shape, (9, 32, 32))
-        self.assertEqual(ready_batches[0].metadata["running_order_name"], "561_3.5_2d_10ms")
+        self.assertEqual(ready_batches[0].metadata["running_order_name"], "561_1.75_2d_10ms")
         self.assertIn("z_scan", ready_batches[0].metadata)
         self.assertEqual(len(summaries), 1)
         self.assertEqual(summaries[0]["task_id"], "zscan-worker-test")
         self.assertEqual(summaries[0]["stack_shape"], [9, 32, 32])
         self.assertEqual(summaries[0]["stack_dtype"], "uint16")
-        self.assertEqual(summaries[0]["metadata"]["running_order_name"], "561_3.5_2d_10ms")
+        self.assertEqual(summaries[0]["metadata"]["running_order_name"], "561_1.75_2d_10ms")
         self.assertIn("z_scan", summaries[0]["metadata"])
         self.assertNotIn("stack", summaries[0])
         self.assertNotIn("frames", summaries[0])
@@ -1713,8 +1746,8 @@ class SimAcquisitionControllerTests(unittest.TestCase):
         )
 
         orders = {
-            3: "488_3.5_2d_10ms",
-            7: "488_3.5_2d_zscan3p_8ms",
+            3: "488_1.75_2d_10ms",
+            7: "488_1.75_2d_zscan3p_8ms",
         }
 
         class RecordingSlm:
@@ -1724,6 +1757,12 @@ class SimAcquisitionControllerTests(unittest.TestCase):
                 self.fail_restore = fail_restore
                 self.selected = []
                 self.formal_select_count = 0
+
+            def is_connected(self):
+                return True
+
+            def read_repertoire_name(self):
+                return "2d_1.75.repz11"
 
             def list_running_orders(self):
                 return list(orders.items())
@@ -1823,7 +1862,7 @@ class SimAcquisitionControllerTests(unittest.TestCase):
                     "sim_control.controller.run_single_acquisition",
                     side_effect=[run_effect],
                 ) as run_single:
-                    worker.slot_start(payload)
+                    _start_identified_worker(worker, payload)
 
                 self.assertEqual(slm.selected, [3, 7, 3])
                 self.assertEqual(stage_position_reads, [0.0])
@@ -1878,8 +1917,8 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         from sim_control.models import PatternPreparationResult
 
         orders = {
-            3: "488_3.5_2d_10ms",
-            7: "488_3.5_2d_zscan3p_8ms",
+            3: "488_1.75_2d_10ms",
+            7: "488_1.75_2d_zscan3p_8ms",
         }
         slm = mock.Mock()
         slm.list_running_orders.return_value = list(orders.items())
@@ -2000,6 +2039,7 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         try:
             controller.signal_start_worker.disconnect()
             controller.signal_start_worker.connect(emitted.append)
+            controller.connect_slm()
             controller.reconstruction_config.otf_488_path = __file__
             stack_config = ZScanConfig(
                 enabled=True,
@@ -2025,6 +2065,7 @@ class ZStackControllerWorkerTests(unittest.TestCase):
             self.assertTrue(payload["prepare_running_order"])
             self.assertIsNone(payload["z_scan_config"].start_um)
             self.assertIn(task_id, controller._active_stop_events)
+            controller._clear_stop_event_for_task(task_id)
 
             with self.assertRaisesRegex(ValueError, "start_z_stack_acquisition"):
                 controller.start_single_acquisition(
@@ -2135,7 +2176,8 @@ class ZStackControllerWorkerTests(unittest.TestCase):
             )
 
         with mock.patch.object(controller_module, "run_z_stack_acquisition", side_effect=run_stack):
-            worker.slot_start(
+            _start_identified_worker(
+                worker,
                 {
                     "task": task,
                     "task_id": "stack-task",
@@ -2171,7 +2213,7 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         self.assertEqual(spec.kind, "zstack")
         self.assertEqual(spec.frame_shape, (4, 6))
         self.assertEqual(spec.total_layers, 3)
-        self.assertEqual(spec.running_order, "488_3.5_2d_10ms")
+        self.assertEqual(spec.running_order, "488_1.75_2d_10ms")
         writer.finalize.assert_called_once_with("complete", message="")
         self.assertEqual(ready, [])
         self.assertEqual(summaries, [])
@@ -2222,7 +2264,8 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         builder = mock.Mock(build=mock.Mock(return_value=SimpleNamespace(metadata={})))
 
         with mock.patch.object(controller_module, "run_z_stack_acquisition") as run_stack:
-            worker.slot_start(
+            _start_identified_worker(
+                worker,
                 {
                     "task": SimTaskConfig(),
                     "task_id": "stack-preflight",
@@ -2288,7 +2331,8 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         )
 
         with mock.patch.object(controller_module, "run_z_stack_acquisition", return_value=core_result):
-            worker.slot_start(
+            _start_identified_worker(
+                worker,
                 {
                     "task": SimTaskConfig(),
                     "task_id": "stack-writer-fail",
@@ -2358,7 +2402,8 @@ class ZStackControllerWorkerTests(unittest.TestCase):
             "run_z_stack_acquisition",
             side_effect=ZStackAcquisitionCancelled("stop requested", partial),
         ):
-            worker.slot_start(
+            _start_identified_worker(
+                worker,
                 {
                     "task": SimTaskConfig(),
                     "task_id": "stack-cancel",
@@ -2425,7 +2470,8 @@ class ZStackControllerWorkerTests(unittest.TestCase):
             "run_z_stack_acquisition",
             side_effect=ZStackAcquisitionFailed("camera failed", partial),
         ):
-            worker.slot_start(
+            _start_identified_worker(
+                worker,
                 {
                     "task": SimTaskConfig(),
                     "task_id": "stack-fail",
@@ -2510,7 +2556,8 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         camera = mock.Mock()
         camera.apply_config.return_value = {}
         with mock.patch.object(controller_module, "run_single_acquisition", side_effect=run_single):
-            worker.slot_start(
+            _start_identified_worker(
+                worker,
                 {
                     "task": task,
                     "task_id": "focus-task",
@@ -2626,7 +2673,8 @@ class ZStackControllerWorkerTests(unittest.TestCase):
                     "run_single_acquisition",
                     side_effect=run_single,
                 ):
-                    worker.slot_start(
+                    _start_identified_worker(
+                        worker,
                         {
                             "task": task,
                             "task_id": "focus-soft-fail",
@@ -2730,7 +2778,8 @@ class ZStackControllerWorkerTests(unittest.TestCase):
         camera.apply_config.return_value = {}
 
         with mock.patch.object(controller_module, "run_single_acquisition", side_effect=run_single):
-            worker.slot_start(
+            _start_identified_worker(
+                worker,
                 {
                     "task": task,
                     "task_id": "focus-retained",

@@ -54,7 +54,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         payload = {
             "config_version": 16,
             "camera": {"roi_width": 2048, "roi_height": 2048, "exposure_us": 50000},
-            "selected_running_order": "561_3.5_2d_50ms",
+            "selected_running_order": "561_1.75_2d_50ms",
             "z_scan": {
                 "enabled": False,
                 "select_focus_plane": False,
@@ -85,17 +85,17 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         })
         self.assertEqual(config.camera.roi_width, 2048)
         self.assertEqual(config.camera.exposure_us, 50000)
-        self.assertEqual(config.selected_running_order, "561_3.5_2d_50ms")
+        self.assertEqual(config.selected_running_order, "561_1.75_2d_50ms")
         self.assertEqual(payload, original)
 
     def test_new_config_uses_ten_nanometre_gate_and_one_second_test_observation(self):
         from sim_control.config_store import CURRENT_CONFIG_VERSION, app_config_from_dict
         from sim_control.models import AppConfig
 
-        self.assertEqual(CURRENT_CONFIG_VERSION, 19)
+        self.assertEqual(CURRENT_CONFIG_VERSION, 23)
         for config in (AppConfig(), app_config_from_dict({"config_version": 17})):
             with self.subTest(source=type(config).__name__):
-                self.assertEqual(config.config_version, 19)
+                self.assertEqual(config.config_version, 23)
                 self.assertEqual(config.z_scan.test_observation_ms, 1000.0)
                 self.assertEqual(config.z_scan.stability.position_tolerance_um, 0.01)
                 self.assertEqual(config.z_scan.stability.stable_duration_ms, 10.0)
@@ -158,7 +158,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         config = app_config_from_dict(payload)
         migrated = app_config_to_dict(config)
 
-        self.assertEqual(migrated["config_version"], 19)
+        self.assertEqual(migrated["config_version"], 23)
         self.assertEqual(migrated["z_scan"]["stability"], asdict(ZStabilitySettings()))
         for name, value in legacy_scan.items():
             self.assertEqual(migrated["z_scan"][name], value)
@@ -210,7 +210,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         self.assertEqual(reloaded.z_scan.direction, "center_down")
         self.assertEqual(reloaded.z_scan.num_steps, 60)
         self.assertEqual(reloaded.z_scan.test_observation_ms, 1234.5)
-        self.assertEqual(reloaded.config_version, 19)
+        self.assertEqual(reloaded.config_version, 23)
         self.assertEqual(validate_app_config(reloaded), [])
 
     def test_stability_parser_rejects_null_non_objects_and_unknown_keys(self):
@@ -290,7 +290,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         config = app_config_from_dict({"config_version": 3})
         payload = app_config_to_dict(config)
 
-        self.assertEqual(config.config_version, 19)
+        self.assertEqual(config.config_version, 23)
         self.assertTrue(config.z_scan.enabled)
         self.assertIsNone(config.z_scan.start_um)
         self.assertTrue(hasattr(config.z_scan, "select_focus_plane"))
@@ -302,7 +302,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         self.assertEqual(config.z_scan.focus_metric, "sml")
         self.assertTrue(config.z_scan.return_to_initial_z)
         self.assertFalse(hasattr(config.z_scan, "return_to_start_on_cancel"))
-        self.assertEqual(payload["config_version"], 19)
+        self.assertEqual(payload["config_version"], 23)
         self.assertIn("z_scan", payload)
         self.assertTrue(payload["z_scan"]["return_to_initial_z"])
         self.assertNotIn("return_to_start_on_cancel", payload["z_scan"])
@@ -330,7 +330,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         )
         payload = app_config_to_dict(config)
 
-        self.assertEqual(config.config_version, 19)
+        self.assertEqual(config.config_version, 23)
         self.assertTrue(config.z_scan.return_to_initial_z)
         self.assertFalse(hasattr(config.z_scan, "return_to_start_on_cancel"))
         self.assertNotIn("return_to_start_on_cancel", payload["z_scan"])
@@ -348,7 +348,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         )
         payload = app_config_to_dict(config)
 
-        self.assertEqual(config.config_version, 19)
+        self.assertEqual(config.config_version, 23)
         self.assertTrue(config.z_scan.return_to_initial_z)
         self.assertFalse(hasattr(config.z_scan, "return_to_start_on_cancel"))
         self.assertTrue(payload["z_scan"]["return_to_initial_z"])
@@ -373,7 +373,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         )
         payload = app_config_to_dict(config)
 
-        self.assertEqual(config.config_version, 19)
+        self.assertEqual(config.config_version, 23)
         self.assertIsNone(config.z_scan.start_um)
         self.assertTrue(hasattr(config.z_scan, "select_focus_plane"))
         self.assertTrue(config.z_scan.select_focus_plane)
@@ -381,7 +381,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         self.assertEqual(config.z_scan.direction, "negative_z")
         self.assertEqual(config.z_scan.num_steps, 4)
         self.assertTrue(config.z_scan.return_to_initial_z)
-        self.assertEqual(payload["config_version"], 19)
+        self.assertEqual(payload["config_version"], 23)
         self.assertIsNone(payload["z_scan"]["start_um"])
         self.assertTrue(payload["z_scan"]["select_focus_plane"])
         self.assertTrue(payload["z_scan"]["return_to_initial_z"])
@@ -469,7 +469,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
             (PROJECT_ROOT / "config" / "sim_control_config.json").read_text(encoding="utf-8")
         )
 
-        self.assertEqual(payload["config_version"], 19)
+        self.assertEqual(payload["config_version"], 23)
         self.assertIsNone(payload["z_scan"]["start_um"])
         self.assertIsInstance(payload["z_scan"]["return_to_initial_z"], bool)
         self.assertEqual(
@@ -494,7 +494,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(payload["config_version"], 19)
+        self.assertEqual(payload["config_version"], 23)
         self.assertIsNone(payload["z_scan"]["start_um"])
         self.assertTrue(payload["z_scan"]["select_focus_plane"])
         self.assertTrue(payload["z_scan"]["return_to_initial_z"])
@@ -553,7 +553,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
                     payload = app_config_to_dict(config)
                     reloaded = app_config_from_dict(payload)
 
-                    self.assertEqual(payload["config_version"], 19)
+                    self.assertEqual(payload["config_version"], 23)
                     self.assertEqual(reloaded.z_scan.direction, direction)
                     self.assertEqual(reloaded.z_scan.num_steps, 4)
                     self.assertIs(reloaded.z_scan.return_to_initial_z, return_enabled)

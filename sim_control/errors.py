@@ -26,4 +26,8 @@ class HardwareError(RuntimeError):
     pass
 
 
-__all__ = ["HardwareError"]
+class SingleCaptureCleanupError(HardwareError):
+    """The single-frame camera could not be confirmed idle with its buffer released."""
+
+
+__all__ = ["HardwareError", "SingleCaptureCleanupError"]

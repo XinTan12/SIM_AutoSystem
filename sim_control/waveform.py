@@ -385,6 +385,59 @@ class NIDaqWaveformBuilder:
             warnings=sorted(set(warnings)),
         )
 
+    def build_widefield(
+        self,
+        daq_config: DaqLineConfig,
+        timing: TimingConfig,
+        exposure_us: int,
+        laser_wavelength_nm: int,
+        include_role_matrix: bool = True,
+    ) -> WaveformPlan:
+        """Generate one camera/laser exposure pulse while every SLM TTL stays low."""
+        validate_daq_line_config(daq_config)
+        if exposure_us <= 0:
+            raise ValueError("exposure_us must be positive.")
+        if timing.sample_rate_hz <= 0:
+            raise ValueError("sample_rate_hz must be positive.")
+        active_laser_role = LASER_ROLE_MAP.get(laser_wavelength_nm)
+        if active_laser_role is None:
+            raise ValueError(f"Unsupported laser wavelength: {laser_wavelength_nm} nm.")
+
+        exposure_samples = self._us_to_samples(exposure_us, timing.sample_rate_hz)
+        frame_start = 1
+        frame_end = frame_start + exposure_samples
+        sample_count = frame_end + 1
+        active_roles = ("camera_trigger_line", active_laser_role)
+        matrix = {}
+        if include_role_matrix:
+            matrix = {role: np.zeros(sample_count, dtype=np.uint8) for role in DAQ_ROLE_ORDER}
+            for role in active_roles:
+                matrix[role][frame_start:frame_end] = 1
+
+        packed = np.zeros(sample_count, dtype=np.uint32)
+        for role in active_roles:
+            line = parse_line_name(getattr(daq_config, role))[2]
+            packed[frame_start:frame_end] |= np.uint32(1 << line)
+        return WaveformPlan(
+            line_order=list(DAQ_ROLE_ORDER),
+            packed_port_values=packed,
+            role_matrix=matrix,
+            sample_rate_hz=timing.sample_rate_hz,
+            sample_count=sample_count,
+            duration_s=sample_count / timing.sample_rate_hz,
+            metadata={
+                "widefield": True,
+                "frame_count": 1,
+                "exposure_us": exposure_us,
+                "sample_rate_hz": timing.sample_rate_hz,
+                "frame_start_samples": [frame_start],
+                "frame_end_samples": [frame_end],
+                "laser_wavelength_nm": laser_wavelength_nm,
+                "active_laser_role": active_laser_role,
+            },
+            warnings=[],
+        )
+
     @staticmethod
     def _us_to_samples(microseconds: int, sample_rate_hz: int) -> int:
         """把微秒时长换算成 DAQ 采样点数，并保证非零脉冲至少占一个点。

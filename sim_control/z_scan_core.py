@@ -10,9 +10,11 @@ from typing import Any, Callable
 import numpy as np
 
 from .errors import HardwareError
+from .slm_repertoire import verify_running_order_selection
 from .focus_metrics import sum_modified_laplacian
 from .models import (
     CameraConfig,
+    DEFAULT_MASK_RADIUS_MM,
     DaqLineConfig,
     TimingConfig,
     Z_SCAN_CENTER_DIRECTIONS,
@@ -802,6 +804,7 @@ def run_z_scan_autofocus(
     on_focus_frame: FocusFrameCallback | None = None,
     keep_captured_stack: bool = False,
     z_scan_plan: ZScanPlan | None = None,
+    mask_radius_mm: float = DEFAULT_MASK_RADIUS_MM,
 ) -> ZScanResult:
     """Range-check, connect-check, select the z-scan RO, then run ``run_z_scan``.
 
@@ -826,6 +829,7 @@ def run_z_scan_autofocus(
         running_orders,
         wavelength_nm=int(laser_wavelength_nm),
         exposure_us=int(camera_config.exposure_us),
+        mask_radius_mm=mask_radius_mm,
     )
     if formal_idx is None:
         raise HardwareError(
@@ -835,6 +839,7 @@ def run_z_scan_autofocus(
         running_orders,
         wavelength_nm=int(laser_wavelength_nm),
         exposure_preset_ms=int(z_scan_config.exposure_preset_ms),
+        mask_radius_mm=mask_radius_mm,
     )
     if z_scan_idx is None:
         raise HardwareError(
@@ -852,7 +857,8 @@ def run_z_scan_autofocus(
     operation_error: Exception | None = None
     scan_invoked = False
     try:
-        slm_adapter.select_running_order(z_scan_idx)
+        selected = slm_adapter.select_running_order(z_scan_idx)
+        verify_running_order_selection(selected, z_scan_idx, z_scan_name)
         callback(
             "z_scan_running_order_selected",
             {
@@ -895,7 +901,8 @@ def run_z_scan_autofocus(
 
     restore_errors: list[tuple[str, Exception]] = []
     try:
-        slm_adapter.select_running_order(formal_idx)
+        selected = slm_adapter.select_running_order(formal_idx)
+        verify_running_order_selection(selected, formal_idx, formal_name)
         callback(
             "running_order_restored",
             {

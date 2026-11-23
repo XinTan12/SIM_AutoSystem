@@ -116,14 +116,15 @@ class VideoSaver(QObject):
 
     @pyqtSlot(list,int,str)
     def slot_start_save_video(self, indices, average_fps,save_type = "tiff"):
+        frames = []
+        folder_name = str(time.strftime("%Y%m%d")) + "_video"
+        timestamp = datetime.now().strftime("%H%M%S")
         with self.lock:
             try:
                 frames = self.ring_buffer.get_frames(indices)
                 if not frames:
                     return
                 # 创建保存路径
-                timestamp = datetime.now().strftime("%H%M%S")
-                folder_name = str(time.strftime("%Y%m%d")) + "_video"
                 os.makedirs(folder_name, exist_ok=True)
                 self.signal_finished_triggerSaveVideo.emit(0)
                 if save_type.lower() == "tiff":
@@ -140,6 +141,22 @@ class VideoSaver(QObject):
                 print(f"保存失败: {str(e)}")
                 self._emergency_save(frames, folder_name, timestamp)
                 self.signal_finished_triggerSaveVideo.emit(1)
+
+    @pyqtSlot(object, int)
+    def slot_save_camera_snapshot(self, frame, average_fps):
+        """异步保存单帧快照，避免采集线程执行文件系统和 JPEG 编码。"""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        folder_name = str(time.strftime("%Y%m%d")) + "_image"
+        try:
+            if frame is None:
+                return
+            frame = np.array(frame, copy=True)
+            os.makedirs(folder_name, exist_ok=True)
+            filename = f"{folder_name}/{timestamp}_FastCamera_({int(average_fps)}fps).jpg"
+            cv2.imwrite(filename, frame)
+            print("图像已成功保存到")
+        except Exception as exc:
+            print(f"单帧图像保存失败: {exc}")
 
     def _save_as_tiff(self, frames, filename):
         import tifffile

@@ -37,7 +37,7 @@ if str(PROJECT_ROOT) not in sys.path:
 class AcquisitionCoreTests(unittest.TestCase):
     """验证单次采集核心在正常、异常和取消路径下都能保持硬件清理顺序。"""
 
-    def test_z_scan_uses_task_selected_laser_wavelength(self):
+    def test_z_scan_uses_task_laser_and_restores_formal_name_from_prepared_metadata(self):
         from sim_control.acquisition_core import run_single_acquisition
         from sim_control.models import DaqLineConfig, PatternPreparationResult, SimTaskConfig, ZScanConfig
         from sim_control.z_scan_core import ZScanResult
@@ -51,9 +51,18 @@ class AcquisitionCoreTests(unittest.TestCase):
         formal = PatternPreparationResult(
             pattern_files=["formal"] * 9,
             handles=[-1],
-            metadata={"mode": "running_order", "running_order_index": 3},
+            metadata={
+                "mode": "running_order", "running_order_index": 3,
+                "running_order_name": "561_1.75_2d_10ms",
+            },
         )
         zscan = PatternPreparationResult(handles=[-1], metadata={"mode": "running_order"})
+        slm = mock.Mock()
+        slm.select_running_order.return_value = {
+            "running_order_index": 3,
+            "running_order_name": "561_1.75_2d_10ms",
+            "activation_type": 4,
+        }
         stage = mock.Mock()
         stage.z_acquisition_session = None
         stage.is_connected = True
@@ -64,12 +73,12 @@ class AcquisitionCoreTests(unittest.TestCase):
             "sim_control.acquisition_core.run_z_scan",
             return_value=ZScanResult(best_z_um=0.0, focus_curve=[], exposure_actual_us=7_884),
         ) as run_z_scan_mock:
-            run_single_acquisition(
+            batch = run_single_acquisition(
                 task=task,
                 daq_config=DaqLineConfig(),
                 pattern_result=formal,
                 camera=camera,
-                slm=mock.Mock(),
+                slm=slm,
                 daq=mock.Mock(),
                 stage_adapter=stage,
                 z_scan_config=ZScanConfig(enabled=True, start_um=0.0, step_um=0.5, num_steps=1),
@@ -77,6 +86,9 @@ class AcquisitionCoreTests(unittest.TestCase):
             )
 
         self.assertEqual(run_z_scan_mock.call_args.kwargs["laser_wavelength_nm"], 561)
+        self.assertEqual(task.running_order_name, "")
+        self.assertEqual(batch.metadata["running_order_name"], "561_1.75_2d_10ms")
+        slm.select_running_order.assert_called_once_with(3)
 
     def test_z_scan_failure_restores_formal_running_order_before_reraising(self):
         from sim_control.acquisition_core import run_single_acquisition
@@ -114,7 +126,7 @@ class AcquisitionCoreTests(unittest.TestCase):
                         metadata={
                             "mode": "running_order",
                             "running_order_index": 3,
-                            "running_order_name": "488_3.5_2d_10ms",
+                            "running_order_name": "488_1.75_2d_10ms",
                         },
                     ),
                     camera=mock.Mock(),
@@ -126,7 +138,7 @@ class AcquisitionCoreTests(unittest.TestCase):
                     z_scan_config=ZScanConfig(start_um=0.0, step_um=0.5, num_steps=3),
                     z_scan_pattern_result=PatternPreparationResult(
                         handles=[-1],
-                        metadata={"mode": "running_order", "running_order_name": "488_3.5_2d_zscan3p_8ms"},
+                        metadata={"mode": "running_order", "running_order_name": "488_1.75_2d_zscan3p_8ms"},
                     ),
                 )
 
@@ -167,7 +179,7 @@ class AcquisitionCoreTests(unittest.TestCase):
                         metadata={
                             "mode": "running_order",
                             "running_order_index": 3,
-                            "running_order_name": "488_3.5_2d_10ms",
+                            "running_order_name": "488_1.75_2d_10ms",
                         },
                     ),
                     camera=mock.Mock(),
@@ -179,7 +191,7 @@ class AcquisitionCoreTests(unittest.TestCase):
                     z_scan_config=ZScanConfig(start_um=0.0, step_um=0.5, num_steps=3),
                     z_scan_pattern_result=PatternPreparationResult(
                         handles=[-1],
-                        metadata={"mode": "running_order", "running_order_name": "488_3.5_2d_zscan3p_8ms"},
+                        metadata={"mode": "running_order", "running_order_name": "488_1.75_2d_zscan3p_8ms"},
                     ),
                 )
 
@@ -224,7 +236,7 @@ class AcquisitionCoreTests(unittest.TestCase):
                         metadata={
                             "mode": "running_order",
                             "running_order_index": 3,
-                            "running_order_name": "488_3.5_2d_10ms",
+                            "running_order_name": "488_1.75_2d_10ms",
                         },
                     ),
                     camera=mock.Mock(),
@@ -236,7 +248,7 @@ class AcquisitionCoreTests(unittest.TestCase):
                     z_scan_config=ZScanConfig(start_um=0.0, step_um=0.5, num_steps=3),
                     z_scan_pattern_result=PatternPreparationResult(
                         handles=[-1],
-                        metadata={"mode": "running_order", "running_order_name": "488_3.5_2d_zscan3p_8ms"},
+                        metadata={"mode": "running_order", "running_order_name": "488_1.75_2d_zscan3p_8ms"},
                     ),
                 )
 

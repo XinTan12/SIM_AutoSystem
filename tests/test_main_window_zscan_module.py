@@ -30,6 +30,7 @@ sys.modules.setdefault("mvsdk", types.ModuleType("mvsdk"))
 sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
 
 from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting  # noqa: E402
+from sim_control.config_store import CURRENT_CONFIG_VERSION  # noqa: E402
 from sim_control.models import AppConfig, ZScanConfig, Z_SCAN_EXPOSURE_PRESETS_MS  # noqa: E402
 from tests.test_ui_regressions import load_windows_gui_fonts  # noqa: E402
 
@@ -505,7 +506,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                         loaded = legacy_main.load_app_config(host.sim_app_config.config_path)
                         self.assertEqual(loaded.z_scan.direction, direction)
                         self.assertEqual(loaded.z_scan.num_steps, 2 * single_side_layers)
-                        self.assertEqual(loaded.config_version, 19)
+                        self.assertEqual(loaded.config_version, CURRENT_CONFIG_VERSION)
                         self.assertFalse(loaded.z_scan.return_to_initial_z)
                         self.assertTrue(loaded.z_scan.enabled)
                         self.assertFalse(loaded.z_scan.select_focus_plane)
@@ -1167,8 +1168,9 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             event.accept.assert_not_called()
             host.sim_acquisition_controller.stop.assert_called_once()
             host.sim_acquisition_controller.shutdown.assert_not_called()
-            self.assertEqual(later.call_count, 2)
-            later.assert_called_with(50, host.close)
+            self.assertEqual(later.call_count, 1)
+            self.assertEqual(later.call_args.args[0], 50)
+            self.assertTrue(callable(later.call_args.args[1]))
         finally:
             host.close()
 
@@ -1176,7 +1178,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         host = _ZScanHost()
         try:
             cases = [
-                ("z_position_completed_batch_preserved", {"output_paths": ["F:/data/raw-0001.tif"]}, "完整 SIM9 已保留", "F:/data/raw-0001.tif"),
+                ("z_position_completed_batch_preserved", {"output_paths": ["F:/data/1_488_1.09_10ms_512.tif"]}, "完整 SIM9 已保留", "F:/data/1_488_1.09_10ms_512.tif"),
                 ("z_position_report_failed", {"errors": ["disk full", "report incomplete"]}, "保存失败", "disk full\nreport incomplete"),
                 ("z_position_report_finalizing", {"message": "Waiting for writer"}, "正在保存", "Waiting for writer"),
             ]

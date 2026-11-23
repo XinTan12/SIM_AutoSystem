@@ -1,7 +1,6 @@
 import sys
 import time
-from PyQt5.QtCore import QObject, pyqtSignal, QThread,Qt, Q_ARG,QMetaObject,pyqtSlot,QTimer
-from time import sleep
+from PyQt5.QtCore import QObject, pyqtSignal, QThread,Qt,QMetaObject,pyqtSlot,QTimer
 import threading
 from PyQt5.QtSerialPort import QSerialPort
 from threading import Lock
@@ -52,15 +51,18 @@ class MCUTriggerWorker(QObject):
     #当信号发生时，将当前帧的前第5帧的ROI图像（深拷贝）作为背景图，每次促发capture信号都更新
     signal_sCMOS_BgUpdata_captureTrigger = pyqtSignal()
     # 促发sCMOS的ROI背景更新，
+    signal_shutdown_finished = pyqtSignal()
     def __init__(self, parent = None):
         super().__init__(parent)
         print("MCU线程初始化",threading.current_thread().ident)
-        #创建一个
-        self.MCUSerialPort = QSerialPort()
+        # QSerialPort 必须在 worker 真正执行的线程内创建；测试可在此处注入 fake port。
+        self.MCUSerialPort = None
         #MCUSerialPort定义串口状态 0：未打开， 1已打开， 2串口关闭
         self.MCUPort_state = 0
         self.lock = Lock()  # 创建一个线程锁
         self.isReleaseSaveVedio = False
+        self._stopping = False
+        self._generation = 0
 
     @staticmethod
     def _mcu_frame(command, duration_ms):
@@ -73,13 +75,42 @@ class MCUTriggerWorker(QObject):
 
     def _write_mcu_frame(self, frame):
         with self.lock:
+            if self._stopping or self.MCUSerialPort is None:
+                return
             self.MCUSerialPort.clear()
             self.MCUSerialPort.write(frame)
             self.MCUSerialPort.flush()
 
+    def _schedule(self, delay_ms, callback):
+        """安排带生命周期代际保护的 worker 定时回调。"""
+        generation = self._generation
+
+        def guarded_callback():
+            if self._stopping or generation != self._generation:
+                return
+            callback()
+
+        QTimer.singleShot(int(delay_ms), Qt.PreciseTimer, guarded_callback)
+
+    def _close_serial_port(self):
+        port = self.MCUSerialPort
+        if port is None:
+            return False
+        try:
+            is_open = bool(port.isOpen())
+        except AttributeError:
+            is_open = True
+        if is_open:
+            port.close()
+        return is_open
+
     #连接单片机串口
     def slot_btn_portConnect(self,parameter):
+        if self._stopping:
+            return
         if self.MCUPort_state == 0:
+            if self.MCUSerialPort is None:
+                self.MCUSerialPort = QSerialPort(self)
             self.MCUSerialPort.setPortName(parameter["comPort"])
             self.MCUSerialPort.setBaudRate(int(parameter['baud']))
             self.MCUSerialPort.setDataBits(int(parameter['data']))
@@ -96,9 +127,22 @@ class MCUTriggerWorker(QObject):
                 self.signal_btn_portConnect_MCU_state.emit(0)
         else:
             print("单片机串口关闭")
+            self._generation += 1
             self.MCUPort_state = 0
-            self.MCUSerialPort.close()
+            self._close_serial_port()
             self.signal_btn_portConnect_MCU_state.emit(2)
+
+    @pyqtSlot()
+    def slot_shutdown(self):
+        """在 MCU worker 线程内关闭串口并终止所有迟到定时器。"""
+        self._stopping = True
+        self._generation += 1
+        was_open = self.MCUPort_state == 1
+        self.MCUPort_state = 0
+        self._close_serial_port()
+        if was_open:
+            self.signal_btn_portConnect_MCU_state.emit(2)
+        self.signal_shutdown_finished.emit()
     """+++++++++++++++++++++++++++++++++++++++++++
                 细胞筛选的主要逻辑
     0. 分析Cell flow through ROI中Capture ROI 返回为目标细胞的结果时(只有一个目标形状的细胞在cell flow through ROI 中的 capture ROI) 》开启capture trigger,并发送sCMOS背景更新信号》等待目标捕获间隔时间后启动trapped ROI分析
@@ -130,12 +174,12 @@ class MCUTriggerWorker(QObject):
         elif imageProcessing_way == 1:# 得到trapped ROI的结果
             if finish_state == 1: #捕获成功，有细胞出现
                 # 延迟trapBalance_Time后再进入function等待
-                QTimer.singleShot(self.trapBalance_Time, Qt.PreciseTimer, self.slot_btn_triggerFunction)
+                self._schedule(self.trapBalance_Time, self.slot_btn_triggerFunction)
                 print(f"trap成功，延迟{self.trapBalance_Time}ms后启动Function等待")
             else: #没有出现细胞
                 if self.runModel == 2: #连续筛选
                     self.triggerRelease_autoVersion() # 释放trap
-                    QTimer.singleShot(20,Qt.PreciseTimer,lambda:self.signal_setImageProcessingWay_MCUThread.emit(0) ) # 间隔20ms后再重新回到capture ROI的图像处理
+                    self._schedule(20, lambda:self.signal_setImageProcessingWay_MCUThread.emit(0) ) # 间隔20ms后再重新回到capture ROI的图像处理
                     print(f"连续筛选未发现trapped 细胞 返回 capture 细胞识别了")
                 else: #单次筛选
                     # 单次模式下 trapped ROI 未识别到细胞时，直接停止，不发送 release。
@@ -150,7 +194,7 @@ class MCUTriggerWorker(QObject):
                 if self.runModel == 2: #连续筛选
                     self.isReleaseSaveVedio = True #空释放的时候不需要录像
                     self.triggerRelease_autoVersion() # 释放trapped
-                    QTimer.singleShot(20,Qt.PreciseTimer,lambda:self.signal_setImageProcessingWay_MCUThread.emit(0) ) # 间隔20ms后再重新回到capture ROI的图像处理
+                    self._schedule(20, lambda:self.signal_setImageProcessingWay_MCUThread.emit(0) ) # 间隔20ms后再重新回到capture ROI的图像处理
                 else: #单次筛选
                     self.isReleaseSaveVedio = True
                     self.triggerRelease_autoVersion() # 释放trapped细胞
@@ -160,7 +204,7 @@ class MCUTriggerWorker(QObject):
                 if self.runModel == 2: #连续筛选
                     self.isReleaseSaveVedio = True
                     self.triggerRelease_autoVersion() # 释放trapped
-                    QTimer.singleShot(20,Qt.PreciseTimer,lambda:self.signal_setImageProcessingWay_MCUThread.emit(0) ) # 间隔20ms后再重新回到capture ROI的图像处理
+                    self._schedule(20, lambda:self.signal_setImageProcessingWay_MCUThread.emit(0) ) # 间隔20ms后再重新回到capture ROI的图像处理
                 else: #单次筛选
                     self.isReleaseSaveVedio = True
                     self.triggerRelease_autoVersion() # 释放trapped细胞
@@ -171,9 +215,8 @@ class MCUTriggerWorker(QObject):
             #先长时Release, 再在releaseTime后切到Release+Sort
             self.isReleaseSaveVedio = True
             self.slot_btn_triggerReleaseSort()
-            QTimer.singleShot(
+            self._schedule(
                 int(self.releaseTime) + 1,
-                Qt.PreciseTimer,
                 lambda: self.signal_setImageProcessingWay_MCUThread.emit(4),
             ) # Release+Sort真正发出后再开启Collected ROI筛选
         elif imageProcessing_way == 4: # Collected ROI分析完成
@@ -223,7 +266,7 @@ class MCUTriggerWorker(QObject):
             self.signal_btn_triggerCapture_finish.emit()
 
         # 🚀 使用高精度非阻塞定时器
-        QTimer.singleShot(delay_ms, Qt.PreciseTimer, finish_capture)
+        self._schedule(delay_ms, finish_capture)
 
     @pyqtSlot()
     def triggerRelease_autoVersion(self): 
@@ -240,7 +283,7 @@ class MCUTriggerWorker(QObject):
         if self.isReleaseSaveVedio:
             self.signal_sendTriggerforVideoSaving.emit()
             
-        QTimer.singleShot(delay_ms, Qt.PreciseTimer, finish_release)
+        self._schedule(delay_ms, finish_release)
 
 
     @pyqtSlot()
@@ -255,7 +298,7 @@ class MCUTriggerWorker(QObject):
             self.signal_btn_triggerRelease_finish.emit()
             self.isReleaseSaveVedio = False
 
-        QTimer.singleShot(delay_ms, Qt.PreciseTimer, finish_manual_release)
+        self._schedule(delay_ms, finish_manual_release)
            
 
     @pyqtSlot()
@@ -272,7 +315,7 @@ class MCUTriggerWorker(QObject):
         if self.isReleaseSaveVedio:
             self.signal_sendTriggerforVideoSaving.emit()
 
-        QTimer.singleShot(delay_ms, Qt.PreciseTimer, finish_releaseSort)
+        self._schedule(delay_ms, finish_releaseSort)
 
     @pyqtSlot()
     def slot_btn_triggerReleaseSort(self):
@@ -294,18 +337,15 @@ class MCUTriggerWorker(QObject):
                 self.signal_btn_triggerReleaseSort_finish.emit()
                 self.isReleaseSaveVedio = False
 
-            QTimer.singleShot(int(self.releaseSortTime), Qt.PreciseTimer, finish_releaseSort)
+            self._schedule(int(self.releaseSortTime), finish_releaseSort)
 
-        QTimer.singleShot(int(self.releaseTime), Qt.PreciseTimer, finish_release)
+        self._schedule(int(self.releaseTime), finish_release)
 
     # Function阶段只等待functionTime, 不发送任何单片机串口指令。
     @pyqtSlot()
     def slot_btn_triggerFunction(self):
         # 仅等待functionTime，不做硬件trigger
-        QTimer.singleShot(
-            self.functionTime, Qt.PreciseTimer,
-            self._finish_function_trigger
-        )
+        self._schedule(self.functionTime, self._finish_function_trigger)
 
     def _finish_function_trigger(self):
         """function等待结束后发送回主线程手动判定是否为目标细胞，勾选框决定的"""
@@ -317,57 +357,56 @@ class MCUTriggerWorker(QObject):
     def slot_btn_rinseChannelCapture(self):
         """长时间的给压力"""
         self._write_mcu_frame(self._mcu_frame(MCU_CMD_CAPTURE, MCU_TIME_CONTINUOUS))
-        time.sleep(0.1)
-        # 清空串口缓冲区
-        self.MCUSerialPort.clear()
+        self._schedule(100, self._clear_serial)
     @pyqtSlot()
     def slot_btn_rinseChannelRelease(self):
         """长时间的给压力"""
         self._write_mcu_frame(self._mcu_frame(MCU_CMD_RELEASE, MCU_TIME_CONTINUOUS))
-        time.sleep(0.1)
-        # 清空串口缓冲区
-        self.MCUSerialPort.clear()
+        self._schedule(100, self._clear_serial)
     @pyqtSlot()
     def slot_btn_rinseChannelSort(self):
         """长时间的给压力"""
         self._write_mcu_frame(self._mcu_frame(MCU_CMD_SORT, MCU_TIME_CONTINUOUS))
-        time.sleep(0.1)
-        # 清空串口缓冲区
-        self.MCUSerialPort.clear()
+        self._schedule(100, self._clear_serial)
 
     @pyqtSlot()
     def slot_btn_rinseChannelReleaseSort(self):
         """长时间的给压力"""
         self._write_mcu_frame(self._mcu_frame(MCU_CMD_RELEASE_SORT, MCU_TIME_CONTINUOUS))
-        time.sleep(0.1)
-        # 清空串口缓冲区
-        self.MCUSerialPort.clear()
+        self._schedule(100, self._clear_serial)
 
     @pyqtSlot()
     def slot_btn_rinseChannel_OFF(self):
         self._write_mcu_frame(self._mcu_frame(MCU_CMD_OFF, MCU_TIME_CONTINUOUS))
-        time.sleep(0.1)
-        # 清空串口缓冲区
-        self.MCUSerialPort.clear()
+        self._schedule(100, self._clear_serial)
+
+    def _clear_serial(self):
+        if self.MCUSerialPort is not None and not self._stopping:
+            self.MCUSerialPort.clear()
 
 class MCUTriggerThread(QThread):
     def __init__(self):
         super().__init__()  # 正确初始化父类QThread
         self.worker = MCUTriggerWorker()
         self.worker.moveToThread(self)
+        # worker 在自己的线程完成串口关闭后直接请求 QThread 退出，避免 queued
+        # quit 在关闭阶段因事件循环已被占用而迟迟不执行。
+        self.worker.signal_shutdown_finished.connect(self.quit, Qt.DirectConnection)
+        self._stop_requested = False
     
     def start(self):
+        if self.isRunning():
+            return
+        self._stop_requested = False
         super().start()
     
-    def stop(self):
-        if self.worker.MCUSerialPort.isOpen():
-            self.worker.MCUSerialPort.close()
-            QMetaObject.invokeMethod(
-                self.worker,
-                "signal_btn_portConnect_MCU_state",
-                Qt.QueuedConnection,
-                Q_ARG(object, 2)
-            )
-        self.quit()  # 发送退出信号
-        self.wait()  # 等待线程结束
-        print("关闭了线程")
+    def stop(self, wait=False, timeout_ms=2000):
+        """在线程内部关闭串口；默认异步，避免 GUI 直接访问 QSerialPort。"""
+        if not self.isRunning():
+            return True
+        if not self._stop_requested:
+            self._stop_requested = True
+            QMetaObject.invokeMethod(self.worker, "slot_shutdown", Qt.QueuedConnection)
+        if wait:
+            return bool(self.wait(max(0, int(timeout_ms))))
+        return True

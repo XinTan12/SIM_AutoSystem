@@ -477,7 +477,7 @@ class TestZStackAsyncWriter(unittest.TestCase):
                     frame_shape=(4, 5),
                     wavelength_nm=488,
                     exposure_us=30_000,
-                    running_order="488_3.5_2d_30ms",
+                    running_order="488_1.75_2d_30ms",
                 )
             )
             writer.submit_z_layer(0, _stack(0), 0.0, 0.01, "b0")
@@ -701,7 +701,7 @@ class TestZStackAsyncWriter(unittest.TestCase):
                     frame_shape=(4, 5),
                     wavelength_nm=561,
                     exposure_us=12_345,
-                    running_order="561_3.5_2d_14ms",
+                    running_order="561_1.75_2d_14ms",
                 )
             )
             writer.submit_z_layer(0, _stack(10), 1.0, 1.01, "batch-a", timestamp="2026-08-22T01:02:03Z")
@@ -725,7 +725,7 @@ class TestZStackAsyncWriter(unittest.TestCase):
                     self.assertAlmostEqual(metadata["measured_z_um"], 1.01 + 0.3 * plane_index)
                     self.assertEqual(metadata["wavelength_nm"], 561)
                     self.assertEqual(metadata["exposure_us"], 12_345)
-                    self.assertEqual(metadata["running_order"], "561_3.5_2d_14ms")
+                    self.assertEqual(metadata["running_order"], "561_1.75_2d_14ms")
                     self.assertEqual(int(page.asarray()[0, 0]), 10 if plane_index == 0 else 20)
 
     def test_bigtiff_threshold_is_injectable(self) -> None:

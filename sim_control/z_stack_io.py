@@ -1,4 +1,4 @@
-"""Bounded asynchronous persistence for Z-stack and focus-scan series.
+"""Bounded asynchronous persistence for SIM Z-stacks, widefield and focus scans.
 
 Capture-side submission validates and copies a complete plane, then returns as
 soon as a stop-aware bounded queue accepts it.  A dedicated writer thread owns
@@ -28,7 +28,7 @@ import numpy as np
 import tifffile
 
 
-SeriesKind = Literal["zstack", "focus"]
+SeriesKind = Literal["zstack", "focus", "widefield"]
 SeriesOutcome = Literal["complete", "cancelled", "failed"]
 
 DEFAULT_BIGTIFF_THRESHOLD_BYTES = 4 * 1024**3 - 32 * 1024**2
@@ -71,6 +71,10 @@ class SeriesWriteJob:
     exposure_us: int
     running_order: str
     csv_path: Path | None = None
+
+    @property
+    def frames_per_layer(self) -> int:
+        return 9 if self.kind == "zstack" else 1
 
 
 @dataclass(frozen=True)
@@ -148,7 +152,7 @@ def _join_messages(*messages: str) -> str:
 
 
 class ZStackAsyncWriter:
-    """Serialize one active Z-stack or focus series on a bounded worker queue."""
+    """Serialize one active acquisition series on a bounded worker queue."""
 
     def __init__(
         self,
@@ -262,8 +266,8 @@ class ZStackAsyncWriter:
         self,
         plane_index: int,
         frames: np.ndarray,
-        requested_z_um: float,
-        measured_z_um: float,
+        requested_z_um: float | None,
+        measured_z_um: float | None,
         batch_id: str,
         *,
         timestamp: str | None = None,
@@ -271,20 +275,30 @@ class ZStackAsyncWriter:
         stop_event: threading.Event | None = None,
         diagnostics: dict[str, Any] | None = None,
     ) -> None:
-        """Validate and enqueue one complete ``(9, H, W) uint16`` plane."""
+        """Enqueue one SIM9 or widefield plane. A single widefield image may omit Z."""
 
         with self._client_lock:
             self._raise_terminal_in_progress_locked()
         deadline = self._operation_deadline(timeout)
         with self._bounded_operation(deadline, stop_event):
             with self._client_lock:
-                spec = self._require_client_job("zstack")
+                spec = self._require_client_job("zstack", "widefield")
                 self._drain_completions_locked()
                 self._raise_client_failure()
                 self._validate_plane_index(plane_index, spec)
-                self._validate_z_stack_array(frames, spec.frame_shape)
-                requested = self._finite_float(requested_z_um, "requested_z_um")
-                measured = self._finite_float(measured_z_um, "measured_z_um")
+                self._validate_z_stack_array(frames, spec)
+                if requested_z_um is None or measured_z_um is None:
+                    if not (
+                        spec.kind == "widefield"
+                        and spec.total_layers == 1
+                        and requested_z_um is None
+                        and measured_z_um is None
+                    ):
+                        raise ValueError("requested_z_um and measured_z_um are required for this series")
+                    requested = measured = None
+                else:
+                    requested = self._finite_float(requested_z_um, "requested_z_um")
+                    measured = self._finite_float(measured_z_um, "measured_z_um")
                 if not str(batch_id).strip():
                     raise ValueError("batch_id must not be empty")
                 owned_frames = np.array(frames, dtype=np.uint16, order="C", copy=True)
@@ -522,14 +536,15 @@ class ZStackAsyncWriter:
         if not self._thread.is_alive():
             raise RuntimeError("series writer thread is not running")
 
-    def _require_client_job(self, expected_kind: SeriesKind) -> SeriesWriteJob:
+    def _require_client_job(self, *expected_kinds: SeriesKind) -> SeriesWriteJob:
         self._raise_terminal_in_progress_locked()
         self._ensure_open()
         spec = self._client_spec
         if spec is None:
             raise RuntimeError("no active series writer job")
-        if spec.kind != expected_kind:
-            raise RuntimeError(f"active job is {spec.kind!r}, not {expected_kind!r}")
+        if spec.kind not in expected_kinds:
+            expected = " or ".join(repr(kind) for kind in expected_kinds)
+            raise RuntimeError(f"active job is {spec.kind!r}, not {expected}")
         return spec
 
     def _raise_terminal_in_progress_locked(self) -> None:
@@ -572,10 +587,10 @@ class ZStackAsyncWriter:
             raise ValueError("plane_index exceeds total_layers")
 
     @staticmethod
-    def _validate_z_stack_array(frames: np.ndarray, frame_shape: tuple[int, int]) -> None:
+    def _validate_z_stack_array(frames: np.ndarray, spec: SeriesWriteJob) -> None:
         if not isinstance(frames, np.ndarray) or frames.dtype != np.uint16:
             raise TypeError("frames must be a numpy.uint16 array")
-        expected = (9, *frame_shape)
+        expected = (spec.frames_per_layer, *spec.frame_shape)
         if frames.shape != expected:
             raise ValueError(f"frames shape must be {expected}, got {frames.shape}")
 
@@ -599,7 +614,7 @@ class ZStackAsyncWriter:
             raise TypeError("spec must be a SeriesWriteJob")
         if not str(spec.job_id).strip():
             raise ValueError("job_id must not be empty")
-        if spec.kind not in {"zstack", "focus"}:
+        if spec.kind not in {"zstack", "focus", "widefield"}:
             raise ValueError(f"unsupported series kind: {spec.kind!r}")
         if int(spec.total_layers) != spec.total_layers or int(spec.total_layers) < 1:
             raise ValueError("total_layers must be a positive integer")
@@ -613,6 +628,8 @@ class ZStackAsyncWriter:
         csv_path = Path(spec.csv_path) if spec.csv_path is not None else None
         if spec.kind == "focus" and csv_path is None:
             csv_path = output_path.with_suffix(".csv")
+        if spec.kind == "widefield" and csv_path is not None:
+            raise ValueError("widefield series only support TIFF output")
         return replace(
             spec,
             job_id=str(spec.job_id),
@@ -804,7 +821,7 @@ class ZStackAsyncWriter:
             resolved_csv = os.path.normcase(os.fspath(spec.csv_path.resolve(strict=False)))
             if resolved_tiff == resolved_csv:
                 raise ValueError("focus TIFF and CSV output paths must be distinct")
-        page_count = spec.total_layers * (9 if spec.kind == "zstack" else 1)
+        page_count = spec.total_layers * spec.frames_per_layer
         expected_bytes = page_count * spec.frame_shape[0] * spec.frame_shape[1] * 2
         output_paths = [spec.output_path]
         if spec.csv_path is not None:
@@ -885,7 +902,7 @@ class ZStackAsyncWriter:
     def _handle_z_layer(self, payload: dict[str, Any]) -> None:
         state = self._require_writer_state()
         plane_index = int(payload["plane_index"])
-        if state.spec.kind != "zstack":
+        if state.spec.kind == "focus":
             raise RuntimeError("received a Z-stack layer for a focus job")
         if state.failure_message:
             self._completion_queue.put(
@@ -931,27 +948,25 @@ class ZStackAsyncWriter:
         assembling = state.spool_path / f"plane-{plane_index:06d}.assembling.tif"
         with tifffile.TiffWriter(assembling) as writer:
             for frame_index, frame in enumerate(payload["frames"]):
-                description = json.dumps(
-                    {
-                        "parent_task_id": state.spec.job_id,
-                        "batch_id": payload["batch_id"],
-                        "plane_index": plane_index,
-                        "frame_index": frame_index,
-                        "requested_z_um": payload["requested_z_um"],
-                        "measured_z_um": payload["measured_z_um"],
-                        "wavelength_nm": state.spec.wavelength_nm,
-                        "exposure_us": state.spec.exposure_us,
-                        "timestamp": payload["timestamp"],
-                        "running_order": state.spec.running_order,
-                        "timestamp_kind": "layer_submission_utc",
-                        "z_diagnostics": payload.get("diagnostics"),
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
+                metadata = {
+                    "parent_task_id": state.spec.job_id,
+                    "batch_id": payload["batch_id"],
+                    "plane_index": plane_index,
+                    "frame_index": frame_index,
+                    "requested_z_um": payload["requested_z_um"],
+                    "measured_z_um": payload["measured_z_um"],
+                    "wavelength_nm": state.spec.wavelength_nm,
+                    "exposure_us": state.spec.exposure_us,
+                    "timestamp": payload["timestamp"],
+                    "running_order": state.spec.running_order,
+                    "timestamp_kind": "layer_submission_utc",
+                    "z_diagnostics": payload.get("diagnostics"),
+                }
+                if state.spec.kind == "widefield":
+                    metadata["capture_mode"] = "widefield"
                 writer.write(
                     frame,
-                    description=description,
+                    description=json.dumps(metadata, ensure_ascii=False, separators=(",", ":")),
                     metadata=None,
                     compression=None,
                     photometric="minisblack",
@@ -1019,7 +1034,7 @@ class ZStackAsyncWriter:
             else:
                 tiff_target = state.spec.output_path
             try:
-                if state.spec.kind == "zstack":
+                if state.spec.kind != "focus":
                     self._merge_z_stack(state, tiff_target, bigtiff)
                     outputs = (tiff_target,)
                 else:

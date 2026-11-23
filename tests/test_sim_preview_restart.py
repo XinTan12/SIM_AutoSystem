@@ -35,6 +35,7 @@
 """
 
 import importlib
+import inspect
 import sys
 import time
 import types
@@ -358,6 +359,7 @@ class SimPreviewRestartTests(unittest.TestCase):
     def _build_save_path_host(self):
         legacy_main = load_legacy_main_module()
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
+        from sim_control.models import ReconstructionConfig
 
         class SavePathHost(legacy_main.MainWindow):
             def __init__(self):
@@ -376,10 +378,16 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.addCleanup(test_directory.cleanup)
         window.sim_app_config = SimpleNamespace(
             selected_laser_nm=488,
+            selected_running_order="488_1.75_2d_10ms",
             camera=SimpleNamespace(exposure_us=10_000, roi_width=512, roi_height=512),
+            z_scan=SimpleNamespace(enabled=False, step_um=0.3),
+            reconstruction=ReconstructionConfig(),
             config_path=str(Path(test_directory.name) / "sim_control_config.json"),
         )
         window.sim_save_next_number = 1
+        window.sim_acquisition_controller = SimpleNamespace(
+            repertoire_profile=SimpleNamespace(mask_radius_mm=1.75),
+        )
         window._loading_configure_settings = False
         window._sim_raw_pending_save_specs = {}
         window.sim_last_preview_frame = None
@@ -392,35 +400,40 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.app.processEvents()
         return window, window
 
-    def test_save_path_filename_uses_prefix_acquisition_fields_and_single_separator(self):
+    def test_save_path_filename_uses_suffix_acquisition_fields_and_single_separator(self):
         host_widget, window = self._build_save_path_host()
         try:
             self.assertEqual(
                 window._sim_save_filename_for_number(
                     1,
-                    prefix="mito-3.5-cos7-",
+                    suffix="mito-3.5-cos7-",
                     wavelength_nm=488,
+                    running_order_name="488_1.75_2d_10ms",
+                    z_scan_enabled=True,
+                    z_scan_step_nm=300,
                     exposure_us=10_000,
                     roi_width=512,
                     roi_height=512,
                 ),
-                "mito-3.5-cos7-488-10ms-512-0001.tif",
+                "1_488_2D-SIM_1.31_zstack(300nm)_10ms_512_100X-NA1.49-Oil_mito-3.5-cos7.tif",
             )
             self.assertEqual(
                 window._sim_save_filename_for_number(
                     12,
-                    prefix="cell",
+                    suffix="",
                     wavelength_nm=561,
+                    running_order_name="561_1.75_2d_5.61ms",
+                    z_scan_enabled=False,
                     exposure_us=5_610,
                     roi_width=512,
                     roi_height=256,
                 ),
-                "cell-561-5.61ms-512x256-0012.tif",
+                "12_561_2D-SIM_1.31_5.61ms_512x256_100X-NA1.49-Oil.tif",
             )
         finally:
             host_widget.close()
 
-    def test_z_scan_series_filename_adds_direction_step_layers_and_focus_csv(self):
+    def test_z_scan_series_filename_adds_step_kind_and_focus_csv(self):
         from sim_control.models import AppConfig, CameraConfig, ZScanConfig
 
         host_widget, window = self._build_save_path_host()
@@ -428,6 +441,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             config = AppConfig(
                 selected_laser_nm=561,
                 camera=CameraConfig(exposure_us=20_000, roi_width=512, roi_height=256),
+                selected_running_order="561_1.75_2d_20ms",
                 z_scan=ZScanConfig(
                     enabled=True,
                     select_focus_plane=False,
@@ -437,7 +451,13 @@ class SimPreviewRestartTests(unittest.TestCase):
                     exposure_preset_ms=8,
                 ),
             )
-            save_spec = {"folder": "data/sim_9frames", "prefix": "cell", "number": 1}
+            save_spec = {
+                "folder": "data/sim_9frames",
+                "suffix": "cell",
+                "number": 1,
+                "z_scan_enabled": True,
+                "z_scan_step_nm": 300,
+            }
 
             zstack_path, zstack_csv = window._sim_z_scan_series_output_paths(
                 save_spec,
@@ -446,7 +466,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             )
             self.assertEqual(
                 zstack_path.name,
-                "cell-561-20ms-512x256-zstack-zstepN300nm-z10-0001.tif",
+                "1_561_2D-SIM_1.31_zstack(300nm)_20ms_512x256_100X-NA1.49-Oil_cell.tif",
             )
             self.assertIsNone(zstack_csv)
 
@@ -458,12 +478,15 @@ class SimPreviewRestartTests(unittest.TestCase):
             )
             self.assertEqual(
                 focus_path.name,
-                "cell-561-7.884ms-512x256-zfocus-zstepN300nm-z10-0001.tif",
+                "1_561_1.31_100X-NA1.49-Oil_(300nm)_7.884ms_512x256_zfocus_cell.tif",
             )
             self.assertEqual(
                 focus_csv.name,
-                "cell-561-7.884ms-512x256-zfocus-zstepN300nm-z10-0001-sml.csv",
+                "1_561_1.31_100X-NA1.49-Oil_(300nm)_7.884ms_512x256_zfocus_cell.sml.csv",
             )
+            final_path = window._sim_raw_output_path_for_spec(save_spec, config)
+            self.assertEqual(final_path, zstack_path)
+            self.assertNotEqual(final_path, focus_path)
 
             config.z_scan.direction = "center"
             config.z_scan.num_steps = 10
@@ -474,7 +497,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             )
             self.assertEqual(
                 center_path.name,
-                "cell-561-20ms-512x256-zstack-zstepC300nm-z11-0001.tif",
+                "1_561_2D-SIM_1.31_zstack(300nm)_20ms_512x256_100X-NA1.49-Oil_cell.tif",
             )
             self.assertIsNone(center_csv)
 
@@ -484,7 +507,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             )
             self.assertEqual(
                 down_path.name,
-                "cell-561-20ms-512x256-zstack-zstepCD300nm-z11-0001.tif",
+                "1_561_2D-SIM_1.31_zstack(300nm)_20ms_512x256_100X-NA1.49-Oil_cell.tif",
             )
             self.assertIsNone(down_csv)
             down_focus, down_focus_csv = window._sim_z_scan_series_output_paths(
@@ -492,9 +515,9 @@ class SimPreviewRestartTests(unittest.TestCase):
             )
             self.assertEqual(
                 down_focus.name,
-                "cell-561-7.884ms-512x256-zfocus-zstepCD300nm-z11-0001.tif",
+                "1_561_1.31_100X-NA1.49-Oil_(300nm)_7.884ms_512x256_zfocus_cell.tif",
             )
-            self.assertEqual(down_focus_csv.name, f"{down_focus.stem}-sml.csv")
+            self.assertEqual(down_focus_csv.name, f"{down_focus.stem}.sml.csv")
         finally:
             host_widget.close()
 
@@ -511,10 +534,10 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertGreaterEqual(label.height(), two_line_height)
         self.assertLessEqual(label.height(), two_line_height + 2)
         self.assertLessEqual(len(label.text().splitlines()), 2)
-        self.assertTrue(label.text().endswith("-0042.tif"))
+        self.assertTrue(Path(label.toolTip()).name.startswith("42_"))
         self.assertEqual(label.toolTip(), str(window._current_sim_raw_save_path()))
 
-    def test_save_path_wired_layout_keeps_long_prefixes_clear_of_browse_and_zscan(self):
+    def test_save_path_wired_layout_keeps_long_suffixes_clear_of_browse_and_zscan(self):
         legacy_main = load_legacy_main_module()
         host, window = self._build_save_path_host()
         try:
@@ -523,15 +546,36 @@ class SimPreviewRestartTests(unittest.TestCase):
             self.app.processEvents()
             ui = window.ui
             self.assertEqual(QtGui.QFontInfo(ui.lbl_main_savePath_preview.font()).family(), "Arial")
-            for prefix in ("cell", "mito-3.5-cos7-night-experiment-field-05-zstack", "W" * 240):
-                with self.subTest(prefix_length=len(prefix)):
+            for suffix in ("cell", "mito-3.5-cos7-night-experiment-field-05-zstack", "W" * 240):
+                with self.subTest(suffix_length=len(suffix)):
                     window._set_sim_save_path_controls(
                         folder=str(Path(window.sim_app_config.config_path).parent),
-                        prefix=prefix, start_number=42, next_number=42,
+                        suffix=suffix, start_number=42, next_number=42,
                     )
                     self.app.processEvents()
                     folder = ui.edit_main_savePath_folder
                     browse = ui.btn_main_savePath_browse
+                    objective = ui.cmb_main_savePath_objective
+                    option = QtWidgets.QStyleOptionComboBox()
+                    objective.initStyleOption(option)
+                    objective_text = objective.style().subControlRect(
+                        QtWidgets.QStyle.CC_ComboBox, option,
+                        QtWidgets.QStyle.SC_ComboBoxEditField, objective,
+                    )
+                    self.assertEqual(
+                        [objective.itemText(index) for index in range(objective.count())],
+                        ["100X NA1.49 Oil", "100X NA1.35 Sil", "60X NA1.2 WI"],
+                    )
+                    for index in range(objective.count()):
+                        self.assertLessEqual(
+                            objective.fontMetrics().horizontalAdvance(objective.itemText(index)),
+                            objective_text.width(),
+                        )
+                    start_edit = ui.spb_main_savePath_startNumber.lineEdit()
+                    self.assertLessEqual(
+                        start_edit.fontMetrics().horizontalAdvance("99999"),
+                        start_edit.contentsRect().width() - 2,
+                    )
                     self.assertFalse(folder.geometry().intersects(browse.geometry()))
                     self.assertLess(folder.geometry().right(), browse.geometry().left())
                     self.assertEqual(browse.width(), 32)
@@ -545,11 +589,14 @@ class SimPreviewRestartTests(unittest.TestCase):
                         QtTest.QTest.mouseClick(browse, QtCore.Qt.LeftButton)
                     choose.assert_called_once()
                     self._assert_save_path_preview_fits_two_lines(window)
-                    if prefix == "cell":
-                        self.assertEqual(ui.lbl_main_savePath_preview.text(), "Next: cell-488-10ms-512-0042.tif")
-                    if len(prefix) == 240:
+                    if suffix == "cell":
+                        self.assertEqual(
+                            ui.lbl_main_savePath_preview.text(),
+                            "Next: 42_488_2D-SIM_1.31_10ms_512_100X-NA1.49-Oil_cell.tif",
+                        )
+                    if len(suffix) == 240:
                         self.assertIn("\u2026", ui.lbl_main_savePath_preview.text())
-                        self.assertIn(prefix, ui.lbl_main_savePath_preview.toolTip())
+                        self.assertIn(suffix, ui.lbl_main_savePath_preview.toolTip())
                     zscan_container = ui.cmb_main_zscan_direction.parentWidget()
                     self.assertLessEqual(zscan_container.geometry().bottom(), ui.grp_zscan.height() - 1)
                     self.assertLessEqual(ui.grp_savePath.geometry().bottom(),
@@ -559,11 +606,11 @@ class SimPreviewRestartTests(unittest.TestCase):
         finally:
             host.close()
 
-    def test_save_path_preview_reflows_on_resize_font_change_and_prefix_edit(self):
+    def test_save_path_preview_reflows_on_resize_font_change_and_suffix_edit(self):
         host, window = self._build_save_path_host()
         try:
             window.setup_sim_save_path_module()
-            window._set_sim_save_path_controls(prefix="W" * 240, next_number=42)
+            window._set_sim_save_path_controls(suffix="W" * 240, next_number=42)
             host.show()
             self.app.processEvents()
             label = window.ui.lbl_main_savePath_preview
@@ -571,6 +618,18 @@ class SimPreviewRestartTests(unittest.TestCase):
             full_path = label.toolTip()
             window.ui.grp_savePath.setFixedWidth(275)
             self.app.processEvents()
+            objective = window.ui.cmb_main_savePath_objective
+            option = QtWidgets.QStyleOptionComboBox()
+            objective.initStyleOption(option)
+            objective_text = objective.style().subControlRect(
+                QtWidgets.QStyle.CC_ComboBox, option,
+                QtWidgets.QStyle.SC_ComboBoxEditField, objective,
+            )
+            self.assertLessEqual(
+                max(objective.fontMetrics().horizontalAdvance(objective.itemText(i))
+                    for i in range(objective.count())),
+                objective_text.width(),
+            )
             self.assertNotEqual(label.text(), original)
             self._assert_save_path_preview_fits_two_lines(window)
             self.assertEqual(label.toolTip(), full_path)
@@ -586,7 +645,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             window.ui.grp_savePath.setFixedWidth(310)
             window.ui.edit_main_savePath_prefix.setText("cell")
             self.app.processEvents()
-            self.assertEqual(label.text(), "Next: cell-488-10ms-512-0042.tif")
+            self.assertEqual(label.text(), "Next: 42_488_2D-SIM_1.31_10ms_512_100X-NA1.49-Oil_cell.tif")
             self._assert_save_path_preview_fits_two_lines(window)
         finally:
             host.close()
@@ -604,7 +663,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             with TemporaryDirectory() as temp_dir:
                 window._set_sim_save_path_controls(
                     folder=temp_dir,
-                    prefix="cell..",
+                    suffix="cell..",
                     start_number=7,
                     next_number=7,
                 )
@@ -612,18 +671,37 @@ class SimPreviewRestartTests(unittest.TestCase):
 
                 self.assertEqual(
                     window._sim_raw_pending_save_specs["task-1"],
-                    {"folder": str(Path(temp_dir)), "prefix": "cell", "number": 7},
+                    {
+                        "folder": str(Path(temp_dir)),
+                        "suffix": "cell",
+                        "number": 7,
+                        "objective_id": "oil_100x",
+                        "z_scan_enabled": False,
+                        "z_scan_step_nm": None,
+                        "mask_radius_mm": 1.75,
+                    },
                 )
                 self.assertEqual(window.sim_save_next_number, 8)
                 self.assertEqual(
                     window.ui.lbl_main_savePath_preview.text(),
-                    "Next: cell-488-10ms-512-0008.tif",
+                    "Next: 8_488_2D-SIM_1.31_10ms_512_100X-NA1.49-Oil_cell.tif",
                 )
                 window.ui.edit_main_savePath_prefix.setText("second")
+                combo = window.ui.cmb_main_savePath_objective
+                combo.setCurrentIndex(combo.findData("wi_60x"))
+                self.assertEqual(window.ui.spb_main_recon_na.value(), 0.79)
                 window._reserve_sim_raw_save_path_for_task("task-2")
                 self.assertEqual(
                     window._sim_raw_pending_save_specs["task-2"],
-                    {"folder": str(Path(temp_dir)), "prefix": "second", "number": 8},
+                    {
+                        "folder": str(Path(temp_dir)),
+                        "suffix": "second",
+                        "number": 8,
+                        "objective_id": "wi_60x",
+                        "z_scan_enabled": False,
+                        "z_scan_step_nm": None,
+                        "mask_radius_mm": 1.75,
+                    },
                 )
                 self.assertEqual(window.sim_save_next_number, 9)
                 self.assertEqual(window.save_current_settings_to_default.call_count, 2)
@@ -633,17 +711,19 @@ class SimPreviewRestartTests(unittest.TestCase):
                     laser_wavelength_nm=561,
                     exposure_us=5_610,
                     stack=np.zeros((9, 256, 512), dtype=np.uint16),
+                    metadata={"running_order_name": "561_1.75_2d_5.61ms"},
                 )
                 window._route_raw_stack_save(batch)
-                expected = str(Path(temp_dir) / "cell-561-5.61ms-512x256-0007.tif")
+                expected = str(Path(temp_dir) / "7_561_2D-SIM_1.31_5.61ms_512x256_100X-NA1.49-Oil_cell.tif")
                 second_batch = SimpleNamespace(
                     task_id="task-2",
                     laser_wavelength_nm=488,
                     exposure_us=10_000,
                     stack=np.zeros((9, 512, 512), dtype=np.uint16),
+                    metadata={"running_order_name": "488_1.75_2d_10ms"},
                 )
                 window._route_raw_stack_save(second_batch)
-                second_expected = str(Path(temp_dir) / "second-488-10ms-512-0008.tif")
+                second_expected = str(Path(temp_dir) / "8_488_2D-SIM_0.79_10ms_512_60X-NA1.2-WI_second.tif")
                 self.assertEqual(emitted, [("task-1", expected), ("task-2", second_expected)])
                 self.assertEqual(window._sim_raw_pending_save_specs, {})
         finally:
@@ -665,11 +745,17 @@ class SimPreviewRestartTests(unittest.TestCase):
             self.assertEqual(window.ui.edit_main_savePath_prefix.text(), "SIM.raw")
             self.assertEqual(window.ui.spb_main_savePath_startNumber.value(), 4)
             self.assertEqual(window.sim_save_next_number, 9)
-            self.assertEqual(window.ui.lbl_main_savePath_preview.text(), "Next: SIM.raw-488-10ms-512-0009.tif")
+            self.assertEqual(
+                window.ui.lbl_main_savePath_preview.text(),
+                "Next: 9_488_2D-SIM_1.31_10ms_512_100X-NA1.49-Oil_SIM.raw.tif",
+            )
 
             window.ui.spb_main_savePath_startNumber.setValue(12)
             self.assertEqual(window.sim_save_next_number, 12)
-            self.assertEqual(window.ui.lbl_main_savePath_preview.text(), "Next: SIM.raw-488-10ms-512-0012.tif")
+            self.assertEqual(
+                window.ui.lbl_main_savePath_preview.text(),
+                "Next: 12_488_2D-SIM_1.31_10ms_512_100X-NA1.49-Oil_SIM.raw.tif",
+            )
         finally:
             host_widget.close()
 
@@ -705,6 +791,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             def sync_camera_config(*, save_to_disk=True):
                 self.assertFalse(save_to_disk)
                 window.sim_app_config.selected_laser_nm = 561
+                window.sim_app_config.selected_running_order = "561_1.75_2d_5.61ms"
                 window.sim_app_config.camera.exposure_us = 5_610
                 window.sim_app_config.camera.roi_width = 512
                 window.sim_app_config.camera.roi_height = 256
@@ -713,9 +800,11 @@ class SimPreviewRestartTests(unittest.TestCase):
 
             legacy_main.MainWindow.on_sim_camera_setting_changed(window)
 
+            label = window.ui.lbl_main_savePath_preview
+            self.assertTrue(label.text().startswith("Next: 1_561_"))
             self.assertEqual(
-                window.ui.lbl_main_savePath_preview.text(),
-                "Next: cell-561-5.61ms-512x256-0001.tif",
+                Path(label.toolTip()).name,
+                "1_561_2D-SIM_1.31_5.61ms_512x256_100X-NA1.49-Oil_cell.tif",
             )
         finally:
             host_widget.close()
@@ -1230,10 +1319,11 @@ class SimPreviewRestartTests(unittest.TestCase):
         app_config = AppConfig(camera=CameraConfig(exposure_us=500_000))
         controller = SimpleNamespace(
             initialize_hardware=mock.Mock(),
+            require_slm_repertoire=lambda: SimpleNamespace(mask_radius_mm=1.75),
             apply_daq_config=mock.Mock(),
             apply_camera_config=mock.Mock(),
             prepare_patterns=mock.Mock(),
-            select_running_order_for_task=mock.Mock(return_value={"running_order_name": "488_3.5_2d_1ms"}),
+            select_running_order_for_task=mock.Mock(return_value={"running_order_name": "488_1.75_2d_1ms"}),
             start_single_acquisition=mock.Mock(return_value="task-1"),
         )
         window = SimpleNamespace(
@@ -1286,10 +1376,11 @@ class SimPreviewRestartTests(unittest.TestCase):
 
         combo = ComboBoxSpy()
         combo.addItem("(none)", None)
-        combo.addItem("488_3.5_2d_imm_f1", 28)
+        combo.addItem("488_1.75_2d_imm_f1", 28)
         combo.setCurrentIndex(1)
         controller = SimpleNamespace(
             start_single_acquisition=mock.Mock(return_value="raw-task-1"),
+            require_slm_repertoire=lambda: SimpleNamespace(mask_radius_mm=1.75),
         )
         app_config = AppConfig()
         app_config.reconstruction.enabled = True
@@ -1308,7 +1399,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_current_acquisition_raw_only=False,
             sim_acquisition_controller=controller,
             sim_app_config=app_config,
-            sim_immediate_ro_items=[{"index": 28, "name": "488_3.5_2d_imm_f1"}],
+            sim_immediate_ro_items=[{"index": 28, "name": "488_1.75_2d_imm_f1"}],
             ui=SimpleNamespace(cmb_SLM_immediateRO=combo),
             sync_sim_camera_config_from_ui=lambda save_to_disk=False: None,
             ensure_sim_runtime=lambda: None,
@@ -1330,18 +1421,28 @@ class SimPreviewRestartTests(unittest.TestCase):
 
         window.stop_immediate_live_mode.assert_called_once_with(reset_dropdown=False)
         window._immediate_live_active_or_pending.assert_called_once_with()
-        self.assertEqual(combo.items, ["(none)", "488_3.5_2d_imm_f1"])
+        self.assertEqual(combo.items, ["(none)", "488_1.75_2d_imm_f1"])
         self.assertEqual(combo.item_data, [None, 28])
         self.assertEqual(combo.currentIndex(), 0)
-        self.assertEqual(window.sim_immediate_ro_items, [{"index": 28, "name": "488_3.5_2d_imm_f1"}])
+        self.assertEqual(window.sim_immediate_ro_items, [{"index": 28, "name": "488_1.75_2d_imm_f1"}])
         window.ensure_sim_raw_stack_save_worker.assert_called_once()
         window.disconnect_sim_reconstruction_worker_from_controller.assert_called_once()
         window.connect_sim_raw_stack_save_worker_to_controller.assert_called_once()
         self.assertTrue(window.sim_current_acquisition_raw_only)
         self.assertEqual(window.sim_current_task_id, "raw-task-1")
-        window._reserve_sim_raw_save_path_for_task.assert_called_once_with("raw-task-1")
-        window._clear_sim_raw_pending_save_path.assert_not_called()
+        controller.start_single_acquisition.assert_called_once()
         start_kwargs = controller.start_single_acquisition.call_args.kwargs
+        z_scan_snapshot = start_kwargs["z_scan_config"]
+        self.assertEqual(z_scan_snapshot, app_config.z_scan)
+        self.assertIsNot(z_scan_snapshot, app_config.z_scan)
+        window._reserve_sim_raw_save_path_for_task.assert_called_once_with(
+            "raw-task-1", z_scan_config=z_scan_snapshot,
+        )
+        self.assertIs(
+            window._reserve_sim_raw_save_path_for_task.call_args.kwargs["z_scan_config"],
+            z_scan_snapshot,
+        )
+        window._clear_sim_raw_pending_save_path.assert_not_called()
         self.assertTrue(start_kwargs["prepare_running_order"])
         self.assertTrue(start_kwargs["initialize_hardware"])
         self.assertTrue(start_kwargs["apply_daq_config"])
@@ -1398,11 +1499,12 @@ class SimPreviewRestartTests(unittest.TestCase):
         app_config.z_scan.select_focus_plane = False
         app_config.z_scan.direction = "center"
         app_config.z_scan.num_steps = 6
-        save_spec = {"folder": "F:/data", "prefix": "cell", "number": 7}
-        output_path = Path("F:/data/cell-zstack-0007.tif")
+        save_spec = {"folder": "F:/data", "suffix": "cell", "number": 7}
+        output_path = Path("F:/data/7_488_NA_(300nm)_10ms_512_zstack_cell.tif")
         controller = SimpleNamespace(
             start_single_acquisition=mock.Mock(),
             start_z_stack_acquisition=mock.Mock(return_value="zstack-task-1"),
+            require_slm_repertoire=lambda: SimpleNamespace(mask_radius_mm=1.75),
         )
         window = SimpleNamespace(
             sim_camera_connected=True,
@@ -1457,10 +1559,13 @@ class SimPreviewRestartTests(unittest.TestCase):
         app_config = AppConfig()
         app_config.z_scan.enabled = True
         app_config.z_scan.select_focus_plane = True
-        save_spec = {"folder": "F:/data", "prefix": "cell", "number": 8}
-        focus_path = Path("F:/data/cell-zfocus-0008.tif")
-        csv_path = Path("F:/data/cell-zfocus-0008-sml.csv")
-        controller = SimpleNamespace(start_single_acquisition=mock.Mock(return_value="focus-task-1"))
+        save_spec = {"folder": "F:/data", "suffix": "cell", "number": 8}
+        focus_path = Path("F:/data/8_488_NA_(300nm)_7.884ms_512_zfocus_cell.tif")
+        csv_path = Path("F:/data/8_488_NA_(300nm)_7.884ms_512_zfocus_cell.sml.csv")
+        controller = SimpleNamespace(
+            start_single_acquisition=mock.Mock(return_value="focus-task-1"),
+            require_slm_repertoire=lambda: SimpleNamespace(mask_radius_mm=1.75),
+        )
         window = SimpleNamespace(
             sim_camera_connected=True,
             sim_slm_connected=True,
@@ -1483,7 +1588,9 @@ class SimPreviewRestartTests(unittest.TestCase):
             connect_sim_raw_stack_save_worker_to_controller=mock.Mock(),
             _reserve_next_sim_save_spec=mock.Mock(return_value=save_spec),
             _sim_z_scan_series_output_paths=mock.Mock(return_value=(focus_path, csv_path)),
-            _sim_save_filename_for_number=mock.Mock(return_value="cell-raw-0008.tif"),
+            _sim_save_filename_for_number=mock.Mock(
+                return_value="8_488_NA_(300nm)_10ms_512_cell.tif"
+            ),
             _normal_sim_save_folder=lambda folder: folder,
             _assign_sim_raw_save_spec_to_task=mock.Mock(),
             _reserve_sim_raw_save_path_for_task=mock.Mock(),
@@ -1500,7 +1607,10 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(start_kwargs["focus_output_path"], focus_path)
         self.assertEqual(start_kwargs["focus_csv_path"], csv_path)
         self.assertEqual(start_kwargs["position_output_directory"], focus_path.parent)
-        self.assertEqual(start_kwargs["raw_output_path"], Path("F:/data/cell-raw-0008.tif"))
+        self.assertEqual(
+            start_kwargs["raw_output_path"],
+            Path("F:/data/8_488_NA_(300nm)_10ms_512_cell.tif"),
+        )
         window._reserve_next_sim_save_spec.assert_called_once()
         window._assign_sim_raw_save_spec_to_task.assert_called_once_with("focus-task-1", save_spec)
         window._reserve_sim_raw_save_path_for_task.assert_not_called()
@@ -1512,6 +1622,7 @@ class SimPreviewRestartTests(unittest.TestCase):
         warnings = []
         controller = SimpleNamespace(
             start_single_acquisition=mock.Mock(return_value="task-1"),
+            require_slm_repertoire=lambda: SimpleNamespace(mask_radius_mm=1.75),
         )
 
         def stop_preview(wait=True):
@@ -1596,7 +1707,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             "stack_shape": [9, 2, 3],
             "stack_dtype": "uint16",
             "metadata": {
-                "running_order_name": "488_3.5_2d_10ms",
+                "running_order_name": "488_1.75_2d_10ms",
                 "z_scan": {
                     "return_outcome": {
                         "requested": True,
@@ -1643,7 +1754,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             status="complete",
             completed_layers=4,
             total_layers=4,
-            output_paths=("F:/data/cell-zstack-0001.tif",),
+            output_paths=("F:/data/1_488_1.31_100X-NA1.49-Oil_(300nm)_10ms_512_zstack_cell.tif",),
             message="",
             return_outcome=SimpleNamespace(
                 requested=True,
@@ -1683,7 +1794,7 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(window._sim_z_stack_acquisition_pending, {})
         information.assert_called_once()
         self.assertIn("4/4", information.call_args.args[2])
-        self.assertIn("cell-zstack-0001.tif", information.call_args.args[2])
+        self.assertIn("1_488_1.31_100X-NA1.49-Oil_(300nm)_10ms_512_zstack_cell.tif", information.call_args.args[2])
         self.assertIn("Returned to initial Z", information.call_args.args[2])
         runtime_payload = window.update_sim_runtime_status_widgets.call_args.args[1]
         self.assertTrue(runtime_payload["return_outcome"]["succeeded"])
@@ -1696,7 +1807,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             status="failed",
             completed_layers=3,
             total_layers=10,
-            output_paths=("F:/data/cell-0001.partial-z3of10.tif",),
+            output_paths=("F:/data/1_488_1.31_100X-NA1.49-Oil_(300nm)_10ms_512_zstack_cell.partial-z3of10.tif",),
             message="camera failed",
             return_outcome=SimpleNamespace(
                 requested=True,
@@ -1744,7 +1855,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             "task_id": "raw-task-2",
             "stack_shape": [9, 2, 3],
             "stack_dtype": "uint16",
-            "metadata": {"running_order_name": "488_3.5_2d_10ms"},
+            "metadata": {"running_order_name": "488_1.75_2d_10ms"},
         }
         status_updates = []
         restore_calls = []
@@ -1795,98 +1906,107 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertNotIn("raw_stack_saving", status_updates)
         self.assertNotIn("reconstruction_starting", status_updates)
 
-    def test_slm_ro_mismatch_disconnects_half_connected_adapter_and_allows_refresh(self):
+    def test_slm_ro_mismatch_keeps_connection_and_refreshes_reloaded_repertoire(self):
         legacy_main = load_legacy_main_module()
-        from sim_control.errors import HardwareError
-        from sim_control.models import AppConfig, CameraConfig
+        from sim_control.models import AppConfig, BackendConfig, CameraConfig
 
-        error_message = "No matching SLM running order found for 488 nm, 10 ms bucket, pitch 3.5, mode 2d."
-        config = AppConfig(camera=CameraConfig(exposure_us=10_000))
+        config = AppConfig(
+            backend=BackendConfig(simulation_mode=True),
+            camera=CameraConfig(exposure_us=10_000),
+        )
         config.config_path = "dummy.json"
         config.selected_laser_nm = 488
         config.selected_running_order = "stale_ro"
-        initial_slm = {"display": "R11 selected", "path": "r11-initial"}
-        refreshed_slm = {"display": "R11 refreshed", "path": "r11-refreshed"}
-        controller = SimpleNamespace(
-            is_busy=False,
-            reset_all_daq_low=mock.Mock(),
-            connect_slm=mock.Mock(),
-            refresh_immediate_running_orders=mock.Mock(),
-            select_running_order_for_task=mock.Mock(side_effect=HardwareError(error_message)),
-            list_immediate_running_orders=mock.Mock(),
-            disconnect_slm=mock.Mock(),
-            refresh_available_slm_devices=mock.Mock(return_value=[refreshed_slm]),
+        window = QtWidgets.QWidget()
+        self.addCleanup(window.close)
+        controller = legacy_main.SimAcquisitionController(config.backend)
+        self.addCleanup(controller.shutdown)
+        slm = controller.slm_adapter
+        # An identifiable board can still lack the requested exposure bucket.
+        slm._running_orders[:] = ["488_1.75_2d_50ms", "488_1.75_2d_imm_3dir"]
+        window.sim_app_config = config
+        window.sim_acquisition_controller = controller
+        window.sim_slm_connected = False
+        window.sim_available_slms = controller.refresh_available_slm_devices()
+        window.sim_immediate_ro_items = [{"index": 99, "name": "488_stale_imm"}]
+        window.ensure_sim_runtime = mock.Mock(return_value=True)
+        window._init_recon_module_from_config = mock.Mock()
+        window.refresh_sim_settings_summary = mock.Mock()
+        window._refresh_sim_save_path_preview = mock.Mock()
+        window.update_sim_camera_action_buttons = mock.Mock()
+        window.ui = SimpleNamespace(
+            cmb_SLM_device=QtWidgets.QComboBox(window),
+            btn_SLM_refresh=QtWidgets.QPushButton(window),
+            btn_SLM_connection=QtWidgets.QPushButton(window),
+            cmb_SLM_immediateRO=QtWidgets.QComboBox(window),
         )
-        window = SimpleNamespace(
-            sim_slm_connected=False,
-            sim_available_slms=[initial_slm],
-            sim_acquisition_in_progress=False,
-            sim_preview_stop_in_progress=False,
-            sim_immediate_ro_items=[{"index": 99, "name": "488_stale_imm"}],
-            sim_acquisition_controller=controller,
-            sim_app_config=config,
-            ensure_sim_runtime=mock.Mock(),
-            refresh_sim_settings_summary=mock.Mock(),
-            _slm_connect_thread=None,
-            _slm_connect_worker=None,
-            ui=SimpleNamespace(
-                cmb_SLM_device=ComboBoxSpy(current_index=0),
-                btn_SLM_refresh=ButtonSpy(),
-                btn_SLM_connection=ButtonSpy(),
-                cmb_SLM_immediateRO=ComboBoxSpy(),
-            ),
-        )
-        window._reset_immediate_ro_dropdown = lambda: legacy_main.MainWindow._reset_immediate_ro_dropdown(window)
-        window.update_sim_slm_controls = lambda: legacy_main.MainWindow.update_sim_slm_controls(window)
-        window.refresh_sim_slm_devices = (
-            lambda show_dialog_on_error=False: legacy_main.MainWindow.refresh_sim_slm_devices(
-                window, show_dialog_on_error=show_dialog_on_error
-            )
-        )
+        device = window.sim_available_slms[0]
+        window.ui.cmb_SLM_device.addItem(device["display"])
+        window.ui.cmb_SLM_immediateRO.addItem("488_stale_imm", 99)
+        for name in (
+            "_reset_immediate_ro_dropdown", "update_sim_slm_controls",
+            "refresh_immediate_ro_dropdown", "refresh_sim_slm_devices",
+            "_on_sim_hardware_command_thread_finished",
+        ):
+            setattr(window, name, types.MethodType(getattr(legacy_main.MainWindow, name), window))
 
-        warning_messages = []
-        finished = False
-        with mock.patch.object(legacy_main, "save_app_config") as save_mock, mock.patch.object(
-            legacy_main.qw.QMessageBox,
-            "warning",
-            side_effect=lambda _parent, title, message: warning_messages.append((title, message)),
+        with (
+            mock.patch.object(legacy_main, "save_app_config") as save_config,
+            mock.patch.object(legacy_main.qw.QMessageBox, "warning") as warning,
+            mock.patch.object(controller, "reset_all_daq_low", wraps=controller.reset_all_daq_low) as reset_daq,
+            mock.patch.object(slm, "disconnect", wraps=slm.disconnect) as disconnect,
         ):
             try:
                 legacy_main.MainWindow.toggle_sim_slm_connection(window)
-                finished = _wait_for_condition(lambda: window._slm_connect_thread is None)
-            finally:
-                thread = getattr(window, "_slm_connect_thread", None)
-                if thread is not None:
-                    thread.quit()
-                    thread.wait(1000)
-                    window._slm_connect_thread = None
-                    window._slm_connect_worker = None
+                self.assertTrue(_wait_for_condition(lambda: window._slm_connect_thread is None))
+                self.assertIsNone(window._slm_connect_worker)
+                self.assertIsNone(window._slm_connect_bridge)
+                reset_daq.assert_called_once_with()
+                warning.assert_called_once()
+                self.assertEqual(warning.call_args.args[:2], (window, "SIM SLM"))
+                self.assertIn("No matching SLM running order found", warning.call_args.args[2])
+                self.assertIn("10 ms bucket", warning.call_args.args[2])
+                save_config.assert_called_once_with(config, config.config_path)
+                self.assertTrue(slm.is_connected())
+                self.assertEqual(slm.connection_info()["device_path"], device["path"])
+                self.assertTrue(window.sim_slm_connected)
+                self.assertEqual(controller.mask_radius_mm, 1.75)
+                self.assertEqual(config.selected_running_order, "")
+                self.assertEqual(
+                    [item["name"] for item in window.sim_immediate_ro_items],
+                    ["488_1.75_2d_imm_3dir"],
+                )
+                combo = window.ui.cmb_SLM_immediateRO
+                self.assertEqual(combo.count(), 3)
+                self.assertGreater(combo.findText("Test Pattern"), 0)
+                self.assertEqual(combo.currentText(), "(none)")
+                self.assertIsNone(combo.currentData())
+                self.assertTrue(combo.isEnabled())
+                self.assertFalse(window.ui.cmb_SLM_device.isEnabled())
+                self.assertTrue(window.ui.btn_SLM_refresh.isEnabled())
+                self.assertTrue(window.ui.btn_SLM_connection.isEnabled())
+                self.assertEqual(window.ui.btn_SLM_connection.text(), "Disconnect SLM")
 
-        self.assertTrue(finished)
-        self.assertEqual(warning_messages, [("SIM SLM", error_message)])
-        controller.reset_all_daq_low.assert_called_once_with()
-        controller.connect_slm.assert_called_once_with(device_path="r11-initial")
-        controller.refresh_immediate_running_orders.assert_called_once_with()
-        controller.select_running_order_for_task.assert_called_once_with(488, config.camera.exposure_us)
-        controller.list_immediate_running_orders.assert_not_called()
-        controller.disconnect_slm.assert_called_once_with()
-        save_mock.assert_called_once_with(config, config.config_path)
-        window.refresh_sim_settings_summary.assert_called_once_with()
-        controller.refresh_available_slm_devices.assert_called_once_with()
-        self.assertFalse(window.sim_slm_connected)
-        self.assertEqual(window.sim_app_config.selected_running_order, "")
-        self.assertEqual(window.sim_immediate_ro_items, [])
-        self.assertEqual(window.ui.cmb_SLM_immediateRO.items, ["(none)"])
-        self.assertEqual(window.ui.cmb_SLM_immediateRO.item_data, [None])
-        self.assertEqual(window.ui.cmb_SLM_immediateRO.currentIndex(), 0)
-        self.assertFalse(window.ui.cmb_SLM_immediateRO.isEnabled())
-        self.assertEqual(window.sim_available_slms, [refreshed_slm])
-        self.assertEqual(window.ui.cmb_SLM_device.items, ["R11 refreshed"])
-        self.assertEqual(window.ui.cmb_SLM_device.currentIndex(), 0)
-        self.assertTrue(window.ui.cmb_SLM_device.isEnabled())
-        self.assertTrue(window.ui.btn_SLM_refresh.enabled)
-        self.assertTrue(window.ui.btn_SLM_connection.enabled)
-        self.assertEqual(window.ui.btn_SLM_connection.text, "Connect SLM")
+                slm.load_repertoire(1.2)
+                self.assertTrue(window.refresh_sim_slm_devices())
+                self.assertTrue(_wait_for_condition(lambda: window._sim_hardware_command_thread is None))
+                warning.assert_called_once()
+                disconnect.assert_not_called()
+                self.assertTrue(slm.is_connected())
+                self.assertEqual(controller.mask_radius_mm, 1.2)
+                self.assertEqual(config.selected_running_order, "488_1.2_2d_10ms")
+                self.assertEqual(combo.currentText(), "(none)")
+                self.assertTrue(combo.isEnabled())
+                index = combo.findText("488_1.2_2d_imm_3dir")
+                self.assertGreater(index, 0)
+                self.assertIsNotNone(combo.itemData(index))
+            finally:
+                for name in ("_slm_connect_thread", "_sim_hardware_command_thread"):
+                    thread = getattr(window, name, None)
+                    if thread is not None:
+                        thread.quit()
+                        thread.wait(1000)
+                self.app.processEvents()
 
     def test_refresh_sim_camera_devices_reuses_connected_camera_without_reenumeration(self):
         legacy_main = load_legacy_main_module()
@@ -2205,7 +2325,10 @@ class SimPreviewRestartTests(unittest.TestCase):
             )
         )
 
-        with mock.patch.object(legacy_main, "save_app_config") as save_mock:
+        with (
+            mock.patch.object(legacy_main, "save_app_config") as save_mock,
+            mock.patch.object(legacy_main.MainWindow, "start_sim_stage_position_polling") as start_z_poll,
+        ):
             legacy_main.MainWindow.btn_sCMOS_connection_function(window)
             from PyQt5.QtTest import QTest
             QTest.qWait(200)
@@ -2215,6 +2338,7 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(camera.roi_height, 2048)
         self.assertEqual(image_size_combo.items, ["2048 x 2048", "1024 x 1024", "512 x 512"])
         save_mock.assert_called()
+        start_z_poll.assert_called_once_with(window)
 
     def test_slot_handle_sim_acquisition_status_refreshes_summary_from_runtime_timing(self):
         legacy_main = load_legacy_main_module()
@@ -2700,6 +2824,57 @@ class SimPreviewControllerTests(unittest.TestCase):
             controller._thread.quit()
             controller._thread.wait(2000)
 
+    def test_controller_can_restart_after_stop_without_recreating_thread(self):
+        """普通 stop 保留事件循环，下一次 start 必须重新进入 worker。"""
+        from sim_control.models import CameraConfig
+        from sim_control.preview import SimPreviewController
+
+        class FakeCamera:
+            def __init__(self):
+                self.preview_active = False
+                self.start_calls = 0
+
+            def start_preview(self, _config):
+                self.preview_active = True
+                self.start_calls += 1
+
+            def read_preview_frame(self, timeout_ms=100):
+                time.sleep(0.01)
+                return [[self.start_calls]]
+
+            def stop_preview(self):
+                self.preview_active = False
+
+        camera = FakeCamera()
+        controller = SimPreviewController(camera)
+        statuses = []
+        controller.signal_status_changed.connect(lambda status, _payload: statuses.append(status))
+
+        def wait_for(status, start_index=0):
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                if status in statuses[start_index:]:
+                    return True
+                QtTest.QTest.qWait(10)
+            return status in statuses[start_index:]
+
+        try:
+            controller.start(CameraConfig(), timeout_ms=10)
+            self.assertTrue(wait_for("preview_started"))
+            controller.stop(wait=False)
+            self.assertTrue(wait_for("preview_stopped"))
+            self.assertTrue(controller._thread.isRunning())
+
+            first_restart_status_index = len(statuses)
+            controller.start(CameraConfig(), timeout_ms=10)
+            self.assertTrue(wait_for("preview_started", first_restart_status_index))
+            self.assertEqual(camera.start_calls, 2)
+            controller.stop(wait=False)
+            self.assertTrue(wait_for("preview_stopped", first_restart_status_index))
+        finally:
+            controller.shutdown(wait=True, timeout_ms=2000)
+
 
 class SimPreviewPollingTests(unittest.TestCase):
     """GUI 主界面 QTimer 轮询 ``take_latest_frame`` 的回归测试。
@@ -2751,7 +2926,7 @@ class SimPreviewPollingTests(unittest.TestCase):
             controller._thread.quit()
             controller._thread.wait(2000)
 
-    def test_render_sim_preview_frame_uses_manual_contrast_when_auto_is_unchecked(self):
+    def test_render_sim_preview_frame_uses_uint16_full_range_when_auto_is_unchecked(self):
         legacy_main = load_legacy_main_module()
         label = QtWidgets.QLabel()
         label.resize(16, 16)
@@ -2761,7 +2936,7 @@ class SimPreviewPollingTests(unittest.TestCase):
         window = SimpleNamespace(
             ui=SimpleNamespace(
                 lb_sCMOS_cameraView=label,
-                spb_sCMOS_displayGray_max=SimpleNamespace(value=lambda: 3000),
+                lbl_sCMOS_maxRawValue=LabelSpy(),
                 chb_sCMOS_autoContrast=SimpleNamespace(isChecked=lambda: False),
             ),
             sim_auto_contrast_state=object(),
@@ -2780,8 +2955,9 @@ class SimPreviewPollingTests(unittest.TestCase):
 
         fast.assert_called_once()
         self.assertEqual(calls[0][2], (16, 16))
-        self.assertEqual(calls[0][3]["gray_max"], 3000)
+        self.assertEqual(calls[0][3]["gray_max"], 65535)
         self.assertFalse(calls[0][3]["auto_contrast"])
+        self.assertEqual(window.ui.lbl_sCMOS_maxRawValue.text, "3000")
         np.testing.assert_array_equal(window.sim_last_preview_frame, frame)
 
     def test_render_sim_preview_frame_uses_auto_contrast_when_checked(self):
@@ -2794,7 +2970,7 @@ class SimPreviewPollingTests(unittest.TestCase):
         window = SimpleNamespace(
             ui=SimpleNamespace(
                 lb_sCMOS_cameraView=label,
-                spb_sCMOS_displayGray_max=SimpleNamespace(value=lambda: 3000),
+                lbl_sCMOS_maxRawValue=LabelSpy(),
                 chb_sCMOS_autoContrast=SimpleNamespace(isChecked=lambda: True),
             ),
             sim_auto_contrast_state=state,
@@ -2812,7 +2988,75 @@ class SimPreviewPollingTests(unittest.TestCase):
         self.assertEqual(fast.call_args.args[1], (16, 16))
         self.assertIs(fast.call_args.kwargs["auto_state"], state)
         self.assertTrue(fast.call_args.kwargs["auto_contrast"])
+        self.assertEqual(fast.call_args.kwargs["gray_max"], 65535)
+        self.assertEqual(window.ui.lbl_sCMOS_maxRawValue.text, "3000")
         np.testing.assert_array_equal(window.sim_last_preview_frame, frame)
+
+    def test_render_sim_preview_frame_reports_raw_uint16_maximum(self):
+        legacy_main = load_legacy_main_module()
+        for maximum in (0, 12345, 65535):
+            with self.subTest(maximum=maximum):
+                camera_view = QtWidgets.QLabel()
+                camera_view.resize(16, 16)
+                maximum_label = LabelSpy()
+                window = SimpleNamespace(
+                    ui=SimpleNamespace(
+                        lb_sCMOS_cameraView=camera_view,
+                        lbl_sCMOS_maxRawValue=maximum_label,
+                        chb_sCMOS_autoContrast=SimpleNamespace(isChecked=lambda: True),
+                    ),
+                    sim_auto_contrast_state=object(),
+                    sim_last_preview_frame=None,
+                )
+                frame = np.array([[0, maximum]], dtype=np.uint16)
+                with mock.patch.object(
+                    legacy_main,
+                    "fast_preview_uint16_to_uint8",
+                    return_value=np.zeros((16, 16), dtype=np.uint8),
+                ):
+                    legacy_main.MainWindow._render_sim_preview_frame(window, frame)
+                self.assertEqual(maximum_label.text, str(maximum))
+
+    def test_clear_sim_preview_resets_raw_maximum_label(self):
+        legacy_main = load_legacy_main_module()
+        maximum_label = LabelSpy()
+        maximum_label.setText("12345")
+        window = SimpleNamespace(
+            ui=SimpleNamespace(
+                lb_sCMOS_cameraView=QtWidgets.QLabel(),
+                lbl_sCMOS_maxRawValue=maximum_label,
+            ),
+            sim_last_preview_frame=np.array([[12345]], dtype=np.uint16),
+            sim_last_preview_sequence=8,
+            sim_auto_contrast_state=SimpleNamespace(reset=mock.Mock()),
+        )
+
+        legacy_main.MainWindow._clear_sim_preview_display(window)
+
+        self.assertEqual(maximum_label.text, "--")
+        self.assertIsNone(window.sim_last_preview_frame)
+        window.sim_auto_contrast_state.reset.assert_called_once()
+
+    def test_sim_camera_gray_max_is_absent_from_settings_and_worker_payload(self):
+        legacy_main = load_legacy_main_module()
+        self.assertNotIn(
+            "spb_sCMOS_displayGray_max",
+            inspect.getsource(legacy_main.MainWindow.collect_current_settings),
+        )
+        self.assertNotIn(
+            "spb_sCMOS_displayGray_max",
+            inspect.getsource(legacy_main.MainWindow.load_configure_settings),
+        )
+        parameter_source = inspect.getsource(legacy_main.MainWindow.update_image_processing_para)
+        self.assertNotIn('sCMOS_para["displayGray_max"]', parameter_source)
+
+    def test_legacy_sim_roi_preview_uses_uint16_full_range(self):
+        from sCMOSCameraThread import ImageProcessor
+
+        frame = np.array([[0, 32768, 65535]], dtype=np.uint16)
+        displayed = ImageProcessor.convert_16bit_to_8bit(None, frame)
+
+        np.testing.assert_array_equal(displayed, np.array([[0, 127, 255]], dtype=np.uint8))
 
 
 class SimCameraSpinBoxCommitTests(unittest.TestCase):
@@ -2949,6 +3193,13 @@ class DaqTestRunnerTests(unittest.TestCase):
         if cls.app is None:
             cls.app = QtWidgets.QApplication([])
 
+    def identified_slm_profile(self, slm_adapter):
+        from sim_control.slm_repertoire import identify_slm_repertoire
+
+        slm_adapter.read_repertoire_name.return_value = "2d_1.75.repz11"
+        slm_adapter.select_running_order.return_value["pattern_result"].metadata = {}
+        return identify_slm_repertoire("2d_1.75.repz11", slm_adapter.list_running_orders())
+
     def test_sim_acquisition_test_selects_running_order_on_shared_slm(self):
         from sim_control.daq_testing import DaqTestRunner
         from sim_control.models import AppConfig
@@ -2956,12 +3207,12 @@ class DaqTestRunnerTests(unittest.TestCase):
         slm_adapter = mock.Mock()
         slm_adapter.is_connected.return_value = True
         slm_adapter.list_running_orders.return_value = [
-            (0, "488_3.5_2d_10ms"),
-            (1, "488_3.5_2d_50ms"),
+            (0, "488_1.75_2d_10ms"),
+            (1, "488_1.75_2d_50ms"),
         ]
         slm_adapter.select_running_order.return_value = {
-            "running_order_name": "488_3.5_2d_50ms",
-            "pattern_result": mock.Mock(pattern_files=["488_3.5_2d_50ms"] * 9, handles=[-1]),
+            "running_order_name": "488_1.75_2d_50ms",
+            "pattern_result": mock.Mock(pattern_files=["488_1.75_2d_50ms"] * 9, handles=[-1]),
         }
         camera = mock.Mock()
         camera.is_connected.return_value = True
@@ -2972,6 +3223,7 @@ class DaqTestRunnerTests(unittest.TestCase):
             daq_adapter=mock.Mock(),
             config=AppConfig(),
             selected_laser_nm=488,
+            slm_repertoire_profile=self.identified_slm_profile(slm_adapter),
         )
         with mock.patch.object(runner, "_test_capture_path", return_value=Path("dummy.tiff")), mock.patch.object(
             runner,
@@ -2989,12 +3241,12 @@ class DaqTestRunnerTests(unittest.TestCase):
         slm_adapter = mock.Mock()
         slm_adapter.is_connected.return_value = True
         slm_adapter.list_running_orders.return_value = [
-            (0, "488_3.5_2d_10ms"),
-            (1, "488_3.5_2d_50ms"),
+            (0, "488_1.75_2d_10ms"),
+            (1, "488_1.75_2d_50ms"),
         ]
         slm_adapter.select_running_order.return_value = {
-            "running_order_name": "488_3.5_2d_50ms",
-            "pattern_result": mock.Mock(pattern_files=["488_3.5_2d_50ms"] * 9, handles=[-1]),
+            "running_order_name": "488_1.75_2d_50ms",
+            "pattern_result": mock.Mock(pattern_files=["488_1.75_2d_50ms"] * 9, handles=[-1]),
         }
         camera_adapter = mock.Mock()
         camera_adapter.is_connected.return_value = True
@@ -3005,6 +3257,7 @@ class DaqTestRunnerTests(unittest.TestCase):
             daq_adapter=mock.Mock(),
             config=AppConfig(),
             selected_laser_nm=488,
+            slm_repertoire_profile=self.identified_slm_profile(slm_adapter),
         )
 
         with mock.patch.object(runner, "_test_capture_path", return_value=Path("dummy.tiff")), mock.patch.object(
@@ -3030,12 +3283,12 @@ class DaqTestRunnerTests(unittest.TestCase):
         slm_adapter = mock.Mock()
         slm_adapter.is_connected.return_value = True
         slm_adapter.list_running_orders.return_value = [
-            (0, "488_3.5_2d_10ms"),
-            (1, "488_3.5_2d_50ms"),
+            (0, "488_1.75_2d_10ms"),
+            (1, "488_1.75_2d_50ms"),
         ]
         slm_adapter.select_running_order.return_value = {
-            "running_order_name": "488_3.5_2d_50ms",
-            "pattern_result": mock.Mock(pattern_files=["488_3.5_2d_50ms"] * 9, handles=[-1]),
+            "running_order_name": "488_1.75_2d_50ms",
+            "pattern_result": mock.Mock(pattern_files=["488_1.75_2d_50ms"] * 9, handles=[-1]),
         }
         camera_adapter = mock.Mock()
         camera_adapter.is_connected.return_value = True
@@ -3050,6 +3303,7 @@ class DaqTestRunnerTests(unittest.TestCase):
             daq_adapter=daq_adapter,
             config=config,
             selected_laser_nm=488,
+            slm_repertoire_profile=self.identified_slm_profile(slm_adapter),
         )
 
         with mock.patch.object(
@@ -3136,12 +3390,12 @@ class DaqTestRunnerTests(unittest.TestCase):
         slm_adapter = mock.Mock()
         slm_adapter.is_connected.return_value = True
         slm_adapter.list_running_orders.return_value = [
-            (0, "488_3.5_2d_10ms"),
-            (1, "488_3.5_2d_50ms"),
+            (0, "488_1.75_2d_10ms"),
+            (1, "488_1.75_2d_50ms"),
         ]
         slm_adapter.select_running_order.return_value = {
-            "running_order_name": "488_3.5_2d_50ms",
-            "pattern_result": mock.Mock(pattern_files=["488_3.5_2d_50ms"] * 9, handles=[-1]),
+            "running_order_name": "488_1.75_2d_50ms",
+            "pattern_result": mock.Mock(pattern_files=["488_1.75_2d_50ms"] * 9, handles=[-1]),
         }
         camera_adapter = mock.Mock()
         camera_adapter.is_connected.return_value = True
@@ -3156,6 +3410,7 @@ class DaqTestRunnerTests(unittest.TestCase):
             daq_adapter=daq_adapter,
             config=config,
             selected_laser_nm=488,
+            slm_repertoire_profile=self.identified_slm_profile(slm_adapter),
         )
 
         sentinel = threading.Event()
@@ -3184,12 +3439,12 @@ class DaqTestRunnerTests(unittest.TestCase):
         slm_adapter = mock.Mock()
         slm_adapter.is_connected.return_value = True
         slm_adapter.list_running_orders.return_value = [
-            (0, "488_3.5_2d_10ms"),
-            (1, "488_3.5_2d_50ms"),
+            (0, "488_1.75_2d_10ms"),
+            (1, "488_1.75_2d_50ms"),
         ]
         slm_adapter.select_running_order.return_value = {
-            "running_order_name": "488_3.5_2d_50ms",
-            "pattern_result": mock.Mock(pattern_files=["488_3.5_2d_50ms"] * 9, handles=[-1]),
+            "running_order_name": "488_1.75_2d_50ms",
+            "pattern_result": mock.Mock(pattern_files=["488_1.75_2d_50ms"] * 9, handles=[-1]),
         }
         camera_adapter = mock.Mock()
         camera_adapter.is_connected.return_value = True
@@ -3202,6 +3457,7 @@ class DaqTestRunnerTests(unittest.TestCase):
             daq_adapter=mock.Mock(),
             config=config,
             selected_laser_nm=488,
+            slm_repertoire_profile=self.identified_slm_profile(slm_adapter),
         )
 
         with mock.patch.object(

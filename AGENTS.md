@@ -173,13 +173,16 @@ ui_sim_settings_dialog.py  pyuic5 生成代码，勿手动修改
 
 ## 硬件接入
 
-- LED 电源：KORAD KA 单路电源通过独立 USB 虚拟串口控制输出，`AppConfig.led_power` 配置端口、USB VID/PID、波特率与超时；默认按 `0416:5011` 自动匹配唯一设备。主 GUI 的 LED 按钮使用独立 worker/串口，启动与正常退出均发送 `OUT0` 并回读确认，只有 `STATUS?` 原始字节 bit 6 确认后显示 ON/OFF；通讯失败显示未知。仅开关输出，不设置电压、电流，不恢复上次 ON，也不与 MCU/DAQ 共享控制路径。
+- LED 电源：KORAD KA 单路电源（含已确认的 KA3005PS）通过独立 USB 虚拟串口控制，`AppConfig.led_power` 保存连接参数和工作预设，默认唯一 USB `0416:5011`、9600/8N1、2.70 V、0.300 A、OVP/OCP 开启；配置修改下次启动生效。主 GUI 使用上下两个静态按钮：上方 `LED连接`/`断开LED`，下方输出开关；启动不连接，下方默认 OFF 且禁用，tooltip 明确尚未回读实际输出。点击连接及每次开灯前先 `OUT0`/`STATUS?` 确认 OFF，再校验并写入电压、电流和保护开关，回读设定值及保护一致后，只有用户点击输出开关才允许 `OUT1`。手动断开先确认 OFF 再释放串口，允许再次连接。`STATUS?` 按原始字节 bit 6/7/5 确认输出/OVP/OCP，`0x3F` 问号歧义按失败处理。工作预设错误不能阻断底层连接、关灯或退出关闭通路；断开/退出不重设预设，窗口关闭立即取消准备，已在途开启完成后立即关闭。连接成功即承担退出补关责任，只有手动断开确认 OFF 且释放串口成功才解除；从未连接或已成功断开的窗口退出不隐式连接。启动和退出不弹 LED 提示，退出失败与迟到错误保留日志；点击连接、开关或断开失败才弹错，并显示未知、禁用输出开关、允许重新连接。开启失败尽力关闭。不保存或恢复 ON、不自动重开、不与 MCU/DAQ 共用控制通路，不使用未经 PS 协议确认的保护阈值命令。
 - 相机：Hamamatsu ORCA-Fusion BT，通过 `DCAM-API` / `DCAM-SDK4` 控制。`FusionBtCameraAdapter` 已包含仿真模式和真实 SDK 绑定扩展点；真实 DLL/模块名、路径和函数签名通过 `sim_control/adapters.py` 集成。
 - SLM：Kopin / Forth Dimension Displays `QXGA-R11-STR`，通过 `R11CommLib` over WinUSB 厂商栈控制。`KopinSlmAdapter` 已包含仿真模式、Running Order 枚举/选择和真实 SDK 扩展点。
 - DAQ：当前 SIM9 采集只使用 NI USB-6423 输出同步 TTL，驱动 `slm_enable_line`、`slm_trigger_line`、`slm_finish_line`、`camera_trigger_line` 和各激光触发线。
 - `SDK/` 本地材料包含 Hamamatsu `DCAM-SDK4` 与 FDD `R11` bundle，包括 `R11CommLib`、WinUSB 驱动、MetroCon、sequence catalogue 和协议文档；仓库只跟踪 `SDK/README.md` 的目录约定。
-- SLM 正式采集路径使用预烧录 Running Order：主界面连接 SLM 后，按当前波长与相机曝光自动选择 `3.5/2d`、非 `_ang0` RO；红光 638↔647 互为等价（`RED_EQUIVALENT_WAVELENGTHS`），`find_best_running_order` 优先精确匹配当前机器红光波长命名的 RO，缺失时自动 fallback 到另一红光命名的 RO（双向，warning 动态生成）；RO 模式以 `PatternPreparationResult(handles=[-1], metadata["mode"]="running_order")` 表示。
+- SLM 正式采集路径使用预烧录 Running Order：主界面连接或 Refresh 时，在后台实时读取板载 repertoire 名称与 RO 列表，按识别出的半径、当前波长与相机曝光自动选择 `2d`、非 `_ang0` RO；红光 638↔647 互为等价（`RED_EQUIVALENT_WAVELENGTHS`），`find_best_running_order` 优先精确匹配当前机器红光波长命名的 RO，缺失时自动 fallback 到另一红光命名的 RO（双向，warning 动态生成）；RO 模式以 `PatternPreparationResult(handles=[-1], metadata["mode"]="running_order")` 表示。
+- Pattern 尺寸统一按 mask 上六个孔中心所在圆的**半径（mm）**命名：支持 `1.1/1.2/1.3/1.4/1.5/1.6/1.7/1.75/1.8/2.0/2.2/2.4/2.6/2.7`；资源 `2d_<半径>.repz11`、图片 `R<半径>L...`，2.0 mm 的资源保留 `.0`。RO 解析的历史字段 `pitch` 保留名称中的半径文本，匹配按数值判等。运行半径由板载图案自动识别，SLM 区采用原有两行布局。包名能解析时须与项目 RO 的唯一半径一致，通用包名允许采用 RO 的唯一半径；混合、冲突、旧直径 `3.5`、无法识别或读失败时清空识别与 RO 缓存并阻止依赖 SLM 的操作。任务启动前复核板载名称和 RO 列表，更换图案后须刷新，刷新与采集/找样品互斥。schema v22 移除配置中的手选半径，任务快照保留实际识别半径，旧配置加载不能覆盖板载识别。SIM、Z-Scan、找样品均严格匹配该半径。全部十四档半径（含1.75）重建使用任务级实时估计和照明 NA 按板载半径、Save Path 的 OBJ 和怀柔一楼光路计算（100× 为半径×0.75，60× 为半径×0.45），任务快照关闭saved-params，启动预热也采用实时估计，原配置与标定文件保留。RepzPro输入为直径2r，当前图案统一按SLM后第一片透镜焦距180 mm、94°、50% duty生成，内部图片名使用F180。焦距迁移先用200 mm设置逐像素复现旧1.75的36图，再重新生成全部504张源图。各载体保留32个sequence字节及自身RO时序，主包80 RO、1.75 ZIP及其解包目录38 RO、old包及目录28 RO。NA公式中另一片照明侧透镜的200 mm维持原定义。
 - 当前 `.repz11` RO 的 1ms/10ms/50ms 循环能力由 repertoire 内 `[HWA h]` 与 FINISH-controlled loop 定义提供；不要启用占用 SPI_1/SPI_2 的 RO Selection 替代模式，否则会破坏 TRIGGER/FINISH 语义。
+- 主 GUI 的 SLM 可以独立连接。相机未连接时，操作者在 SLM 下拉选择匹配板载半径和当前波长的 `ACT_IMMEDIATE` 图案后连续出光，切图前先关光，选回「无图案」关光。相机已连接时，找样品仍须确认预览首帧。两条路径共享 controller 和 DAQ 端口互锁，断开或退出须等关光后再释放设备。关光失败须保留端口占用和重试入口。重连、刷新和模式切换不得自动出光。
+- SLM 下拉中的 `Test Pattern` 通过 R11 原生测试模式显示全白，独立于板载图案和半径。它沿用当前波长激光和相机首帧互锁。点灯前须确认全白设置已回读。停止时先将 DAQ 拉低，再回读确认测试模式已关闭，两步完成后才释放互锁。
 
 ## 编码风格
 

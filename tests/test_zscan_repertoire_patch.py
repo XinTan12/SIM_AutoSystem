@@ -31,7 +31,7 @@ D- "48039 3ms 1-bit Lit Pair -.seq11"
 SEQUENCES_END
 
 IMAGES
-1 "D3.5L488Ang94DT50F200M0_001.png"
+1 "R1.75L488Ang94DT50F180M0_001.png"
 IMAGES_END
 """
 
@@ -50,7 +50,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
         for wavelength, indices in expected_indices.items():
             for preset, alias in expected_aliases.items():
                 with self.subTest(wavelength=wavelength, preset=preset):
-                    marker = f'"{wavelength}_3.5_2d_zscan3p_{preset}ms"'
+                    marker = f'"{wavelength}_1.75_2d_zscan3p_{preset}ms"'
                     block = updated.split(marker, maxsplit=1)[1].split("]", maxsplit=1)[0]
                     for index in indices:
                         self.assertIn(f"({alias}+,{index})", block)
@@ -73,18 +73,18 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
         from tools import add_zscan_ro
 
         once = add_zscan_ro._ensure_zscan_blocks(BASE_REP_TEXT)
-        marker = '\n "488_3.5_2d_zscan3p_8ms"\n'
+        marker = '\n "488_1.75_2d_zscan3p_8ms"\n'
         start = once.index(marker)
         end = once.index("\n]", start) + len("\n]")
         duplicate = once + once[start:end]
 
-        with self.assertRaisesRegex(RuntimeError, "Duplicate.*488_3.5_2d_zscan3p_8ms"):
+        with self.assertRaisesRegex(RuntimeError, "Duplicate.*488_1.75_2d_zscan3p_8ms"):
             add_zscan_ro._running_order_names(duplicate)
 
     def test_missing_sequence_file_entry_fails_closed_without_changing_archive(self):
         from tools import add_zscan_ro
 
-        source_repz = Path("patterns/2d_3.5.repz11")
+        source_repz = Path("patterns/2d_1.75.repz11")
         missing_filename = next(iter(add_zscan_ro.SEQUENCE_ALIASES.values()))
         with tempfile.TemporaryDirectory() as temp_dir:
             target = Path(temp_dir) / "missing-sequence.repz11"
@@ -106,7 +106,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
     def test_atomic_replace_failure_keeps_original_and_cleans_temp_file(self):
         from tools import add_zscan_ro
 
-        source_repz = Path("patterns/2d_3.5.repz11")
+        source_repz = Path("patterns/2d_1.75.repz11")
         with tempfile.TemporaryDirectory() as temp_dir:
             target = Path(temp_dir) / "atomic.repz11"
             with zipfile.ZipFile(source_repz, "r") as src:
@@ -116,7 +116,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
             rep_text = entries[rep_name].decode("utf-8")
             for wavelength in (405, 561, 647):
                 for preset in (5, 8, 14, 20):
-                    marker = f'\n "{wavelength}_3.5_2d_zscan3p_{preset}ms"\n'
+                    marker = f'\n "{wavelength}_1.75_2d_zscan3p_{preset}ms"\n'
                     start = rep_text.index(marker)
                     end = rep_text.index("\n]", start) + len("\n]")
                     rep_text = rep_text[:start] + rep_text[end:]
@@ -145,7 +145,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
             + "[HWA h\n"
             + "<GPO=0 t.wait(20) GPO=2 (H+,0) (H-,0)  >\n"
             + "]\n"
-            + '\n "488_3.5_2d_zscan3p_20ms"\n'
+            + '\n "488_1.75_2d_zscan3p_20ms"\n'
             + "[HWA h\n"
             + "GPO3 GPO2 GPO1\n"
             + "<GPO=0 t.wait(20) GPO=2 (H+,9) (H-,9) (H+,10) (H-,10) (H+,11) (H-,11)  >\n"
@@ -155,7 +155,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
         updated = add_zscan_ro._rewrite_legacy_zscan_aliases(rep_text)
 
         debug_block = updated.split('"debug_h_alias_should_remain"', maxsplit=1)[1].split("]", maxsplit=1)[0]
-        zscan_20ms = updated.split('"488_3.5_2d_zscan3p_20ms"', maxsplit=1)[1].split("]", maxsplit=1)[0]
+        zscan_20ms = updated.split('"488_1.75_2d_zscan3p_20ms"', maxsplit=1)[1].split("]", maxsplit=1)[0]
         self.assertIn("(H+,0)", debug_block)
         self.assertIn("(H-,0)", debug_block)
         self.assertIn("(D+,9)", zscan_20ms)
@@ -166,7 +166,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
     def test_patch_repertoire_rejects_archive_missing_required_alias(self):
         from tools import add_zscan_ro
 
-        source_repz = Path("patterns/2d_3.5.repz11")
+        source_repz = Path("patterns/2d_1.75.repz11")
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_repz = Path(temp_dir) / "bad.repz11"
             shutil.copy2(source_repz, temp_repz)
@@ -187,7 +187,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
     def test_patch_repertoire_is_idempotent_preserves_entries_and_adds_twelve_ros(self):
         from tools import add_zscan_ro
 
-        source_repz = Path("patterns/2d_3.5.repz11")
+        source_repz = Path("patterns/2d_1.75.repz11")
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_repz = Path(temp_dir) / "copy.repz11"
             shutil.copy2(source_repz, temp_repz)
@@ -199,7 +199,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
             # 构造真实的 68-RO 输入：保留旧 488 四档，只移除本次新增的 12 块。
             for wavelength in (405, 561, 647):
                 for preset in (5, 8, 14, 20):
-                    marker = f'\n "{wavelength}_3.5_2d_zscan3p_{preset}ms"\n'
+                    marker = f'\n "{wavelength}_1.75_2d_zscan3p_{preset}ms"\n'
                     start = before_text.find(marker)
                     self.assertGreaterEqual(start, 0, marker)
                     end = before_text.find("\n]", start)
@@ -231,7 +231,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
             self.assertEqual(after_comment, b"zscan-archive-comment")
 
     def test_current_archive_uses_d_aliases_for_zscan_20ms(self):
-        repz_path = Path("patterns/2d_3.5.repz11")
+        repz_path = Path("patterns/2d_1.75.repz11")
         with zipfile.ZipFile(repz_path, "r") as repz:
             rep_name = next(name for name in repz.namelist() if name.endswith(".rep"))
             rep_text = repz.read(rep_name).decode("utf-8")
@@ -240,7 +240,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
         self.assertIn('D- "48039 3ms 1-bit Lit Pair -.seq11"', rep_text)
         self.assertNotIn('H+ "48039 3ms 1-bit Lit Pair +.seq11"', rep_text)
         self.assertNotIn('H- "48039 3ms 1-bit Lit Pair -.seq11"', rep_text)
-        zscan_20ms = rep_text.split('"488_3.5_2d_zscan3p_20ms"', maxsplit=1)[1]
+        zscan_20ms = rep_text.split('"488_1.75_2d_zscan3p_20ms"', maxsplit=1)[1]
         zscan_20ms = zscan_20ms.split("]", maxsplit=1)[0]
         self.assertIn("(D+,9)", zscan_20ms)
         self.assertIn("(D-,11)", zscan_20ms)
@@ -250,7 +250,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
     def test_current_archive_contains_all_80_running_orders_and_16_zscan_blocks(self):
         from tools import add_zscan_ro
 
-        repz_path = Path("patterns/2d_3.5.repz11")
+        repz_path = Path("patterns/2d_1.75.repz11")
         with zipfile.ZipFile(repz_path, "r") as repz:
             rep_name = next(name for name in repz.namelist() if name.endswith(".rep"))
             rep_text = repz.read(rep_name).decode("utf-8")

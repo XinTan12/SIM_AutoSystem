@@ -1,4 +1,4 @@
-"""Append multi-wavelength three-phase z-scan ROs to ``2d_3.5.repz11``.
+"""Append multi-wavelength three-phase z-scan ROs to ``2d_1.75.repz11``.
 
 The repertoire already contains every sequence and image used here. This tool
 therefore validates those assets and appends only missing RO text blocks; it
@@ -17,7 +17,7 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_REPZ = REPO_ROOT / "patterns" / "2d_3.5.repz11"
+DEFAULT_REPZ = REPO_ROOT / "patterns" / "2d_1.75.repz11"
 SEQUENCE_ALIASES = {
     "A+": "48030 500us 1-bit Lit Pair +.seq11",
     "A-": "48030 500us 1-bit Lit Pair -.seq11",
@@ -111,7 +111,7 @@ def _ensure_zscan_blocks(rep_text: str) -> str:
     blocks = []
     for wavelength in ZSCAN_WAVELENGTHS:
         for preset, alias in PRESETS.items():
-            name = f"{wavelength}_3.5_2d_zscan3p_{preset}ms"
+            name = f"{wavelength}_1.75_2d_zscan3p_{preset}ms"
             if name not in existing_names:
                 blocks.append(_zscan_block(name, alias, ZSCAN_PATTERN_INDICES[wavelength]))
     if blocks:
@@ -120,7 +120,7 @@ def _ensure_zscan_blocks(rep_text: str) -> str:
 
 
 def _rewrite_legacy_zscan_aliases(rep_text: str) -> str:
-    marker = '"488_3.5_2d_zscan3p_20ms"'
+    marker = '"488_1.75_2d_zscan3p_20ms"'
     start = rep_text.find(marker)
     if start < 0:
         return rep_text
@@ -135,7 +135,7 @@ def _rewrite_legacy_zscan_aliases(rep_text: str) -> str:
 
 def _expected_zscan_names() -> set[str]:
     return {
-        f"{wavelength}_3.5_2d_zscan3p_{preset}ms"
+        f"{wavelength}_1.75_2d_zscan3p_{preset}ms"
         for wavelength in ZSCAN_WAVELENGTHS
         for preset in PRESETS
     }

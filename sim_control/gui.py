@@ -41,7 +41,7 @@ from typing import Any
 
 import numpy as np
 
-from PyQt5.QtCore import QEvent, QEventLoop, QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -103,6 +103,7 @@ from .models import (
 from .pipeline import DecisionEngine, FeatureWorker, ReconstructionWorker
 from .protocols import CameraAdapter, SlmAdapter
 from .led_indicator import LedIndicator
+from .runtime_diagnostics import RuntimeDiagnostics
 from .waveform import NIDaqWaveformBuilder, parse_line_name, validate_daq_line_config
 from .daq_testing import (
     DAQ_PULSE_TEST_ROLES,
@@ -390,6 +391,7 @@ class SimControlWindow(QMainWindow):
         super().__init__(parent)
         # 2) 加载配置；缺失文件 ``load_app_config`` 会自建默认。
         self.config = load_app_config(config_path or DEFAULT_CONFIG_PATH)
+        self.config.selected_running_order = ""
         # 3) 创建采集控制器并接管所有硬件 adapter（真实/仿真由 backend 决定）。
         self.controller = SimAcquisitionController(
             self.config.backend,
@@ -409,17 +411,23 @@ class SimControlWindow(QMainWindow):
         self.signal_reconstruction_warmup_requested.connect(self.recon_worker.slot_warmup)
         self.signal_reconstruction_config_changed.connect(self.recon_worker.slot_update_reconstruction_config)
         self.signal_reconstruction_shutdown_requested.connect(self.recon_worker.slot_shutdown)
+        self.recon_worker.signal_shutdown_finished.connect(self.recon_thread.quit, Qt.DirectConnection)
         self.recon_worker.signal_shutdown_finished.connect(self._on_recon_shutdown_finished)
-        # 关闭握手状态：防重入 + 等 drain 完成的本地事件循环（仅在 GUI 线程读写）。
+        self.recon_thread.finished.connect(self._on_recon_thread_finished)
+        # 关闭握手状态：只记录异步完成信号，不创建嵌套事件循环。
         self._closing = False
-        self._recon_shutdown_loop: QEventLoop | None = None
         self._recon_shutdown_done = False
+        self._controller_shutdown_done = False
+        self._feature_thread_done = False
+        self._close_ready = False
+        self.controller.signal_shutdown_finished.connect(self._on_controller_shutdown_finished)
         # 启动后在重建线程做一次预热（焐热 import torch/EMD 与 CUDA 上下文；与形状相关的
         # cuFFT plan 仍按首帧建），不阻塞 GUI 线程；缺 torch/CUDA/OTF 时非致命跳过。
         self.signal_reconstruction_warmup_requested.emit(int(self.config.selected_laser_nm))
         self.feature_thread = QThread(self)
         self.feature_worker = FeatureWorker()
         self.feature_worker.moveToThread(self.feature_thread)
+        self.feature_thread.finished.connect(self._on_feature_thread_finished)
         self.feature_thread.start()
 
         # 6) 控件容器：建立后由 ``_build_ui`` 填充实例。
@@ -431,6 +439,12 @@ class SimControlWindow(QMainWindow):
         self.current_task_id = "-"
         self.current_laser_nm = self.config.selected_laser_nm
         self.sim_last_reconstruction_result = None
+        self.runtime_diagnostics = RuntimeDiagnostics("sim_control_gui")
+        self.runtime_diagnostics.start()
+        self.runtime_heartbeat_timer = QTimer(self)
+        self.runtime_heartbeat_timer.setInterval(250)
+        self.runtime_heartbeat_timer.timeout.connect(self._runtime_heartbeat)
+        self.runtime_heartbeat_timer.start()
         # 初始化硬件 / 相机设置 / 相机初始化 / 图案烧录 worker 状态；None 表示没有正在运行的操作。
         self._hw_init_thread: QThread | None = None
         self._hw_init_worker: _PulseTestWorker | None = None
@@ -440,6 +454,10 @@ class SimControlWindow(QMainWindow):
         self._cam_init_worker: _PulseTestWorker | None = None
         self._program_patterns_thread: QThread | None = None
         self._program_patterns_worker: _PulseTestWorker | None = None
+        self._line_refresh_thread: QThread | None = None
+        self._line_refresh_worker: _PulseTestWorker | None = None
+        self._camera_command_thread: QThread | None = None
+        self._camera_command_worker: _PulseTestWorker | None = None
 
         # 7) UI 构造 → 信号连接 → 控件初值填充 → 刷新线位下拉 → 日志记录。
         self._build_ui()
@@ -747,6 +765,16 @@ class SimControlWindow(QMainWindow):
 
     def _current_daq_config(self) -> DaqLineConfig:
         """读取 DAQ 控件构造 DaqLineConfig；device_name 从首个 line 推断。"""
+        # 初始线位枚举现在在后台进行；如果用户在窗口刚打开时立即点击
+        # Prepare，控件尚未填充时仍使用已加载的配置快照，避免把一个正常的
+        # 启动竞态误报成“DAQ line not selected”。已填充的控件值仍优先。
+        if any(not combo.currentText().strip() for combo in self.line_combos.values()):
+            config = copy.copy(self.config.daq)
+            for role, combo in self.line_combos.items():
+                value = combo.currentText().strip()
+                if value:
+                    setattr(config, role, value)
+            return config
         return read_daq_config_from_line_combos(self.line_combos)
 
     def _current_camera_config(self) -> CameraConfig:
@@ -791,20 +819,29 @@ class SimControlWindow(QMainWindow):
         self.signal_reconstruction_config_changed.emit(self.config.reconstruction.snapshot())
 
     def _refresh_device_lines(self) -> None:
-        """刷新 DAQ 线位下拉：用 controller 拉 lines，缺失时回落到默认 16 line 列表。"""
-        # 1) 记下用户当前选择，让 populate 优先保留。
-        current_values = {role: combo.currentText() for role, combo in self.line_combos.items()}
+        """异步刷新 DAQ 线位；枚举 NI 驱动不能占用 GUI 线程。"""
+        if self._line_refresh_thread is not None:
+            return
         default_device = self.config.daq.device_name
-        # 2) 调 controller 拉 lines；失败回落到一个虚构 16 line 列表。
-        try:
-            lines = self.controller.refresh_available_lines()
-        except Exception:
-            lines = [f"{default_device}/port0/line{i}" for i in range(16)]
-        # 3) 即使 controller 成功但返回空列表，也走 fallback 保证 UI 始终有候选。
+        stop_event = threading.Event()
+        worker = _PulseTestWorker(lambda _stop: self.controller.refresh_available_lines(), stop_event)
+        thread = QThread(self)
+        worker.moveToThread(thread)
+        worker.signal_success.connect(self._on_device_lines_loaded)
+        worker.signal_error.connect(self._on_device_lines_error)
+        worker.signal_finished.connect(thread.quit, Qt.DirectConnection)
+        thread.finished.connect(self._on_device_lines_thread_finished)
+        thread.started.connect(worker.run)
+        self._line_refresh_worker = worker
+        self._line_refresh_thread = thread
+        thread.start()
+
+    def _on_device_lines_loaded(self, lines) -> None:
+        default_device = self.config.daq.device_name
+        current_values = {role: combo.currentText() for role, combo in self.line_combos.items()}
+        lines = list(lines or [])
         if not lines:
             lines = [f"{default_device}/port0/line{i}" for i in range(16)]
-
-        # 4) 灌入下拉。
         populate_daq_line_combos(
             self.line_combos,
             lines,
@@ -813,6 +850,19 @@ class SimControlWindow(QMainWindow):
             default_device,
         )
         self._log(f"Loaded {len(lines)} DAQ line options.")
+
+    @pyqtSlot(str)
+    def _on_device_lines_error(self, _message: str) -> None:
+        self._on_device_lines_loaded([])
+
+    @pyqtSlot()
+    def _on_device_lines_thread_finished(self, thread: QThread | None = None) -> None:
+        thread = thread or self.sender()
+        if self._line_refresh_thread is thread:
+            self._line_refresh_thread = None
+            self._line_refresh_worker = None
+            thread.deleteLater()
+            self._maybe_finish_close()
 
     def _validate_wiring(self) -> None:
         """点击 Validate Wiring 按钮：跑 ``validate_daq_line_config``，弹对话框反馈。"""
@@ -828,6 +878,7 @@ class SimControlWindow(QMainWindow):
     def _load_config_from_disk(self) -> None:
         """Load Config 按钮：从磁盘重读配置 → 写回控件 → 刷新线位。"""
         self.config = load_app_config(self.config.config_path or DEFAULT_CONFIG_PATH)
+        self.config.selected_running_order = ""
         self.controller.red_laser_nm = int(self.config.red_laser_nm)
         self.controller.z_scan_config = self.config.z_scan
         self.controller.reconstruction_config = self.config.reconstruction
@@ -847,15 +898,23 @@ class SimControlWindow(QMainWindow):
         """Initialize Hardware 按钮：同步 UI → 写 DAQ 配置 → worker 线程初始化相机/SLM。"""
         if self._hw_init_thread is not None:
             return
-        self._sync_config_from_widgets()
-        try:
-            self.controller.apply_daq_config(self.config.daq)
-        except Exception as exc:
-            self._set_error(str(exc))
+        if self.controller.is_busy or self._program_patterns_thread is not None:
+            self._set_error("请等待当前采集或 SLM 操作完成后再初始化硬件。")
             return
+        self._sync_config_from_widgets()
+        daq_config_snapshot = copy.copy(self.config.daq)
+        laser_nm = int(self.config.selected_laser_nm)
+        exposure_us = int(self.config.camera.exposure_us)
 
         def _fn(stop_event: threading.Event) -> str:
+            # DAQ configuration can enumerate/open a native task on real
+            # hardware. Keep it in the same worker as initialization so the
+            # button slot never performs a vendor call on the GUI thread.
+            self.controller.apply_daq_config(daq_config_snapshot)
             self.controller.initialize_hardware()
+            self.controller.connect_slm()
+            self.controller.refresh_immediate_running_orders()
+            self.controller.select_running_order_for_task(laser_nm, exposure_us)
             return "硬件初始化完成。"
 
         stop_event = threading.Event()
@@ -865,13 +924,15 @@ class SimControlWindow(QMainWindow):
         worker.signal_success.connect(self._on_hw_init_success)
         worker.signal_error.connect(self._on_hw_init_error)
         worker.signal_finished.connect(self._on_hw_init_finished)
+        worker.signal_finished.connect(thread.quit, Qt.DirectConnection)
+        thread.finished.connect(self._on_hw_init_thread_finished)
         thread.started.connect(worker.run)
         self._hw_init_worker = worker
         self._hw_init_thread = thread
         thread.start()
 
-    @pyqtSlot(str)
-    def _on_hw_init_success(self, message: str) -> None:
+    @pyqtSlot(object)
+    def _on_hw_init_success(self, message) -> None:
         self._log(f"[OK] {message}")
 
     @pyqtSlot(str)
@@ -882,9 +943,15 @@ class SimControlWindow(QMainWindow):
     def _on_hw_init_finished(self) -> None:
         if self._hw_init_thread is not None:
             self._hw_init_thread.quit()
-            self._hw_init_thread.wait()
+
+    @pyqtSlot()
+    def _on_hw_init_thread_finished(self, thread: QThread | None = None) -> None:
+        thread = thread or self.sender()
+        if self._hw_init_thread is thread:
             self._hw_init_thread = None
-        self._hw_init_worker = None
+            self._hw_init_worker = None
+            thread.deleteLater()
+            self._maybe_finish_close()
 
     def _initialize_camera(self) -> None:
         """Initialize Camera 按钮：worker 线程只初始化相机，便于排查 DCAM 安装问题。"""
@@ -902,13 +969,15 @@ class SimControlWindow(QMainWindow):
         worker.signal_success.connect(self._on_cam_init_success)
         worker.signal_error.connect(self._on_cam_init_error)
         worker.signal_finished.connect(self._on_cam_init_finished)
+        worker.signal_finished.connect(thread.quit, Qt.DirectConnection)
+        thread.finished.connect(self._on_cam_init_thread_finished)
         thread.started.connect(worker.run)
         self._cam_init_worker = worker
         self._cam_init_thread = thread
         thread.start()
 
-    @pyqtSlot(str)
-    def _on_cam_init_success(self, message: str) -> None:
+    @pyqtSlot(object)
+    def _on_cam_init_success(self, message) -> None:
         self._log(f"[OK] {message}")
 
     @pyqtSlot(str)
@@ -919,9 +988,15 @@ class SimControlWindow(QMainWindow):
     def _on_cam_init_finished(self) -> None:
         if self._cam_init_thread is not None:
             self._cam_init_thread.quit()
-            self._cam_init_thread.wait()
+
+    @pyqtSlot()
+    def _on_cam_init_thread_finished(self, thread: QThread | None = None) -> None:
+        thread = thread or self.sender()
+        if self._cam_init_thread is thread:
             self._cam_init_thread = None
-        self._cam_init_worker = None
+            self._cam_init_worker = None
+            thread.deleteLater()
+            self._maybe_finish_close()
 
     def _apply_camera_settings(self) -> None:
         """Apply Camera Settings 按钮：同步 UI → worker 线程把相机参数下发到 DCAM。"""
@@ -941,13 +1016,15 @@ class SimControlWindow(QMainWindow):
         worker.signal_success.connect(self._on_cam_settings_success)
         worker.signal_error.connect(self._on_cam_settings_error)
         worker.signal_finished.connect(self._on_cam_settings_finished)
+        worker.signal_finished.connect(thread.quit, Qt.DirectConnection)
+        thread.finished.connect(self._on_cam_settings_thread_finished)
         thread.started.connect(worker.run)
         self._cam_settings_worker = worker
         self._cam_settings_thread = thread
         thread.start()
 
-    @pyqtSlot(str)
-    def _on_cam_settings_success(self, message: str) -> None:
+    @pyqtSlot(object)
+    def _on_cam_settings_success(self, message) -> None:
         self._log(f"[OK] {message}")
 
     @pyqtSlot(str)
@@ -958,19 +1035,51 @@ class SimControlWindow(QMainWindow):
     def _on_cam_settings_finished(self) -> None:
         if self._cam_settings_thread is not None:
             self._cam_settings_thread.quit()
-            self._cam_settings_thread.wait()
+
+    @pyqtSlot()
+    def _on_cam_settings_thread_finished(self, thread: QThread | None = None) -> None:
+        thread = thread or self.sender()
+        if self._cam_settings_thread is thread:
             self._cam_settings_thread = None
-        self._cam_settings_worker = None
+            self._cam_settings_worker = None
+            thread.deleteLater()
+            self._maybe_finish_close()
 
-    @_catch_to_error
     def _arm_camera(self) -> None:
-        """Arm Camera 按钮：让相机进入 snapshot 等待 9 帧外触发状态。"""
-        self.controller.arm_camera(frame_count=9)
+        """Arm Camera 按钮：异步让相机进入 9 帧等待状态。"""
+        self._start_camera_command(lambda: self.controller.arm_camera(frame_count=9), "相机已 Arm。")
 
-    @_catch_to_error
     def _disarm_camera(self) -> None:
-        """Disarm Camera 按钮：退出 arm 状态，常用于调试中断。"""
-        self.controller.disarm_camera()
+        """Disarm Camera 按钮：异步退出 arm 状态。"""
+        self._start_camera_command(self.controller.disarm_camera, "相机已 Disarm。")
+
+    def _start_camera_command(self, command, success_message: str) -> None:
+        if self._camera_command_thread is not None:
+            return
+        stop_event = threading.Event()
+        worker = _PulseTestWorker(lambda _stop: (command(), success_message)[1], stop_event)
+        thread = QThread(self)
+        worker.moveToThread(thread)
+        worker.signal_success.connect(self._on_camera_command_success)
+        worker.signal_error.connect(self._set_error)
+        worker.signal_finished.connect(thread.quit, Qt.DirectConnection)
+        thread.finished.connect(self._on_camera_command_thread_finished)
+        thread.started.connect(worker.run)
+        self._camera_command_worker = worker
+        self._camera_command_thread = thread
+        thread.start()
+
+    def _on_camera_command_success(self, message) -> None:
+        self._log(f"[OK] {message}")
+
+    @pyqtSlot()
+    def _on_camera_command_thread_finished(self, thread: QThread | None = None) -> None:
+        thread = thread or self.sender()
+        if self._camera_command_thread is thread:
+            self._camera_command_thread = None
+            self._camera_command_worker = None
+            thread.deleteLater()
+            self._maybe_finish_close()
 
     def _program_patterns(self) -> None:
         """Program Patterns 按钮：GUI 线程快照路径，worker 线程把 9 个文件烧录到 SLM。"""
@@ -994,13 +1103,15 @@ class SimControlWindow(QMainWindow):
         worker.signal_success.connect(self._on_program_patterns_success)
         worker.signal_error.connect(self._on_program_patterns_error)
         worker.signal_finished.connect(self._on_program_patterns_finished)
+        worker.signal_finished.connect(thread.quit, Qt.DirectConnection)
+        thread.finished.connect(self._on_program_patterns_thread_finished)
         thread.started.connect(worker.run)
         self._program_patterns_worker = worker
         self._program_patterns_thread = thread
         thread.start()
 
-    @pyqtSlot(str)
-    def _on_program_patterns_success(self, message: str) -> None:
+    @pyqtSlot(object)
+    def _on_program_patterns_success(self, message) -> None:
         self._log(f"[OK] {message}")
 
     @pyqtSlot(str)
@@ -1011,21 +1122,32 @@ class SimControlWindow(QMainWindow):
     def _on_program_patterns_finished(self) -> None:
         if self._program_patterns_thread is not None:
             self._program_patterns_thread.quit()
-            self._program_patterns_thread.wait()
+
+    @pyqtSlot()
+    def _on_program_patterns_thread_finished(self, thread: QThread | None = None) -> None:
+        thread = thread or self.sender()
+        if self._program_patterns_thread is thread:
             self._program_patterns_thread = None
-        self._program_patterns_worker = None
+            self._program_patterns_worker = None
+            thread.deleteLater()
+            self._maybe_finish_close()
 
     def _ensure_slm_connected_for_running_order(self) -> None:
         """正式采集前检查 SLM 是否连接；未连接抛 ``HardwareError``。"""
         if not self.controller.slm_adapter.is_connected():
             raise HardwareError("Please connect the SLM before starting SIM acquisition.")
+        if self._hw_init_thread is not None or self._program_patterns_thread is not None:
+            raise HardwareError("请等待 SLM 初始化或图案操作完成后重试。")
+        self.controller.require_slm_repertoire()
 
     def _task_from_current_config(self) -> SimTaskConfig:
         """把当前 ``self.config`` 转成 ``SimTaskConfig``（一次采集的输入参数集合）。"""
+        profile = self.controller.require_slm_repertoire()
         return SimTaskConfig(
             laser_wavelength_nm=self.config.selected_laser_nm,
+            mask_radius_mm=profile.mask_radius_mm,
             pattern_files=list(self.config.pattern_files),
-            running_order_name=self.config.selected_running_order,
+            running_order_name="",
             camera=self.config.camera,
             timing=self.config.timing,
         )
@@ -1034,6 +1156,9 @@ class SimControlWindow(QMainWindow):
     def _prepare_experiment(self) -> None:
         """Prepare Experiment 按钮：跑准备阶段（初始化硬件 + 选 RO + 配相机），不真正采集。"""
         # 1) UI → config → SLM 连接检查 → 通过 controller 排队 worker task。
+        if self.controller.is_busy:
+            self._set_error("采集正在进行中，请等待完成或先 Stop 后重试。")
+            return
         self._sync_config_from_widgets()
         self._ensure_slm_connected_for_running_order()
         task_id = self.controller.start_prepare_experiment(
@@ -1127,6 +1252,8 @@ class SimControlWindow(QMainWindow):
             running_order_name = str(payload.get("running_order_name", ""))
             if running_order_name:
                 self.config.selected_running_order = running_order_name
+        elif state in {"slm_disconnected", "slm_repertoire_invalid"}:
+            self.config.selected_running_order = ""
         # 5) 采集完成 → 进度条置满 + 显示 stack 形状。
         if state == "acquisition_complete":
             self.progress_acquisition.setValue(9)
@@ -1144,9 +1271,9 @@ class SimControlWindow(QMainWindow):
             self.hardware_leds["camera"].set_state("green")
         elif state == "camera_disconnected":
             self.hardware_leds["camera"].set_state("red")
-        elif state in {"slm_connected", "patterns_prepared", "running_order_selected"}:
+        elif state in {"slm_repertoire_ready", "patterns_prepared", "running_order_selected"}:
             self.hardware_leds["slm"].set_state("green")
-        elif state == "slm_disconnected":
+        elif state in {"slm_disconnected", "slm_repertoire_invalid"}:
             self.hardware_leds["slm"].set_state("red")
         elif state == "daq_config_applied":
             self.hardware_leds["daq"].set_state("green")
@@ -1210,6 +1337,34 @@ class SimControlWindow(QMainWindow):
         """追加一行到滚动日志区。"""
         self.log_output.appendPlainText(message)
 
+    @pyqtSlot()
+    def _runtime_heartbeat(self) -> None:
+        if self._closing:
+            operation = "closing"
+        elif self._hw_init_thread is not None:
+            operation = "hardware_initialize"
+        elif self._cam_init_thread is not None:
+            operation = "camera_initialize"
+        elif self._cam_settings_thread is not None:
+            operation = "camera_configure"
+        elif self._program_patterns_thread is not None:
+            operation = "pattern_program"
+        elif self._camera_command_thread is not None:
+            operation = "camera_command"
+        elif self._line_refresh_thread is not None:
+            operation = "daq_refresh"
+        elif self.controller.is_busy:
+            operation = "acquisition"
+        else:
+            operation = "idle"
+        self.runtime_diagnostics.beat(
+            operation=operation,
+            queues={
+                "reconstruction_thread": int(self.recon_thread.isRunning()),
+                "feature_thread": int(self.feature_thread.isRunning()),
+            },
+        )
+
     def _set_error(self, message: str, log_message: bool = True) -> None:
         """更新错误标签，并默认同步打到日志区。"""
         self.lbl_current_error.setText(message)
@@ -1217,7 +1372,7 @@ class SimControlWindow(QMainWindow):
             self._log(f"ERROR: {message}")
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        """窗口关闭：自动保存配置 → controller shutdown → drain 落盘队列握手 → 关停线程。"""
+        """窗口关闭：请求异步收尾，所有线程真实 finished 后再接受关闭。"""
         if self.controller.is_busy or bool(
             getattr(getattr(self.controller, "stage_adapter", None), "position_session_active", False)
         ):
@@ -1229,9 +1384,12 @@ class SimControlWindow(QMainWindow):
             event.ignore()
             return
         self._acquisition_close_pending = False
-        # 0) 防重入：收尾期间嵌套事件循环会继续处理 GUI 事件，可能二次触发 closeEvent。
-        #    用 ignore（而非 accept）让二次事件不打断首次清理、也不提前关窗。
         if self._closing:
+            if self._close_ready:
+                self.runtime_heartbeat_timer.stop()
+                self.runtime_diagnostics.stop()
+                event.accept()
+                return
             event.ignore()
             return
         self._closing = True
@@ -1241,58 +1399,99 @@ class SimControlWindow(QMainWindow):
             save_app_config(self.config, self.config.config_path or DEFAULT_CONFIG_PATH)
         except Exception:
             self._log(traceback.format_exc())
-        # 2) controller.shutdown 会停 worker + 断硬件；最多等 2 秒。
-        self.controller.shutdown()
-        # 3) 关停重建线程：等 worker drain 落盘队列（signal_shutdown_finished）后再 quit。
+        # 2) 取消仍在执行的一次性硬件操作。``quit`` 只会在 worker 返回后
+        # 结束 QThread；不会强制终止可能仍持有 SDK 句柄的调用。
+        self._request_gui_operation_shutdown()
+        # 3) 原生 SDK / writer 的关闭全部交给后台 reaper，GUI 只提交请求。
+        try:
+            self.controller.shutdown(wait=False)
+        except TypeError:  # 兼容测试 stub / 旧 controller 实现
+            self.controller.shutdown()
+            self._controller_shutdown_done = True
+        except Exception:
+            self._log(traceback.format_exc())
+            self._controller_shutdown_done = True
+        # 4) 重建 worker 自己 drain 落盘队列；signal_shutdown_finished 触发线程退出。
         self._shutdown_recon_thread_with_drain()
-        # 4) 关停特征线程。
+        # 5) 特征线程没有待写盘资源，直接请求事件循环退出；由 finished 确认释放。
         self.feature_thread.quit()
-        self.feature_thread.wait(2000)
-        super().closeEvent(event)
+        self._feature_thread_done = not self.feature_thread.isRunning()
+        event.ignore()
+        self._maybe_finish_close()
+
+    def _request_gui_operation_shutdown(self) -> None:
+        """请求关闭期间的一次性 worker 收尾，不等待、不销毁活跃线程。"""
+        for worker_name in (
+            "_hw_init_worker",
+            "_cam_init_worker",
+            "_cam_settings_worker",
+            "_program_patterns_worker",
+            "_line_refresh_worker",
+            "_camera_command_worker",
+        ):
+            worker = getattr(self, worker_name, None)
+            cancel = getattr(worker, "cancel", None)
+            if callable(cancel):
+                cancel()
+        for thread_name in (
+            "_hw_init_thread",
+            "_cam_init_thread",
+            "_cam_settings_thread",
+            "_program_patterns_thread",
+            "_line_refresh_thread",
+            "_camera_command_thread",
+        ):
+            thread = getattr(self, thread_name, None)
+            if thread is not None:
+                thread.quit()
 
     def _shutdown_recon_thread_with_drain(self) -> None:
-        """请求重建 worker 关停并等 drain 完成（本地 QEventLoop + 超时 fallback），再 quit/wait。"""
+        """请求重建 worker drain；关闭期间不泵嵌套事件循环、不 wait。"""
         if not self.recon_thread.isRunning():
+            self._recon_shutdown_done = True
             return
         self._recon_shutdown_done = False
-        loop = QEventLoop()
-        self._recon_shutdown_loop = loop
-        timed_out = {"value": False}
-
-        def _on_timeout() -> None:
-            # 守卫：finished 先到、loop 已退出时，迟到的 singleShot 不应误置 timed_out。
-            if loop.isRunning():
-                timed_out["value"] = True
-                loop.quit()
-
-        # 先连临时 handler（窗口自身 @pyqtSlot，GUI 线程 QObject，避免裸 closure 跨线程语义），再 emit。
-        self.recon_worker.signal_shutdown_finished.connect(self._on_recon_shutdown_during_close)
         self.signal_reconstruction_shutdown_requested.emit()
-        try:
-            # 只有信号尚未到达（done 仍 False）才进入嵌套循环，避免"信号已到却空等到超时"。
-            if not self._recon_shutdown_done:
-                QTimer.singleShot(8000, _on_timeout)
-                loop.exec_()
-        finally:
-            try:
-                self.recon_worker.signal_shutdown_finished.disconnect(self._on_recon_shutdown_during_close)
-            except (TypeError, RuntimeError):
-                pass
-            self._recon_shutdown_loop = None
-        if timed_out["value"]:
-            self._log("WARNING: reconstruction worker shutdown timed out; save queue may not be fully drained.")
-        self.recon_thread.quit()
-        if not self.recon_thread.wait(2000):
-            self._log("WARNING: reconstruction thread did not stop within 2s during close.")
-
-    @pyqtSlot()
-    def _on_recon_shutdown_during_close(self) -> None:
-        """关闭握手专用 handler：标记 drain 完成并退出本地等待循环（GUI 线程）。"""
-        self._recon_shutdown_done = True
-        loop = self._recon_shutdown_loop
-        if loop is not None:
-            loop.quit()
 
     def _on_recon_shutdown_finished(self) -> None:
-        """重建 worker drain 落盘队列完成的常驻日志回调（关闭流程由 closeEvent 推进）。"""
+        """重建 worker drain 完成；等待 QThread.finished 后再关窗。"""
+        self._recon_shutdown_done = True
         self._log("Reconstruction worker shutdown finished (save queue drained).")
+        self._maybe_finish_close()
+
+    @pyqtSlot()
+    def _on_recon_thread_finished(self) -> None:
+        self._recon_shutdown_done = True
+        self._maybe_finish_close()
+
+    @pyqtSlot()
+    def _on_controller_shutdown_finished(self) -> None:
+        self._controller_shutdown_done = True
+        self._maybe_finish_close()
+
+    @pyqtSlot()
+    def _on_feature_thread_finished(self) -> None:
+        self._feature_thread_done = True
+        self._maybe_finish_close()
+
+    def _maybe_finish_close(self) -> None:
+        """在 GUI 事件循环中检查异步 owner；不等待、不提前清理线程引用。"""
+        if not self._closing or self._close_ready:
+            return
+        recon_done = self._recon_shutdown_done and not self.recon_thread.isRunning()
+        feature_done = self._feature_thread_done and not self.feature_thread.isRunning()
+        operation_threads_done = all(
+            getattr(self, name, None) is None
+            for name in (
+                "_hw_init_thread",
+                "_cam_init_thread",
+                "_cam_settings_thread",
+                "_program_patterns_thread",
+                "_line_refresh_thread",
+                "_camera_command_thread",
+            )
+        )
+        if not (self._controller_shutdown_done and recon_done and feature_done and operation_threads_done):
+            return
+        self._close_ready = True
+        QTimer.singleShot(0, self.close)

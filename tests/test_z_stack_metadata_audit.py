@@ -22,7 +22,7 @@ def _metadata(positions, *, offset_um=0.0, **extra):
             "requested_z_um": position, "measured_z_um": position + offset_um,
             "wavelength_nm": 488, "exposure_us": 50_000,
             "timestamp": f"2026-09-08T10:00:{plane_index:02d}.123456+00:00",
-            "running_order": "488_3.5_2d_50ms", **extra,
+            "running_order": "488_1.75_2d_50ms", **extra,
         }
         for plane_index, position in enumerate(positions)
         for frame_index in range(9)

@@ -84,7 +84,7 @@ class _Slm:
         return True
 
     def list_running_orders(self):
-        return [(3, "488_3.5_2d_30ms"), (7, "488_3.5_2d_zscan3p_8ms")]
+        return [(3, "488_1.75_2d_30ms"), (7, "488_1.75_2d_zscan3p_8ms")]
 
     def select_running_order(self, index: int):
         self.selected.append(int(index))
@@ -185,7 +185,7 @@ def _recorded_autofocus_hardware(
 
     class Slm(_Slm):
         def list_running_orders(self):
-            return [(3, "488_3.5_2d_10ms"), (7, "488_3.5_2d_zscan3p_8ms")]
+            return [(3, "488_1.75_2d_10ms"), (7, "488_1.75_2d_zscan3p_8ms")]
 
         def select_running_order(self, index):
             trace.append(("select-ro", int(index)))

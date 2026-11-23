@@ -168,7 +168,7 @@ class AcquisitionActivationStateEventTests(unittest.TestCase):
             daq_config=DaqLineConfig(),
             pattern_result=PatternPreparationResult(
                 handles=[-1],
-                metadata={"mode": "running_order", "running_order_name": "488_3.5_2d_50ms"},
+                metadata={"mode": "running_order", "running_order_name": "488_1.75_2d_50ms"},
             ),
             camera=FakeCamera(),
             slm=slm,
