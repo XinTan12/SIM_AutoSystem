@@ -24,8 +24,8 @@ Thumbs.db
 
 dxdiag_codex.txt
 test_captures/
-*_ROI_recordData/
-**/*_ROI_recordData/
+*ROI_recordData/
+**/*ROI_recordData/
 *_image/
 **/*_image/
 crash_frames/
@@ -37,5 +37,5 @@ wiener_reconstruction_fast/
 SDK/*
 !SDK/README.md
 
-control_wangbo/.vs/
-control_wangbo/.vscode/
+systems/microfluidics/control_wangbo/.vs/
+systems/microfluidics/control_wangbo/.vscode/

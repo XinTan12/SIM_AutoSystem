@@ -1,21 +1,21 @@
-"""项目集成 GUI 的顶层启动入口。
+"""微流控系统（SIM-Microfluidics）的集成 GUI 启动入口。
 
 作用：
-    本文件是 ``start.cmd`` 与 ``python app.py`` 进入项目集成主界面的唯一入口；
-    它把仓库根目录和 ``control_wangbo/`` 历史微流控目录加入 ``sys.path``，
+    本文件是 ``start_mf.cmd``（``python -m systems.microfluidics.app``）进入项目集成主界面的入口；
+    它把仓库根目录、``systems/microfluidics`` 和 ``control_wangbo/`` 历史微流控目录加入 ``sys.path``，
     再创建 PyQt5 ``QApplication`` 并打开 ``control_wangbo.main.MainWindow``。
     真正的微流控控制、SIM 设置弹窗、相机/SLM/DAQ 初始化等业务都在窗口和
     SIM ``SimAcquisitionController`` 中完成，因此本入口必须保持轻量，
     任何硬件阻塞调用、文件 IO 或耗时初始化都不应直接放在这里。
 
 协作关系：
-    上游：``start.cmd`` 与 IDE 调试器 → 调本文件 ``main()``。
+    上游：``start_mf.cmd`` 与 IDE 调试器 → 调本文件 ``main()``。
     下游：``control_wangbo/main.py``（集成主窗口，承载相机/MCU/SIM 集成 UI）。
     相关：``sim_control/sim_acquisition_app.py``（独立调 SIM 采集 GUI 的另一个入口）。
 
 关键概念：
-    - ``configure_import_paths()``：把仓库根目录和 ``control_wangbo/`` 写到
-      ``sys.path[0]``，使得在任何工作目录下启动 ``app.py`` 都能 import 历史模块。
+    - ``configure_import_paths()``：把仓库根目录、``systems/microfluidics`` 和 ``control_wangbo/``
+      写到 ``sys.path`` 前部，使得在任何工作目录下启动都能 import 历史模块。
     - High-DPI 属性：在 ``QApplication`` 创建之前设置 ``AA_EnableHighDpiScaling``
       和 ``AA_UseHighDpiPixmaps``，否则属性会被 Qt 忽略。
 
@@ -34,14 +34,15 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
 
-# 仓库根目录由本文件路径推导。``__file__`` 在打包/调试两种场景下都可用。
-PROJECT_ROOT = Path(__file__).resolve().parent
+# 本文件位于 ``systems/microfluidics/``，仓库根在向上两级。``__file__`` 在打包/调试两种场景下都可用。
+MICROFLUIDICS_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = MICROFLUIDICS_ROOT.parents[1]
 # ``control_wangbo`` 是队友历史微流控控制代码所在目录，主界面 import 必须依赖它。
-CONTROL_WANGBO_ROOT = PROJECT_ROOT / "control_wangbo"
+CONTROL_WANGBO_ROOT = MICROFLUIDICS_ROOT / "control_wangbo"
 
 
 def configure_import_paths() -> None:
-    """把项目根目录和 ``control_wangbo/`` 写入 ``sys.path``，让任意工作目录都能启动。
+    """把仓库根、``systems/microfluidics`` 和 ``control_wangbo/`` 写入 ``sys.path``，让任意工作目录都能启动。
 
     用途：
         ``control_wangbo/main.py`` 内部以 ``from xxx import yyy`` 形式 import
@@ -52,8 +53,9 @@ def configure_import_paths() -> None:
     副作用：
         修改进程级 ``sys.path``。重复调用是幂等的（已存在则跳过）。
     """
-    # 1) 遍历需要纳入 sys.path 的两个目录，保持「项目根优先」的搜索顺序。
-    for path in (PROJECT_ROOT, CONTROL_WANGBO_ROOT):
+    # 1) 依次插到最前面，最终顺序为 control_wangbo/ → systems/microfluidics → 仓库根：
+    #    ``control_wangbo`` 只以顶层包名导入（经 systems/microfluidics），仓库根提供 ``sim_control``。
+    for path in (REPO_ROOT, MICROFLUIDICS_ROOT, CONTROL_WANGBO_ROOT):
         path_text = str(path)
         # 2) 仅在 sys.path 不含该路径时插入，避免重复污染搜索链。
         if path_text not in sys.path:
@@ -90,5 +92,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    # 命令行直接运行 ``python app.py`` 时，把 ``main()`` 返回值作为进程退出码。
+    # ``python -m systems.microfluidics.app`` 运行时，把 ``main()`` 返回值作为进程退出码。
     raise SystemExit(main())

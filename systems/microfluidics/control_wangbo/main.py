@@ -33,7 +33,8 @@ import numpy as np
 from PyQt5.QtWidgets import QScrollArea
 #import torch 
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# 仓库根：本文件在 systems/microfluidics/control_wangbo/ 下，向上三级。
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 

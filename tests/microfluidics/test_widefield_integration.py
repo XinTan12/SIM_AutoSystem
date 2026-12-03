@@ -13,7 +13,7 @@ import pytest
 import tifffile
 from PyQt5 import QtCore, QtTest, QtWidgets
 
-from tests.test_ui_regressions import load_windows_gui_fonts
+from .test_ui_regressions import load_windows_gui_fonts
 
 from sim_control.adapters import HardwareError
 from sim_control.controller import SimAcquisitionController
@@ -286,7 +286,7 @@ def test_controller_publishes_cleanup_fault_before_widefield_only_retry(app, con
 
 def test_widefield_button_layout_wiring_and_interlock(app, monkeypatch):
     load_windows_gui_fonts()
-    control_root = Path(__file__).resolve().parents[1] / "control_wangbo"
+    control_root = Path(__file__).resolve().parents[2] / "systems" / "microfluidics" / "control_wangbo"
     monkeypatch.syspath_prepend(str(control_root))
     for name in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):
         if name not in sys.modules:
@@ -342,7 +342,7 @@ def test_widefield_button_layout_wiring_and_interlock(app, monkeypatch):
 
 @pytest.mark.parametrize("z_scan_enabled", [False, True])
 def test_gui_waits_for_preview_and_uses_click_time_snapshot(app, monkeypatch, tmp_path, z_scan_enabled):
-    control_root = Path(__file__).resolve().parents[1] / "control_wangbo"
+    control_root = Path(__file__).resolve().parents[2] / "systems" / "microfluidics" / "control_wangbo"
     monkeypatch.syspath_prepend(str(control_root))
     for name in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):
         if name not in sys.modules:

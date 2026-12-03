@@ -34,7 +34,7 @@ from unittest import mock
 from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -243,7 +243,7 @@ class UiRegressionTests(unittest.TestCase):
         self.assertEqual(ui.label.text(), "Intelligent Super-Resolution Imaging")
 
         # 同时检查 .ui 源文件是否含该字符串（避免有人只改了生成的 .py 而忘了 .ui）。
-        ui_source = PROJECT_ROOT / "control_wangbo" / "CellSorting_ui.ui"
+        ui_source = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo" / "CellSorting_ui.ui"
         self.assertIn(
             "<string>Intelligent Super-Resolution Imaging</string>",
             ui_source.read_text(encoding="utf-8"),

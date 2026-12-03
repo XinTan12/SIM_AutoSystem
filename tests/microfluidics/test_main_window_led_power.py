@@ -10,10 +10,10 @@ import pytest
 from PyQt5 import QtCore, QtWidgets
 
 from sim_control.models import AppConfig
-from tests.test_ui_regressions import load_windows_gui_fonts
+from .test_ui_regressions import load_windows_gui_fonts
 
 
-CONTROL_ROOT = Path(__file__).resolve().parents[1] / "control_wangbo"
+CONTROL_ROOT = Path(__file__).resolve().parents[2] / "systems" / "microfluidics" / "control_wangbo"
 if str(CONTROL_ROOT) not in sys.path:
     sys.path.insert(0, str(CONTROL_ROOT))
 for module in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):

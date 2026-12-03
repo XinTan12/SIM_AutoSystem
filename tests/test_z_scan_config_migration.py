@@ -466,7 +466,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         from sim_control.z_stability import validate_z_stability_settings
 
         payload = json.loads(
-            (PROJECT_ROOT / "config" / "sim_control_config.json").read_text(encoding="utf-8")
+            (PROJECT_ROOT / "systems" / "microfluidics" / "config" / "sim_control_config.json").read_text(encoding="utf-8")
         )
 
         self.assertEqual(payload["config_version"], 23)
@@ -489,7 +489,7 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         from sim_control.z_stability import ZStabilitySettings
 
         payload = json.loads(
-            (PROJECT_ROOT / "config" / "sim_control_config.production.example.json").read_text(
+            (PROJECT_ROOT / "systems" / "microfluidics" / "config" / "sim_control_config.production.example.json").read_text(
                 encoding="utf-8"
             )
         )

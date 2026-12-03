@@ -2,7 +2,7 @@
 setlocal EnableExtensions EnableDelayedExpansion
 
 set "SCRIPT_DIR=%~dp0"
-for %%I in ("%SCRIPT_DIR%..") do set "PROJECT_ROOT=%%~fI\"
+for %%I in ("%SCRIPT_DIR%..\..\..") do set "PROJECT_ROOT=%%~fI\"
 pushd "%PROJECT_ROOT%" >nul
 
 set "PYTHON_EXE=%PROJECT_ROOT%.venv\Scripts\python.exe"

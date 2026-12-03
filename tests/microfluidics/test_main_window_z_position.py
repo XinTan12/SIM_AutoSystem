@@ -17,7 +17,7 @@ from PyQt5.QtTest import QTest
 from sim_control.models import AppConfig
 
 
-CONTROL_ROOT = Path(__file__).resolve().parents[1] / "control_wangbo"
+CONTROL_ROOT = Path(__file__).resolve().parents[2] / "systems" / "microfluidics" / "control_wangbo"
 if str(CONTROL_ROOT) not in sys.path:
     sys.path.insert(0, str(CONTROL_ROOT))
 for module in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):

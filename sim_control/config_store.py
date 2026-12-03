@@ -76,8 +76,8 @@ from .z_stability import (
 
 # 仓库根目录（``sim_control/`` 的上一级）。其它路径常量都以它为基准。
 APP_ROOT = Path(__file__).resolve().parent.parent
-# 默认配置文件路径。``app.py`` 与独立 SIM 入口默认从这里加载。
-DEFAULT_CONFIG_PATH = APP_ROOT / "config" / "sim_control_config.json"
+# 默认配置文件路径：微流控系统（SIM-Microfluidics）的配置。两套系统各有配置，见 ``systems/`` 登记表。
+DEFAULT_CONFIG_PATH = APP_ROOT / "systems" / "microfluidics" / "config" / "sim_control_config.json"
 # 旧版本的根目录配置路径。新代码不再使用，但加载逻辑会回落兼容，免得用户的旧 JSON 丢失。
 LEGACY_CONFIG_PATH = APP_ROOT / "sim_control_config.json"
 
