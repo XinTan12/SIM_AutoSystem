@@ -4,38 +4,59 @@
     本文件用于**单独**启动 ``SimControlWindow``，便于在不打开项目集成主界面的
     情况下调试 SIM 采集链路：相机配置、
     SLM Running Order、NI USB-6423 波形输出、9 帧采集与预览等。
-    它与仓库根 ``app.py`` 的核心差异是：``app.py`` 启动集成主界面，
-    本入口只启动 SIM 设置窗口。
+    它与各系统入口 ``systems/<系统>/app.py``（``start_mf.cmd`` / ``start_flm.cmd``）的核心差异是：
+    后者启动集成主界面，本入口只启动 SIM 设置窗口。
 
 协作关系：
     上游：``python -m sim_control.sim_acquisition_app --config <path>`` 命令行。
     下游：``sim_control.gui.SimControlWindow`` 主窗口（承载所有 SIM UI 与
           控制器交互）。
     相关：
-        - ``sim_control.config_store.DEFAULT_CONFIG_PATH``：默认 JSON 配置路径。
-        - ``app.py``：项目集成主界面入口。
+        - ``systems/<系统>/app.py``：项目集成主界面入口（``start_mf.cmd`` / ``start_flm.cmd``）。
+        - 各系统的配置文件：微流控 ``systems/microfluidics/config/sim_control_config.json``，
+          FLM ``systems/flm/config/sim_control_config.json``。
 
 关键概念：
-    - 命令行参数 ``--config``：允许调试时指向自定义配置 JSON，例如临时
-      测试不同 ROI 或不同 SLM Running Order 的快照配置。
+    - 命令行参数 ``--config``：**必填**，显式指定本次使用的配置 JSON。两套系统各有配置，
+      本入口属于共用核心、不经各系统入口的启动前检查，所以不再默认回落到某一套系统的配置。
+    - 旧位置 ``config/sim_control_config.json``：两套系统拆分后已不再使用。``--config``
+      指向它且文件不存在时，打印新位置并以退出码 2 返回，不在旧位置新建默认配置。
 
 维护要点：
     - 入口必须保持轻量：不要在 ``main()`` 中执行硬件 SDK 连接、文件 IO 或
       耗时初始化；这些应留给 ``SimControlWindow`` 或 ``SimAcquisitionController``。
-    - 与 ``app.py`` 一致，High-DPI 属性必须在 ``QApplication`` 实例化之前设置，
+    - 旧位置检查必须放在创建 ``QApplication`` / 窗口之前（窗口加载配置时会在缺失路径新建默认配置）。
+    - 与集成主界面入口一致，High-DPI 属性必须在 ``QApplication`` 实例化之前设置，
       否则会被 Qt 忽略。
 """
 
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import sys
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
-from .config_store import DEFAULT_CONFIG_PATH
+from .config_store import APP_ROOT
 from .gui import SimControlWindow
+
+
+# 两套系统拆分前的配置位置（``<仓库根>/config/sim_control_config.json``），现已不再使用。
+RETIRED_CONFIG_PATH = APP_ROOT / "config" / "sim_control_config.json"
+# ``--config`` 指向旧位置且文件不存在时打印的说明（Windows 写法，方便直接复制到命令行）。
+RETIRED_CONFIG_MESSAGE = (
+    "该路径已不再使用：微流控用 systems\\microfluidics\\config\\sim_control_config.json，"
+    "FLM 用 systems\\flm\\config\\sim_control_config.json"
+)
+
+
+def _config_path_argument(value: str) -> str:
+    """``--config`` 的取值检查：空字符串不算给了配置（否则窗口会悄悄回落到默认配置）。"""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("--config 不能为空，请指定本系统的配置 JSON 路径。")
+    return value
 
 
 def parse_args() -> argparse.Namespace:
@@ -43,25 +64,36 @@ def parse_args() -> argparse.Namespace:
 
     返回：
         ``argparse.Namespace``，包含 ``config`` 字符串字段。
-        未提供 ``--config`` 时回落到 ``DEFAULT_CONFIG_PATH``（``config/sim_control_config.json``）。
+        ``--config`` 必填；缺失或为空时 argparse 打印用法并以退出码 2 结束进程。
     """
-    # 1) 构建 argparse 解析器：只暴露一个可选参数 ``--config``，保持调试入口极简。
+    # 1) 构建 argparse 解析器：只暴露一个参数 ``--config``，保持调试入口极简。
     parser = argparse.ArgumentParser(description="Launch the standalone SIM acquisition window.")
-    # 2) 默认值取自 ``DEFAULT_CONFIG_PATH``，调试者只在切换配置时显式覆盖。
+    # 2) ``--config`` 必填：两套系统各有配置，不再默认指向某一套。
     parser.add_argument(
         "--config",
-        default=str(DEFAULT_CONFIG_PATH),
-        help="Path to the SIM control JSON config file.",
+        required=True,
+        type=_config_path_argument,
+        help=(
+            "Path to the SIM control JSON config file, e.g. "
+            "systems\\microfluidics\\config\\sim_control_config.json or "
+            "systems\\flm\\config\\sim_control_config.json."
+        ),
     )
     # 3) 命中 ``--help`` 时由 argparse 直接打印帮助并退出；否则返回参数命名空间。
     return parser.parse_args()
+
+
+def _is_retired_config_path(config_arg: str) -> bool:
+    """``--config`` 是否指向旧位置 ``<仓库根>/config/sim_control_config.json``（resolve 后比较）。"""
+    return Path(config_arg).resolve() == RETIRED_CONFIG_PATH.resolve()
 
 
 def main() -> int:
     """解析配置参数，创建 ``QApplication`` 并显示独立 SIM 采集窗口。
 
     返回：
-        Qt 事件循环的退出码，由 ``raise SystemExit(main())`` 转给操作系统。
+        Qt 事件循环的退出码，由 ``raise SystemExit(main())`` 转给操作系统；
+        ``--config`` 指向已停用的旧位置且文件不存在时返回 2（不创建任何文件和窗口）。
 
     副作用：
         - 设置进程级 Qt High-DPI 属性。
@@ -70,14 +102,22 @@ def main() -> int:
     """
     # 1) 先解析参数，拿到本次要用的配置路径；任何后续步骤都依赖它。
     args = parse_args()
-    # 2) 与 ``app.py`` 一致：High-DPI 属性必须先于 QApplication 创建。
+    # 2) 旧位置检查：指向已停用的 ``config/sim_control_config.json`` 且文件不存在时，
+    #    说明新位置并返回 2。必须在创建 QApplication / 窗口之前，免得在旧位置新建默认配置。
+    if _is_retired_config_path(args.config) and not RETIRED_CONFIG_PATH.exists():
+        print(
+            f"--config 指向的配置文件不存在：{args.config}\n{RETIRED_CONFIG_MESSAGE}",
+            file=sys.stderr,
+        )
+        return 2
+    # 3) 与集成主界面入口一致：High-DPI 属性必须先于 QApplication 创建。
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-    # 3) 创建 QApplication 后立即实例化主窗口；窗口内部会从配置文件加载 AppConfig。
+    # 4) 创建 QApplication 后立即实例化主窗口；窗口内部会从配置文件加载 AppConfig。
     app = QApplication(sys.argv)
     window = SimControlWindow(config_path=args.config)
     window.show()
-    # 4) 进入 Qt 事件循环；返回值通常是 0（正常退出）或非 0（异常退出）。
+    # 5) 进入 Qt 事件循环；返回值通常是 0（正常退出）或非 0（异常退出）。
     return app.exec_()
 
 

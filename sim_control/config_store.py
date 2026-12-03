@@ -11,19 +11,26 @@
         - ``validate_app_config``：在加载/保存前做范围校验，把错误尽早暴露。
 
 协作关系：
-    上游：``sim_control/gui.py``、``control_wangbo/main.py``、所有需要持久化
-          配置的入口。
+    上游：``sim_control/gui.py``、``systems/microfluidics/control_wangbo/main.py``、
+          ``systems/<系统>/app.py`` 等所有需要持久化配置的入口。
     下游：``models.py``（数据类与默认值）。
-    相关：``tests/test_config_validation.py`` / ``test_legacy_sim_config_migration.py``
-          覆盖本文件全部分支。
+    相关：``tests/test_config_validation.py`` / ``test_legacy_sim_config_migration.py`` /
+          ``test_config_system_identity.py`` 覆盖本文件全部分支。
 
 关键概念：
     - ``CURRENT_CONFIG_VERSION``：当前 schema 版本号。新增字段或重命名时
       要让此值 +1，并在 ``_MIGRATIONS`` 末尾追加迁移函数。
+    - ``default_config_path()`` / ``set_default_config_path()``：进程级默认配置路径。
+      各系统入口在 import 主窗口前把它设成本系统的配置路径；没设时就是
+      ``DEFAULT_CONFIG_PATH``（微流控配置）。设了覆盖后，无参 ``load_app_config()``
+      找不到文件会直接报错，不新建默认配置，也不回落到 ``LEGACY_CONFIG_PATH``。
     - ``LEGACY_CONFIG_PATH``：仓库根目录的旧 ``sim_control_config.json``，
-      仅在没有新路径文件时回落使用，加载后立刻迁移到默认目录。
+      仅在没有覆盖、且默认路径没有文件时回落使用，加载后立刻迁移到默认目录。
     - 迁移链：``v0→v1``（640nm → 638nm 重命名）、``v1→v2``（补 simulation_mode
-      默认）、``v2→v3``（补 ``selected_running_order``）。
+      默认）、``v2→v3``（补 ``selected_running_order``）……``v23→v24``（补顶层
+      ``system`` 系统身份：缺失时按红光推断，647 → ``flm``，其余 → ``microfluidics``）。
+    - ``system``：这份配置属于哪套 SIM 系统。本文件只校验格式
+      （``^[a-z][a-z0-9_]*$``），不认识具体有哪些系统（登记表在 ``systems/``）。
 
 维护要点：
     - 任何对 ``models.AppConfig`` 字段的添加/重命名/默认值变更都必须同步加
@@ -40,7 +47,9 @@ from decimal import Decimal
 import json
 import math
 from numbers import Real
+import os
 from pathlib import Path
+import re
 
 from .models import (
     AppConfig,
@@ -51,6 +60,7 @@ from .models import (
     DaqLineConfig,
     LedPowerConfig,
     DEFAULT_RED_LASER_NM,
+    DEFAULT_SYSTEM,
     RED_EQUIVALENT_WAVELENGTHS,
     RED_LASER_CHOICES,
     ReconstructionConfig,
@@ -83,9 +93,71 @@ LEGACY_CONFIG_PATH = APP_ROOT / "sim_control_config.json"
 
 # 当前 schema 版本号；新增字段时此值递增并配合 ``_MIGRATIONS`` 增加迁移。
 # 必须与 ``models.AppConfig.config_version`` 默认值保持一致。
-CURRENT_CONFIG_VERSION = 23
+CURRENT_CONFIG_VERSION = 24
 DEFAULT_RECONSTRUCTION_OUTPUT_DIR = "data/reconstruction"
 RECONSTRUCTION_SAVED_PARAMS_FALLBACKS = {"fail", "estimate"}
+
+# 配置顶层 ``system`` 的合法格式：小写字母开头，后面只有小写字母、数字、下划线。
+# 共用核心只校验格式，不认识具体有哪些系统（系统登记表在 ``systems/``，核心不能 import 它）。
+_SYSTEM_KEY_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
+# 旧配置没有 ``system`` 时按红光推断：第四路红光 647 nm 那台是 SIM-FLM，其余是默认系统
+# （SIM-Microfluidics，红光 638 nm）。
+_FLM_SYSTEM = "flm"
+_FLM_RED_LASER_NM = 647
+
+# 进程级默认配置路径覆盖；``None`` 表示没有覆盖，默认路径就是 ``DEFAULT_CONFIG_PATH``。
+# 由各系统入口在 import 主窗口前用 ``set_default_config_path`` 设置。
+_default_config_path_override: Path | None = None
+
+
+def set_default_config_path(path: str | os.PathLike[str] | None) -> None:
+    """设置进程级默认配置路径覆盖；传 ``None`` 复位为 ``DEFAULT_CONFIG_PATH``。
+
+    用途：
+        两套系统各有配置文件。系统入口（``systems/<系统>/app.py``）在 import 主窗口之前
+        调用本函数，把默认路径设成本系统的配置；此后无参 ``load_app_config()``、
+        ``config_path`` 为空的 ``save_app_config``、``app_config_from_dict`` 的路径回落
+        都落到这份配置上，主窗口代码不用改。
+
+    注意：
+        覆盖生效时，无参 ``load_app_config()`` 遇到文件不存在会抛 ``FileNotFoundError``，
+        不会新建默认配置（文件由系统入口的启动前检查负责准备）。
+        空字符串不是合法路径，直接报 ``ValueError``；要复位请传 ``None``。
+    """
+    global _default_config_path_override
+    if path is None:
+        _default_config_path_override = None
+        return
+    path_text = os.fspath(path)
+    if not str(path_text).strip():
+        raise ValueError("Default config path override must not be empty; pass None to reset it.")
+    _default_config_path_override = Path(path_text)
+
+
+def default_config_path() -> Path:
+    """返回当前生效的默认配置路径：设了覆盖就返回覆盖，否则返回 ``DEFAULT_CONFIG_PATH``。"""
+    if _default_config_path_override is not None:
+        return _default_config_path_override
+    return DEFAULT_CONFIG_PATH
+
+
+def infer_system_from_red_laser(red_laser_nm: object) -> str:
+    """按第四路红光波长推断配置属于哪套系统：647 → ``"flm"``，其余 → ``"microfluidics"``。
+
+    只用于没有 ``system`` 的配置（schema v24 之前的旧配置，或 ``system`` 缺失/为空）。
+    能用 ``int()`` 转成整数且等于 647 才算 FLM，字符串 ``"647"`` 也算；转不成整数的
+    （``None``、``"abc"`` 等）一律按默认系统 ``microfluidics`` 处理。
+    """
+    try:
+        red_nm = int(red_laser_nm)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_SYSTEM
+    return _FLM_SYSTEM if red_nm == _FLM_RED_LASER_NM else DEFAULT_SYSTEM
+
+
+def _is_blank_system(value: object) -> bool:
+    """``system`` 是否为空字符串（去掉首尾空白后为空）；``None`` 等非字符串不算空。"""
+    return isinstance(value, str) and not value.strip()
 
 
 def _merge_list(values: list[str], desired_length: int = 9) -> list[str]:
@@ -614,6 +686,23 @@ def _migrate_v22_to_v23(payload: dict) -> dict:
     return payload
 
 
+def _migrate_v23_to_v24(payload: dict) -> dict:
+    """v23 -> v24：补顶层 ``system``（这份配置属于哪套 SIM 系统）。
+
+    ``system`` 缺失或为空字符串时按第四路红光推断（``infer_system_from_red_laser``）：
+    ``red_laser_nm`` 为 647 → ``flm``，其余 → ``microfluidics``；没有 ``red_laser_nm`` 时按默认
+    红光 638，即 ``microfluidics``。本步在迁移链末尾，更老的配置已经过 v12→v13 的红光归一
+    （640 → 638、按 647 证据推断 ``red_laser_nm``），所以这里用的是归一后的值。
+    已有的非空 ``system`` 原样保留，格式留给 ``app_config_from_dict`` 校验。
+    """
+    if "system" not in payload or _is_blank_system(payload["system"]):
+        payload["system"] = infer_system_from_red_laser(
+            payload.get("red_laser_nm", DEFAULT_RED_LASER_NM)
+        )
+    payload["config_version"] = 24
+    return payload
+
+
 # 迁移链表：(适用起始版本, 迁移函数)；按顺序串联，逐版本前进。
 _MIGRATIONS: list[tuple[int, callable]] = [
     (0, _migrate_v0_to_v1),
@@ -639,6 +728,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (20, _migrate_v20_to_v21),
     (21, _migrate_v21_to_v22),
     (22, _migrate_v22_to_v23),
+    (23, _migrate_v23_to_v24),
 ]
 
 
@@ -659,6 +749,26 @@ def _run_migrations(payload: dict) -> dict:
             # 迁移函数自身会写新版本号；这里再读一次以容忍迁移函数遗漏。
             version = int(payload.get("config_version", from_version + 1))
     return payload
+
+
+def _parse_system_field(payload: dict, red_laser_nm: int) -> str:
+    """解析配置顶层 ``system``：去首尾空白；缺失或为空时按 ``red_laser_nm`` 推断；校验格式。
+
+    只校验格式 ``^[a-z][a-z0-9_]*$``，不认识具体系统；不合法（如 ``"FLM"``、``"1abc"``、
+    ``"a-b"``、JSON ``null``）时抛 ``ValueError``，与 ``objective_id`` 未知时的报错方式一致。
+    """
+    if "system" not in payload:
+        return infer_system_from_red_laser(red_laser_nm)
+    raw_system = payload["system"]
+    system = str(raw_system).strip()
+    if not system:
+        return infer_system_from_red_laser(red_laser_nm)
+    if _SYSTEM_KEY_PATTERN.fullmatch(system) is None:
+        raise ValueError(
+            f"Invalid system: {raw_system!r} (expected lowercase letters, digits or "
+            "underscores, starting with a letter)"
+        )
+    return system
 
 
 def app_config_to_dict(config: AppConfig) -> dict:
@@ -691,7 +801,7 @@ def app_config_from_dict(payload: dict) -> AppConfig:
     流程：
         1. 复制 dict 防止外部副作用，再跑迁移链升级 schema 版本。
         2. 逐段构造子 dataclass（DAQ/Camera/Timing/Backend）。
-        3. 补齐 9 项 pattern_files，并强制 ``config_version`` 标到当前版本。
+        3. 补齐 9 项 pattern_files，解析并校验 ``system``，并强制 ``config_version`` 标到当前版本。
     """
     # 1) 用 dict 副本喂迁移链，避免修改调用方传入的对象。
     #    注意：绝不在迁移链外再调用 ``_migrate_red_laser_aliases``——历史上那条二次调用会把
@@ -786,8 +896,11 @@ def app_config_from_dict(payload: dict) -> AppConfig:
     selected_running_order = str(payload.get("selected_running_order", ""))
     selected_laser_nm = int(payload.get("selected_laser_nm", 488))
     red_laser_nm = int(payload.get("red_laser_nm", DEFAULT_RED_LASER_NM))
-    # 5) ``config_path`` 在 JSON 中通常为空，回落到 DEFAULT_CONFIG_PATH 字符串。
-    config_path = str(payload.get("config_path", DEFAULT_CONFIG_PATH))
+    # 5) 系统身份：缺失或为空时按上面解析出的红光推断；格式不合法直接报错，不静默改成默认系统。
+    system = _parse_system_field(payload, red_laser_nm)
+    # 6) ``config_path`` 在 JSON 中通常为空，回落到当前默认配置路径（``default_config_path()``，
+    #    系统入口设过覆盖时就是本系统的配置）的字符串。
+    config_path = str(payload.get("config_path", default_config_path()))
     return AppConfig(
         daq=daq,
         camera=camera,
@@ -800,6 +913,7 @@ def app_config_from_dict(payload: dict) -> AppConfig:
         selected_running_order=selected_running_order,
         selected_laser_nm=selected_laser_nm,
         red_laser_nm=red_laser_nm,
+        system=system,
         config_version=CURRENT_CONFIG_VERSION,
         config_path=config_path,
     )
@@ -937,17 +1051,29 @@ def load_app_config(path: str | Path | None = None) -> AppConfig:
 
     路径解析顺序：
         1. 传入 ``path`` 不为空 → 直接使用。
-        2. ``path`` 为空且 ``DEFAULT_CONFIG_PATH`` 不存在但 ``LEGACY_CONFIG_PATH`` 存在
-           → 读旧路径并立刻搬到默认路径。
-        3. 默认路径都不存在 → 创建默认 ``AppConfig`` 并写盘，返回新对象。
+        2. ``path`` 为空 → 用 ``default_config_path()``（设了覆盖就是覆盖路径，否则
+           ``DEFAULT_CONFIG_PATH``）。
+           - 覆盖生效且文件不存在 → 抛 ``FileNotFoundError``（消息带路径）；不新建默认配置，
+             也不回落到 ``LEGACY_CONFIG_PATH``。
+           - 没有覆盖、``DEFAULT_CONFIG_PATH`` 不存在但 ``LEGACY_CONFIG_PATH`` 存在
+             → 读旧路径并立刻搬到默认路径。
+        3. 路径都不存在（且没有覆盖，或显式传了 ``path``）→ 创建默认 ``AppConfig`` 并写盘，
+           返回新对象。
 
     副作用：
         - 当回落到旧路径或创建默认时，会**写盘**保存一份新的默认配置。
         - 修改返回的 ``AppConfig.config_path`` 字段为实际加载路径。
     """
-    # 1) 解析候选路径：显式参数优先，否则用项目默认路径。
-    config_path = Path(path or DEFAULT_CONFIG_PATH)
-    # 2) 旧路径回落：仅当用户未显式指定 ``path`` 且默认文件不存在时启用，
+    # 1) 解析候选路径：显式参数优先，否则用当前默认路径（可能是系统入口设的覆盖）。
+    config_path = Path(path or default_config_path())
+    # 2) 覆盖生效、调用方又没传 path：文件应由系统入口的启动前检查准备好。找不到就报错，
+    #    不在这里新建默认配置，也不走下面的旧路径回落，免得悄悄用错或写出另一套默认值。
+    if not path and _default_config_path_override is not None and not config_path.exists():
+        raise FileNotFoundError(
+            f"SIM config file not found: {config_path} "
+            "(default config path is overridden; no default config is created)"
+        )
+    # 3) 旧路径回落：仅当用户未显式指定 ``path`` 且默认文件不存在时启用，
     #    避免显式指向某个不存在的路径时被旧路径"吞掉"。
     if not path and not config_path.exists() and LEGACY_CONFIG_PATH.exists():
         with LEGACY_CONFIG_PATH.open("r", encoding="utf-8") as handle:
@@ -957,12 +1083,12 @@ def load_app_config(path: str | Path | None = None) -> AppConfig:
         # 把旧路径内容立刻另存到新路径，下次启动就走正常分支。
         save_app_config(config, config_path)
         return config
-    # 3) 默认路径不存在：创建默认 AppConfig 并写盘，返回新对象。
+    # 4) 默认路径不存在：创建默认 AppConfig 并写盘，返回新对象。
     if not config_path.exists():
         config = AppConfig(config_path=str(config_path))
         save_app_config(config, config_path)
         return config
-    # 4) 正常路径：读 JSON → 迁移 → 构造 AppConfig，并记录实际加载路径。
+    # 5) 正常路径：读 JSON → 迁移 → 构造 AppConfig，并记录实际加载路径。
     with config_path.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
     config = app_config_from_dict(payload)
@@ -975,15 +1101,15 @@ def save_app_config(config: AppConfig, path: str | Path | None = None) -> Path:
 
     路径选择：
         优先使用显式 ``path`` 参数；其次使用 ``config.config_path``；最后回落
-        到 ``DEFAULT_CONFIG_PATH``。
+        到 ``default_config_path()``（设了覆盖就是覆盖路径，否则 ``DEFAULT_CONFIG_PATH``）。
 
     副作用：
         - 创建目标目录（``mkdir(parents=True, exist_ok=True)``）。
         - 修改 ``config.config_path`` 字段，反映本次保存位置。
         - 用 UTF-8 写盘，并保留中文（``ensure_ascii=False``）以便人读。
     """
-    # 1) 解析最终保存路径：显式参数 → 配置自身记录 → 默认路径。
-    config_path = Path(path or config.config_path or DEFAULT_CONFIG_PATH)
+    # 1) 解析最终保存路径：显式参数 → 配置自身记录 → 当前默认路径（可能是系统入口设的覆盖）。
+    config_path = Path(path or config.config_path or default_config_path())
     # 2) 创建目录（若不存在）；``exist_ok`` 避免重复创建抛错。
     config_path.parent.mkdir(parents=True, exist_ok=True)
     # 3) 更新 AppConfig 自身的路径字段，方便上层显示「上次保存到这里」。

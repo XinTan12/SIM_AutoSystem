@@ -1,38 +1,36 @@
 """微流控系统（SIM-Microfluidics）的集成 GUI 启动入口。
 
 作用：
-    本文件是 ``start_mf.cmd``（``python -m systems.microfluidics.app``）进入项目集成主界面的入口；
-    它把仓库根目录、``systems/microfluidics`` 和 ``control_wangbo/`` 历史微流控目录加入 ``sys.path``，
-    再创建 PyQt5 ``QApplication`` 并打开 ``control_wangbo.main.MainWindow``。
-    真正的微流控控制、SIM 设置弹窗、相机/SLM/DAQ 初始化等业务都在窗口和
-    SIM ``SimAcquisitionController`` 中完成，因此本入口必须保持轻量，
-    任何硬件阻塞调用、文件 IO 或耗时初始化都不应直接放在这里。
+    ``start_mf.cmd`` 用 ``python -m systems.microfluidics.app`` 进入；直接运行
+    ``systems/microfluidics/control_wangbo/main.py`` 也会转到这里。本文件只做两件事：
+    把 import 路径配好，再把“系统 = 微流控、主窗口 = control_wangbo 集成主界面”交给
+    ``systems/launcher.py`` 的共用启动流程（含启动前检查）。
+    真正的微流控控制、相机/SLM/DAQ 初始化等业务都在主窗口和 SIM ``SimAcquisitionController`` 中完成，
+    因此本入口必须保持轻量，任何硬件阻塞调用、文件 IO 或耗时初始化都不应直接放在这里。
 
 协作关系：
-    上游：``start_mf.cmd`` 与 IDE 调试器 → 调本文件 ``main()``。
-    下游：``control_wangbo/main.py``（集成主窗口，承载相机/MCU/SIM 集成 UI）。
-    相关：``sim_control/sim_acquisition_app.py``（独立调 SIM 采集 GUI 的另一个入口）。
+    上游：``start_mf.cmd``、``control_wangbo/main.py`` 的直接运行转发、IDE 调试器 → 调 ``main()``。
+    下游：``systems/launcher.py``、``control_wangbo/main.py``（集成主窗口 ``MainWindow``）。
+    相关：``systems/flm/app.py`` 暂时也用本文件的 ``create_main_window``；
+    ``sim_control/sim_acquisition_app.py`` 是独立调 SIM 采集 GUI 的另一个入口。
 
 关键概念：
     - ``configure_import_paths()``：把仓库根目录、``systems/microfluidics`` 和 ``control_wangbo/``
       写到 ``sys.path`` 前部，使得在任何工作目录下启动都能 import 历史模块。
-    - High-DPI 属性：在 ``QApplication`` 创建之前设置 ``AA_EnableHighDpiScaling``
-      和 ``AA_UseHighDpiPixmaps``，否则属性会被 Qt 忽略。
+    - ``control_wangbo`` 只以这一个顶层包名导入（经 ``systems/microfluidics``），
+      不用 ``systems.microfluidics.control_wangbo``，否则同一文件会以两个模块名各加载一次。
 
 维护要点：
-    - 不要在 ``main()`` 之外做相机/SLM/DAQ 连接，初始化必须保留在控制器层。
-    - 启动顺序固定：先设 High-DPI 属性 → 再 import 主窗口 → 再实例化
-      ``QApplication``；调换顺序会导致 DPI 设置失效或 ``QApplication`` 警告。
+    - 不要在模块顶层 import PyQt5 或主窗口；主窗口在 ``create_main_window()`` 里延迟导入，
+      保证启动前检查拒绝时不会加载相机 DLL 等模块。
 """
 
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QApplication
-
+from typing import Any
 
 # 本文件位于 ``systems/microfluidics/``，仓库根在向上两级。``__file__`` 在打包/调试两种场景下都可用。
 MICROFLUIDICS_ROOT = Path(__file__).resolve().parent
@@ -45,50 +43,35 @@ def configure_import_paths() -> None:
     """把仓库根、``systems/microfluidics`` 和 ``control_wangbo/`` 写入 ``sys.path``，让任意工作目录都能启动。
 
     用途：
-        ``control_wangbo/main.py`` 内部以 ``from xxx import yyy`` 形式 import
-        其它历史模块（FastCameraThread、MCUTriggerThread 等），这些模块都位于
-        ``control_wangbo/`` 目录内；如果启动时当前工作目录不是仓库根，Python 找
-        不到这些模块。本函数把两个关键目录强制插到 ``sys.path[0]``，保证 import 成功。
+        ``control_wangbo/main.py`` 内部以 ``import xxx`` 形式加载同目录的历史模块
+        （FastCameraThread、MCUTriggerThread 等），所以 ``control_wangbo/`` 本身要在 ``sys.path`` 上；
+        ``systems/microfluidics`` 让 ``control_wangbo`` 可作为顶层包导入；仓库根提供 ``sim_control``。
 
     副作用：
         修改进程级 ``sys.path``。重复调用是幂等的（已存在则跳过）。
     """
-    # 1) 依次插到最前面，最终顺序为 control_wangbo/ → systems/microfluidics → 仓库根：
-    #    ``control_wangbo`` 只以顶层包名导入（经 systems/microfluidics），仓库根提供 ``sim_control``。
+    # 依次插到最前面，最终顺序为 control_wangbo/ → systems/microfluidics → 仓库根。
     for path in (REPO_ROOT, MICROFLUIDICS_ROOT, CONTROL_WANGBO_ROOT):
         path_text = str(path)
-        # 2) 仅在 sys.path 不含该路径时插入，避免重复污染搜索链。
         if path_text not in sys.path:
             sys.path.insert(0, path_text)
 
 
-def main() -> int:
-    """创建 PyQt5 应用对象、打开集成主窗口，并进入 Qt 事件循环。
-
-    返回：
-        Qt 事件循环退出码，将由 ``raise SystemExit(main())`` 转给操作系统。
-
-    副作用：
-        - 修改 ``sys.path``（通过 ``configure_import_paths()``）。
-        - 设置 Qt 全局 High-DPI 属性。
-        - 创建 ``QApplication`` 与主窗口，进入事件循环阻塞当前线程。
-    """
-    # 1) 先扩展 import 路径，否则下面 ``from control_wangbo.main import ...`` 会失败。
+def create_main_window() -> Any:
+    """创建集成主窗口（微流控主界面）。启动前检查通过后才由启动流程调用。"""
     configure_import_paths()
-    # 2) 在任何 QApplication 实例化之前打开 High-DPI 缩放与高清位图支持；
-    #    这两条属性如果放到 QApplication() 之后再设，Qt 会静默忽略。
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-
-    # 3) 延迟 import 集成主窗口：放到函数内部是因为它依赖于上面刚配置的 sys.path。
     from control_wangbo.main import MainWindow
 
-    # 4) 创建唯一 QApplication 实例与主窗口，并进入 Qt 事件循环；
-    #    ``app.exec_()`` 会阻塞直到用户关闭主窗口，返回退出码。
-    app = QApplication(sys.argv)
-    window = MainWindow()
-    window.show()
-    return app.exec_()
+    return MainWindow()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """启动微流控系统的集成主界面，返回进程退出码（拒绝启动 2，确认框选“否” 1）。"""
+    configure_import_paths()
+    from systems import MICROFLUIDICS
+    from systems.launcher import run
+
+    return run(MICROFLUIDICS, create_main_window, argv=argv)
 
 
 if __name__ == "__main__":

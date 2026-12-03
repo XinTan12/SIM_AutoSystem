@@ -1,25 +1,30 @@
 """项目启动入口命名与职责的回归测试。
 
 作用：
-    本测试文件锁死三个易漂移事实，避免后续重构再次错放入口：
+    本测试文件锁死几个易漂移事实，避免后续重构再次错放入口：
         1. 微流控入口 ``systems/microfluidics/app.py`` 必须启动 ``control_wangbo`` 集成主界面，
-           **不**含 ``SimControlWindow``；仓库根不再有 ``app.py``，旧 ``sim_control_app.py`` 已移除。
+           **不**含 ``SimControlWindow``，并经两套共用的启动流程（含启动前检查）；
+           仓库根不再有 ``app.py``，旧 ``sim_control_app.py`` 已移除。
         2. Windows 启动脚本 ``start_mf.cmd`` 用 ``.venv\\Scripts\\python.exe -m systems.microfluidics.app``
-           启动，不再调用任何 ``sim_control_app.py`` / 旧脚本名。
-        3. 独立 SIM 采集 GUI 入口保留在 ``sim_control/sim_acquisition_app.py``，并支持
+           启动，不再调用任何 ``sim_control_app.py`` / 旧脚本名；根目录 ``start.cmd`` 只是提示桩。
+        3. 直接运行 ``control_wangbo/main.py`` 时，在加载任何硬件模块之前转到微流控入口。
+        4. 独立 SIM 采集 GUI 入口保留在 ``sim_control/sim_acquisition_app.py``，并支持
            ``--config`` 命令行参数。
 
 协作关系：
     上游：``pytest``、文件系统。
-    下游：``systems/microfluidics/app.py``、``start_mf.cmd``、``sim_control/sim_acquisition_app.py``。
+    下游：``systems/microfluidics/app.py``、``start_mf.cmd``、``start.cmd``、``control_wangbo/main.py``、
+    ``sim_control/sim_acquisition_app.py``。
 
 维护要点：
     - 2026-05-11 决策日志确认入口命名约定；2026-12-03 两套系统按目录拆分后，入口移到
       ``systems/<系统>/app.py``。改动入口时务必同步本测试。
-    - 仅做文件存在与文本子串断言，不真正启动 Qt 应用。
+    - 不真正启动 Qt 应用：入口流程用 mock 替换启动器，其余只做文件与源码断言。
 """
 
+import ast
 from pathlib import Path
+from unittest import mock
 
 
 # 仓库根 = 本测试文件向上三层目录（tests/microfluidics/ → tests/ → 仓库根）。
@@ -72,3 +77,61 @@ def test_sim_acquisition_app_preserves_standalone_sim_gui_entrypoint():
     assert "control_wangbo" not in source
     # 2) ``--config`` 命令行参数保留，便于调试不同配置文件。
     assert "--config" in source
+
+
+def test_microfluidics_main_runs_the_shared_launcher():
+    """微流控入口把“系统 = 微流控、主窗口 = 集成主界面”交给共用启动流程。"""
+    import systems.launcher
+    from systems import MICROFLUIDICS
+    from systems.microfluidics import app as microfluidics_app
+
+    with mock.patch.object(systems.launcher, "run", return_value=3) as run:
+        exit_code = microfluidics_app.main(argv=["start_mf"])
+
+    assert exit_code == 3
+    run.assert_called_once_with(MICROFLUIDICS, microfluidics_app.create_main_window, argv=["start_mf"])
+
+
+def test_retired_start_script_only_points_to_the_new_launchers():
+    """根目录 ``start.cmd`` 只提示新入口名并以非 0 退出；只用 ASCII，避免 cmd 代码页乱码。"""
+    start_script = PROJECT_ROOT / "start.cmd"
+    data = start_script.read_bytes()
+
+    assert all(byte < 128 for byte in data)
+    source = data.decode("ascii")
+    assert "start_mf.cmd" in source
+    assert "start_flm.cmd" in source
+    assert "exit /b 1" in source
+    assert "python" not in source.lower()
+
+
+def test_direct_run_of_main_window_delegates_before_loading_hardware_modules():
+    """直接运行 ``main.py`` 时，转发块必须排在 ``import mvsdk`` 等之前，且文件里只有这一个 ``__main__`` 块。"""
+    main_path = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo" / "main.py"
+    tree = ast.parse(main_path.read_text(encoding="utf-8"))
+
+    def is_main_guard(node):
+        return (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__"
+            and isinstance(node.test.comparators[0], ast.Constant)
+            and node.test.comparators[0].value == "__main__"
+        )
+
+    guards = [index for index, node in enumerate(tree.body) if is_main_guard(node)]
+    first_import = next(
+        index for index, node in enumerate(tree.body) if isinstance(node, (ast.Import, ast.ImportFrom))
+    )
+    mvsdk_import = next(
+        index
+        for index, node in enumerate(tree.body)
+        if isinstance(node, ast.Import) and any(alias.name == "mvsdk" for alias in node.names)
+    )
+
+    assert len(guards) == 1
+    assert guards[0] < first_import < mvsdk_import
+    guard_source = ast.unparse(tree.body[guards[0]])
+    assert "systems.microfluidics.app" in guard_source
+    assert "MainWindow" not in guard_source

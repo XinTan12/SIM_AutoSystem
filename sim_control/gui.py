@@ -80,10 +80,10 @@ from .adapters import (
     find_best_running_order,
 )
 from .config_store import (
-    DEFAULT_CONFIG_PATH,
     DEFAULT_RECONSTRUCTION_OUTPUT_DIR,
     app_config_from_dict,
     app_config_to_dict,
+    default_config_path,
     load_app_config,
     save_app_config,
     validate_app_config,
@@ -390,7 +390,7 @@ class SimControlWindow(QMainWindow):
         # 1) 调父类构造让 QMainWindow 接管生命周期。
         super().__init__(parent)
         # 2) 加载配置；缺失文件 ``load_app_config`` 会自建默认。
-        self.config = load_app_config(config_path or DEFAULT_CONFIG_PATH)
+        self.config = load_app_config(config_path or default_config_path())
         self.config.selected_running_order = ""
         # 3) 创建采集控制器并接管所有硬件 adapter（真实/仿真由 backend 决定）。
         self.controller = SimAcquisitionController(
@@ -877,7 +877,7 @@ class SimControlWindow(QMainWindow):
     @_catch_to_error
     def _load_config_from_disk(self) -> None:
         """Load Config 按钮：从磁盘重读配置 → 写回控件 → 刷新线位。"""
-        self.config = load_app_config(self.config.config_path or DEFAULT_CONFIG_PATH)
+        self.config = load_app_config(self.config.config_path or default_config_path())
         self.config.selected_running_order = ""
         self.controller.red_laser_nm = int(self.config.red_laser_nm)
         self.controller.z_scan_config = self.config.z_scan
@@ -891,7 +891,7 @@ class SimControlWindow(QMainWindow):
     def _save_config_to_disk(self) -> None:
         """Save Config 按钮：先同步 UI → config，再写盘。"""
         self._sync_config_from_widgets()
-        path = save_app_config(self.config, self.config.config_path or DEFAULT_CONFIG_PATH)
+        path = save_app_config(self.config, self.config.config_path or default_config_path())
         self._log(f"Config saved to {path}")
 
     def _initialize_hardware(self) -> None:
@@ -1396,7 +1396,7 @@ class SimControlWindow(QMainWindow):
         try:
             # 1) 把控件状态写回 config 并保存到磁盘。失败时打日志但不阻塞关闭。
             self._sync_config_from_widgets()
-            save_app_config(self.config, self.config.config_path or DEFAULT_CONFIG_PATH)
+            save_app_config(self.config, self.config.config_path or default_config_path())
         except Exception:
             self._log(traceback.format_exc())
         # 2) 取消仍在执行的一次性硬件操作。``quit`` 只会在 worker 返回后

@@ -39,3 +39,7 @@ SDK/*
 
 systems/microfluidics/control_wangbo/.vs/
 systems/microfluidics/control_wangbo/.vscode/
+
+# FLM 配置在本机首次启动时生成，不入库；启动前检查留下的旧位置备份也不入库。
+systems/flm/config/*.json
+*.pre-split*.bak

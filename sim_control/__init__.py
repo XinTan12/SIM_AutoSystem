@@ -7,8 +7,8 @@
     它本身不执行采集流程，仅做名字重导出。
 
 协作关系：
-    上游：``app.py``、``sim_control/sim_acquisition_app.py``、
-          ``control_wangbo/main.py``、``tests/`` 等所有需要 SIM 接口的入口。
+    上游：``systems/<系统>/app.py``、``sim_control/sim_acquisition_app.py``、
+          ``systems/microfluidics/control_wangbo/main.py``、``tests/`` 等所有需要 SIM 接口的入口。
     下游：``config_store``、``controller``、``gui``、``models``、``protocols``
           这些 sim_control 内部模块。
     相关：``sim_control/adapters.py``、``sim_control/sim_adapters.py``
@@ -27,8 +27,15 @@
     - 不要让任何 import 触发硬件 SDK 加载或 GUI 弹窗，本文件只能做名字搬运。
 """
 
-# 配置读写函数：外部加载/保存 ``AppConfig`` JSON 时直接调用这两个函数。
-from .config_store import DEFAULT_CONFIG_PATH, load_app_config, save_app_config
+# 配置读写函数：外部加载/保存 ``AppConfig`` JSON 时直接调用这两个函数；
+# ``default_config_path`` / ``set_default_config_path`` 读写进程级默认配置路径（系统入口设成本系统的配置）。
+from .config_store import (
+    DEFAULT_CONFIG_PATH,
+    default_config_path,
+    load_app_config,
+    save_app_config,
+    set_default_config_path,
+)
 # 全套配置/结果数据类：覆盖配置（AppConfig）、子配置（Camera/DaqLine/Timing）
 # 与采集后产物（Acquisition/Reconstruction/Feature/Decision Result）。
 from .models import (
@@ -88,6 +95,8 @@ __all__ = [
     "SimTaskConfig",
     "SlmAdapter",
     "TimingConfig",
+    "default_config_path",
     "load_app_config",
     "save_app_config",
+    "set_default_config_path",
 ]

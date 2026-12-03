@@ -141,6 +141,22 @@ class MainConfigHelperTests(unittest.TestCase):
         # 真机列表为空时不能丢失用户记忆的"上次连接的相机标签"。
         self.assertEqual(updated.camera.device_label, "legacy camera placeholder")
 
+    def test_loading_settings_of_another_system_keeps_the_current_system(self):
+        """Load 别的系统的参数文件时，合并结果保留当前配置的 ``system``（基底用非默认值 flm）。"""
+        from sim_control.config_store import app_config_to_dict
+        from sim_control.models import AppConfig
+
+        from control_wangbo.main import merge_legacy_sim_control_payload
+
+        base_config = AppConfig(system="flm", red_laser_nm=647, config_path="E:/flm/sim_control_config.json")
+        other_payload = app_config_to_dict(AppConfig(system="microfluidics", red_laser_nm=638))
+
+        merged = merge_legacy_sim_control_payload(base_config, other_payload)
+
+        # ``system`` 决定配置归属，Load 不能把它换成参数文件里的系统；保存位置也保持不变。
+        self.assertEqual(merged.system, "flm")
+        self.assertEqual(merged.config_path, "E:/flm/sim_control_config.json")
+
 
 if __name__ == "__main__":
     unittest.main()

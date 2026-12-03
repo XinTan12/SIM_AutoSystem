@@ -3,6 +3,19 @@
 这个文件承载旧版 CellSorting GUI 的大部分业务槽函数，同时把 sim_control 的配置、预览、SLM Running Order 和正式 SIM9 采集接入到同一个主窗口。它通过 PyQt5 信号槽连接相机线程、MCU 触发线程、ROI 显示和 SIM controller；本次只补结构注释，不改历史控制逻辑。
 """
 
+if __name__ == "__main__":
+    # 直接运行本文件时转到微流控统一入口（含启动前检查）。放在所有 import 之前：
+    # 不先加载相机 DLL 等模块，也避免本文件以 __main__ 和 control_wangbo.main 两个名字各加载一次。
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    _REPO_ROOT = str(_Path(__file__).resolve().parents[3])
+    if _REPO_ROOT not in _sys.path:
+        _sys.path.insert(0, _REPO_ROOT)
+    from systems.microfluidics.app import main as _microfluidics_main
+
+    raise SystemExit(_microfluidics_main())
+
 import copy
 from concurrent.futures import ThreadPoolExecutor
 import html
@@ -9095,11 +9108,3 @@ class MainWindow(qw.QWidget):
     def slot_handle_sCMOS_save_video_finished(self, state):
         self.ui.btn_sCMOS_videoSave.setEnabled(False)
         self.ui.btn_sCMOS_videoSave.setStyleSheet("background-color: #E1E1E1")
-
-if __name__ == "__main__":
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)  # 启用高 DPI 缩放
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)  # 启用高 DPI 图标
-    app = qw.QApplication(sys.argv)
-    w = MainWindow()
-    w.show()
-    sys.exit(app.exec_())  

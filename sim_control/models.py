@@ -143,6 +143,9 @@ BASE_LASERS = (405, 488, 561)
 RED_LASER_CHOICES = (638, 647)
 # 默认机器红光波长（与历史"统一 638"兼容）。
 DEFAULT_RED_LASER_NM = 638
+# 默认系统身份（schema v24 起配置顶层的 ``system`` 字段）：这份配置属于哪套 SIM 系统。
+# ``system`` 决定用哪套入口、配置和系统专用代码；``red_laser_nm`` 仍只决定第四路红光波长。
+DEFAULT_SYSTEM = "microfluidics"
 # 638/647 是同一条物理红光路（line 12）的两种激光器身份，RO 命名可能用任一数字，
 # 互为 fallback；用于 RO 选择与 immediate 波长匹配的红光等价判定。
 RED_EQUIVALENT_WAVELENGTHS = frozenset({638, 647})
@@ -562,7 +565,8 @@ class AppConfig:
     职责：
         - 持有四个子配置（``daq`` / ``camera`` / ``timing`` / ``backend``）。
         - 记录用户级选择（``selected_laser_nm`` / ``selected_running_order`` /
-          ``pattern_files``）和元信息（``config_version`` / ``config_path``）。
+          ``pattern_files``）、机器与系统身份（``red_laser_nm`` / ``system``）和元信息
+          （``config_version`` / ``config_path``）。
         - 提供 ``resolved_config_path()`` 帮调用方拿到合法 ``Path``。
 
     维护要点：
@@ -583,10 +587,14 @@ class AppConfig:
     # ``supported_lasers_for`` 的第四档、SLM RO 选择波长身份与重建 OTF 取用。默认 638
     # 兼容历史"统一 638"配置。
     red_laser_nm: int = DEFAULT_RED_LASER_NM
+    # 系统身份（schema v24 新增）：这份配置属于哪套 SIM 系统（``microfluidics`` / ``flm``），
+    # 决定用哪套入口、配置文件和以后的系统专用代码；第四路红光波长仍由 ``red_laser_nm`` 决定。
+    # 共用核心只校验格式（``config_store.app_config_from_dict``），系统登记表在 ``systems/``。
+    system: str = DEFAULT_SYSTEM
     # 默认值必须与 ``config_store.CURRENT_CONFIG_VERSION`` 保持一致（由
     # ``test_legacy_sim_config_migration`` 钉死）；写盘路径 ``app_config_to_dict``
     # 另有强制兜底，即使此处漂移也不会写出过期版本号。
-    config_version: int = 23
+    config_version: int = 24
     config_path: str = ""
 
     def resolved_config_path(self) -> Path | None:
