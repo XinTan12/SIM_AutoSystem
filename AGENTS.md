@@ -12,34 +12,38 @@
 
 当前重点是保持 SIM GUI、采集控制、波形生成、硬件适配和占位重建/特征 pipeline 在无真实硬件时可通过仿真模式运行，并逐步接入 Hamamatsu 相机、Kopin/FDD SLM 与 NI USB-6423 的真实硬件链路。
 
+本仓库同时服务两套 SIM 显微系统：第四路红光 638 nm 的 SIM-Microfluidics（带微流控分选，系统 key `microfluidics`，上面的链路属于它）和 647 nm 的 SIM-FLM（系统 key `flm`）。两台都跑这套代码，在同一仓库、同一组分支里按目录管理：两套共用的核心在 `sim_control/`，系统专用的入口、配置和代码在 `systems/<key>/`。
+
 ## 环境与启动
 
 - 当前仓库根目录以本地实际工作区为准；本机当前工作区为 `E:\Intelligent_SR\SIM_AutoSystem`。
-- 默认配置路径：`config/sim_control_config.json`。
+- 配置路径按系统区分：微流控 `systems/microfluidics/config/sim_control_config.json`（受 git 跟踪，同目录有 production 示例）；FLM `systems/flm/config/sim_control_config.json`（本机首次启动时生成，不入库，`.gitignore` 忽略）。两套共用的 `config/repzpro_*.ini` 留在 `config/`。
 - SIM 侧统一使用根目录 `.venv` 作为 Python 环境。
-- 不依赖 `control_wangbo/.venv`；该旧环境不属于当前主流程。
+- 不依赖 `control_wangbo` 目录里的旧 `.venv`；该旧环境不属于当前主流程。
 - 主要 Python 依赖集中在根目录 `.venv`：`numpy`, `PyQt5`, `nidaqmx`, `tifffile`, `opencv-python`, `pandas`, `matplotlib`，以及后续真实厂商 SDK Python 绑定。
-- Windows 启动脚本：`start.cmd`，它会通过 `.venv\Scripts\python.exe` 启动 `app.py`。
-- 手动启动项目集成 GUI：`.\.venv\Scripts\python.exe app.py`。
-- 手动启动独立 SIM 采集 GUI：`.\.venv\Scripts\python.exe -m sim_control.sim_acquisition_app --config config\sim_control_config.json`。
+- Windows 启动脚本：微流控 `start_mf.cmd`（= `.venv\Scripts\python.exe -m systems.microfluidics.app`），FLM `start_flm.cmd`（= `-m systems.flm.app`）。根目录 `start.cmd` 只是提示桩，打印新入口名后退出。
+- 手动启动集成 GUI：`.\.venv\Scripts\python.exe -m systems.microfluidics.app` 或 `-m systems.flm.app`；直接运行 `systems/microfluidics/control_wangbo/main.py` 也会转到微流控入口。FLM 入口暂时沿用微流控的同一个主界面。
+- 手动启动独立 SIM 采集 GUI：`.\.venv\Scripts\python.exe -m sim_control.sim_acquisition_app --config systems\microfluidics\config\sim_control_config.json`（FLM 用 `systems\flm\config\sim_control_config.json`）。`--config` 必填，指向的文件不存在时报错退出、不新建配置（指向旧路径 `config\sim_control_config.json` 时还会列出新位置）。
 
 ## 常用命令
 
 ```powershell
-# 启动 GUI
-.\.venv\Scripts\python.exe app.py
+# 启动集成 GUI（微流控 / FLM）
+.\.venv\Scripts\python.exe -m systems.microfluidics.app
+.\.venv\Scripts\python.exe -m systems.flm.app
 
-# Windows 启动脚本
-.\start.cmd
+# Windows 启动脚本（微流控 / FLM）
+.\start_mf.cmd
+.\start_flm.cmd
 
-# 启动独立 SIM 采集 GUI
-.\.venv\Scripts\python.exe -m sim_control.sim_acquisition_app --config config\sim_control_config.json
+# 启动独立 SIM 采集 GUI（--config 必填；FLM 用 systems\flm\config\sim_control_config.json）
+.\.venv\Scripts\python.exe -m sim_control.sim_acquisition_app --config systems\microfluidics\config\sim_control_config.json
 
-# 基准测试命令
+# 基准测试命令：tests 根目录（共用核心）+ tests\microfluidics、tests\flm（系统专用）全部运行；pytest 已装进 .venv
+.\.venv\Scripts\python.exe -m pytest tests -q
+
+# unittest 方式照旧可用
 .\.venv\Scripts\python.exe -m unittest discover -s tests -q
-
-# pytest 可用时运行测试
-.\.venv\Scripts\python.exe -m pytest tests\ -q
 
 # 从 .ui 重新生成 Python UI 代码
 .\.venv\Scripts\pyuic5.exe sim_control\sim_settings_dialog.ui -o sim_control\ui_sim_settings_dialog.py
@@ -49,6 +53,7 @@
 
 - `main` / `origin/main` 是稳定主线；只有通过测试、review 和必要真机验收的代码才合入。
 - `dev` / `origin/dev` 是当前大改动开发分支；本地默认开发工作区为 `E:\Intelligent_SR\SIM_AutoSystem`。
+- 两套系统共用 `main` / `dev` 这一组分支：系统专用改动放 `systems/<key>/`，共用改动放 `sim_control/`；不为某套系统开长期分支。
 - `E:\Intelligent_SR\SIM_AutoSystem-stable` 是稳定版 worktree，使用 detached `origin/main`，只用于运行远程稳定版、真机对照和回退参考，不在其中开发或提交。
 - 大改动合入流程：`dev` 本地测试通过 -> push `origin/dev` -> GitHub PR -> merge 到 `origin/main` -> stable worktree 更新到最新 `origin/main`。
 - 清理分支时保留 `main` 和 `dev`；旧 `codex/*`、`backup/*` 分支仅在确认无依赖后删除。
@@ -96,7 +101,7 @@
 
 - **按改动复杂度/风险分级触发（2026-06-25 调整，取代原“每次实质修改都强制”）**：只有**复杂任务**才走完整 codex 双循环——即需拆解为多个子任务、跨多文件/模块、含非平凡逻辑或行为变化的改动（与“任务执行方式（并行子代理）”对“复杂任务”的界定一致）；**简单或单步、低风险改动**（单处小修、局部参数微调、显式无行为风险的重构等）默认**豁免双循环**，只走“修改后 subagent review”。
 - **高风险不因“简单”而豁免**：凡涉及硬件控制（相机/SLM/DAQ）、波形/时序逻辑、安全或破坏性操作的改动，即使改动量小也按复杂任务对待、仍走双循环，第二循环可直接升级 `/codex:adversarial-review`；复杂度拿不准时从严走双循环。
-- 原“必须走双循环”的覆盖面（`sim_control/` 等项目源代码、`config/*.json`、`tests/`、波形/时序逻辑、重新生成的 `ui_*`）现作为**判定对象范围**：落在此范围且达到上述复杂/高风险门槛者走双循环，未达门槛者仅走 subagent review。
+- 原“必须走双循环”的覆盖面（`sim_control/` 等项目源代码、`systems/<key>/config/*.json`、`tests/`、波形/时序逻辑、重新生成的 `ui_*`）现作为**判定对象范围**：落在此范围且达到上述复杂/高风险门槛者走双循环，未达门槛者仅走 subagent review。
 - 不触发本工作流：Codex 或其他 AI 工具**直接**（非 Claude Code 主导）编写/修改上述文件时——此时不强制 codex 自审，是否再审由用户当时决定。判定基准为“本次改动是否由 Claude Code 主导”：由 Claude Code（含其调度的 Claude subagent）实施改动即触发；用户脱离 Claude Code、直接驱动 Codex 或其他 AI 工具改码即不触发。
 - 可豁免（向用户说明后）：纯记忆文件回写（`PROJECT_MEMORY.md`、`decision_log.md`、`memory/`）、注释/文档微调。豁免只跳过双循环，不豁免“修改后 subagent review”。
 
@@ -128,14 +133,14 @@
 
 ## 目录边界
 
-- `sim_control/`：SIM 侧主开发区，包含 GUI、采集控制、波形生成、预览、适配器、配置读写、数据模型和占位 pipeline。
-- `control_wangbo/`：队友历史微流控控制代码，默认只读；除非用户明确要求，否则不要修改。
-- `app.py`：项目集成 GUI 顶层启动入口，启动 `control_wangbo/main.py` 的主界面。
-- `sim_control/sim_acquisition_app.py`：独立 SIM 采集 GUI 启动入口，用于单独调试 SIM 采集链路。
-- `config/sim_control_config.json`：默认 SIM 配置文件，承载设备、时序、后端、SDK 路径和 DAQ 线位配置。
-- `start.cmd`：Windows 下优先使用的项目集成 GUI 启动脚本。
+- `sim_control/`：SIM 侧主开发区、两套系统共用的核心，包含 GUI、采集控制、波形生成、预览、适配器、配置读写、数据模型和占位 pipeline。`reconstruction/`、`patterns/`、`z-scan/`、`tools/` 与 `config/repzpro_*.ini` 也是两套共用。
+- `systems/`：按系统划分的入口与专用代码。顶层三个文件两套共用：`systems/__init__.py` 是系统登记表（每套系统的 key、显示名、配置路径、启动脚本、红光波长），`systems/startup.py` 是启动前检查（纯函数、不依赖 Qt），`systems/launcher.py` 是 Qt 启动流程；只属于某套系统的放 `systems/<key>/`。
+- `systems/microfluidics/`：SIM-Microfluidics 专用。`app.py` 是微流控入口；`config/` 放微流控配置 `sim_control_config.json`（承载设备、时序、后端、SDK 路径和 DAQ 线位配置，受 git 跟踪）及 production 示例；`control_wangbo/` 是队友历史微流控控制代码与集成主界面（FLM 暂时也用它），默认只读，除非用户明确要求，否则不要修改。
+- `systems/flm/`：SIM-FLM 专用。`app.py` 是 FLM 入口，暂时沿用微流控的主界面；`config/` 放本机生成、不入库的 FLM 配置；FLM 专用代码以后放这里。
+- `sim_control/sim_acquisition_app.py`：独立 SIM 采集 GUI 启动入口，用于单独调试 SIM 采集链路；`--config` 必填。
+- `start_mf.cmd` / `start_flm.cmd`：两套系统的 Windows 启动脚本；根目录 `start.cmd` 只是提示桩。
 - `SDK/`：本地厂商 SDK、驱动和资料目录；厂商 SDK 文件不入版本管理，仓库只保留 `SDK/README.md` 的目录约定。
-- `tests/`：回归测试、适配器测试和 UI 行为测试。
+- `tests/`：回归测试、适配器测试和 UI 行为测试。根目录放两套共用的核心测试；依赖系统专用代码的测试放 `tests/microfluidics/`（其 `__init__.py` 统一设置 `sys.path`）或 `tests/flm/`。
 
 ## 架构分层
 
@@ -158,15 +163,20 @@ ui_sim_settings_dialog.py  pyuic5 生成代码，勿手动修改
 
 ## 关键约束
 
-- 配置驱动：设备路径、TTL 线位、SDK 定位和后端选择不要硬编码，优先走 `config/sim_control_config.json`。
+- 配置驱动：设备路径、TTL 线位、SDK 定位和后端选择不要硬编码，优先走本系统的配置文件（`systems/<key>/config/sim_control_config.json`）。
 - 实时采集路径禁止同步磁盘 I/O；采集链路应保持低延迟、可中止。
 - 仿真优先：无真实硬件时仍应能验证 GUI、配置和控制流程。
-- `control_wangbo/` 默认只读，新 SIM 侧开发优先放在 `sim_control/` 或新的顶层模块。
+- `systems/microfluidics/control_wangbo/` 默认只读；两套共用的新 SIM 侧开发放在 `sim_control/` 或新的共用顶层模块，只属于某套系统的放 `systems/<key>/`。
+- 两套系统按目录区分，不开长期分支：SIM-Microfluidics（`microfluidics`）与 SIM-FLM（`flm`）在同一仓库、同一组分支（`main`/`dev`）里开发；共用改动放 `sim_control/`，系统专用的入口、配置和代码放 `systems/<key>/`。
+- 依赖只能由系统专用代码指向共用核心：`sim_control/` 不得 import `systems` 或 `control_wangbo`；`tests/` 根目录的测试不得 import 系统专用代码（`control_wangbo`、`systems.microfluidics`、`systems.flm`），这类测试放 `tests/microfluidics/` 或 `tests/flm/`。两条都有边界测试钉住。
+- `control_wangbo` 只用这一个顶层名 import（入口和 `tests/microfluidics/__init__.py` 会把 `systems/microfluidics` 加进 `sys.path`），不要写 `systems.microfluidics.control_wangbo.*`；入口模块只用 `systems.<key>.app` 这个名字。否则同一模块会被加载两份。
+- 集成主界面的所有图形入口必须经 `systems/<key>/app.py` 与启动前检查（`systems/startup.py`）：`.cmd` 用 `-m systems.<key>.app` 启动，直接运行 `main.py` 也委托给微流控入口；新增入口照此办理。检查必须在 import/创建主窗口、枚举硬件之前完成；拒绝启动或用户在确认框选“否”时不写任何文件。独立 SIM 采集 GUI（`sim_control.sim_acquisition_app`）属于 `sim_control/`，不经启动前检查，靠必填的 `--config` 显式指定配置；指向的文件不存在时报错退出，不新建配置（默认配置的 `system` 是微流控，落在 FLM 路径上会让 FLM 入口之后拒绝启动）。
+- 系统身份与红光分工：配置顶层字段 `system`（`microfluidics`/`flm`，schema v24 新增）决定用哪套入口、配置和以后的系统专用代码；`red_laser_nm` 仍只决定第四路红光波长。对应关系固定为 638 = 微流控、647 = FLM。没有 `system` 的旧配置按红光推断（647 → `flm`，其余 → `microfluidics`）。配置或 `lastConfiguration.json` 的 SIM 段身份与入口不符时拒绝启动；要新建默认配置、或红光与本系统不符时先弹“是/否”确认。
 - NI USB-6423 规范接线固定为：`slm_enable=0, slm_trigger=1, slm_finish=2, camera_trigger=8, laser_405=9, laser_488=10, laser_561=11, laser_red=12`。第四路红光 DAQ 角色键为中性 `laser_red_line`（物理 line 12，与波长数字解耦）。
-- 第四路红光波长**按机器可配置**（638 或 647）：两台 SIM 系统前三档相同、红光不同，由 `AppConfig.red_laser_nm`（638/647，默认 638）表达机器身份，主界面 `cmb_main_red_laser` 下拉运行时切换并联动刷新采集/recon 波长选项。`SUPPORTED_LASERS=(405,488,561,638)` 仅为默认四档常量（显式字面量，勿由 `LASER_ROLE_MAP.keys()` 派生）；按机器红光取四档用 `models.supported_lasers_for(red_laser_nm)`。638 与 647 在 `LASER_ROLE_MAP` 都映射到 `laser_red_line`（同一条物理红光线、line 12）。旧 `640` 错误命名仍归一到 638；旧 `647` 配置经 schema v13 迁移**保留为 647 机器身份**（不再压成 638）。重建按机器红光分别用 `otf_638_path`/`otf_647_path` 与对应 `.mat`，NA/pixel/theta 跨机共用。
+- 第四路红光波长**按机器可配置**（638 或 647）：两台 SIM 系统前三档相同、红光不同，由 `AppConfig.red_laser_nm`（638/647，默认 638）表达这台机器的红光波长（schema v24 之前也兼作机器身份），主界面 `cmb_main_red_laser` 下拉运行时切换并联动刷新采集/recon 波长选项。`SUPPORTED_LASERS=(405,488,561,638)` 仅为默认四档常量（显式字面量，勿由 `LASER_ROLE_MAP.keys()` 派生）；按机器红光取四档用 `models.supported_lasers_for(red_laser_nm)`。638 与 647 在 `LASER_ROLE_MAP` 都映射到 `laser_red_line`（同一条物理红光线、line 12）。旧 `640` 错误命名仍归一到 638；旧 `647` 配置经 schema v13 迁移**保留为 647**（不再压成 638）。重建按机器红光分别用 `otf_638_path`/`otf_647_path` 与对应 `.mat`，NA/pixel/theta 跨机共用。schema v24 起，“是哪套系统”由顶层 `system` 字段表达，`red_laser_nm` 只决定红光波长；旧配置缺 `system` 时按红光推断（见上方系统身份与红光分工）。
 - SIM live 预览采用 `latest-frame-wins`：采集线程持续更新最新帧快照，GUI 端轮询显示最新帧，允许丢弃中间帧以避免旧帧积压。
 - `ui_sim_settings_dialog.py` 由 `pyuic5` 从 `.ui` 生成；修改 UI 时编辑 `.ui` 后重新生成，不直接手改生成文件。
-- 主 GUI（`control_wangbo` 主界面 `CellSorting`）的界面控件一律先在 `CellSorting_ui.ui` 静态定义、再用 `pyuic5` 重生成 `CellSorting_ui.py`（生成文件不手改）；`control_wangbo/main.py` 只对静态控件做**运行时接线**——信号连接、配置双向同步（含 `blockSignals` 防回环）、带 `itemData` 的下拉项填充、`view()` popup 宽度等无法静态表达的属性、以及 `.ui`/pyuic5 不支持的布局参数（如 `setColumnStretch`：pyuic5 5.15.11 会把 `.ui` 的 `<string>` 形式误生成非法 `setColumnStretch(_translate(...))`，须从 `.ui` 删该 property 改运行时补）。**不再运行期编程创建主 GUI 界面控件**（取代以往多处“纯运行期、不改 `.ui`”做法，2026-06-25 决策）。统一流程：改 `.ui` → `pyuic5` 绝对路径重生成 + before/after 副本 diff 核对零漂移 → `main.py` 接线 → 更新测试。
+- 主 GUI（`systems/microfluidics/control_wangbo/` 主界面 `CellSorting`）的界面控件一律先在 `CellSorting_ui.ui` 静态定义、再用 `pyuic5` 重生成 `CellSorting_ui.py`（生成文件不手改）；`systems/microfluidics/control_wangbo/main.py` 只对静态控件做**运行时接线**——信号连接、配置双向同步（含 `blockSignals` 防回环）、带 `itemData` 的下拉项填充、`view()` popup 宽度等无法静态表达的属性、以及 `.ui`/pyuic5 不支持的布局参数（如 `setColumnStretch`：pyuic5 5.15.11 会把 `.ui` 的 `<string>` 形式误生成非法 `setColumnStretch(_translate(...))`，须从 `.ui` 删该 property 改运行时补）。**不再运行期编程创建主 GUI 界面控件**（取代以往多处“纯运行期、不改 `.ui`”做法，2026-06-25 决策）。统一流程：改 `.ui` → `pyuic5` 绝对路径重生成 + before/after 副本 diff 核对零漂移 → `main.py` 接线 → 更新测试。
 - `SimSettingsDialog` 不拥有 SLM 生命周期；集成主界面与 SIM controller 必须共享同一个 `slm_adapter`，避免 R11 WinUSB 设备被重复打开。
 - 正式 SIM 采集要求 SLM 已连接并选择匹配 Running Order；未连接时应阻止采集，不回退到空 `pattern_files`。
 - 后续 SIM9 采集以 NI USB-6423 波形输出为唯一 DAQ 控制路径；不要恢复 `daq_backend`、`pxie7857r`、`rio_lines`、`nifpga`、`NIRioDaqAdapter`、NI-RIO bitfile preflight 或 PXIe-7857R LabVIEW rebuild 入口。
@@ -203,4 +213,4 @@ ui_sim_settings_dialog.py  pyuic5 生成代码，勿手动修改
 - 只有关键设计决策、长期约束或方向性选择发生变化时，才更新 `docs/project_memory/decision_log.md`。
 - 记忆文件只记录提炼后的事实、约束、决策、待办和下一步，不保存整段聊天记录。
 - 不要在记忆文件中记录密钥、许可证、口令、个人隐私或无必要的机器本地敏感信息。
-- 该记忆机制不改变 `control_wangbo/` 默认只读边界。
+- 该记忆机制不改变 `systems/microfluidics/control_wangbo/` 默认只读边界。

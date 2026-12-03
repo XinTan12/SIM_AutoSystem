@@ -2,14 +2,14 @@
 
 ## Runtime
 
-- Launch: `start_sim_control.cmd`
-- Manual launch: `.venv\Scripts\python.exe sim_control_app.py --config config\sim_control_config.json`
+- Integrated main GUI: `start_mf.cmd` (SIM-Microfluidics) or `start_flm.cmd` (SIM-FLM), i.e. `.venv\Scripts\python.exe -m systems.microfluidics.app` / `-m systems.flm.app`
+- Standalone SIM acquisition GUI: `.venv\Scripts\python.exe -m sim_control.sim_acquisition_app --config systems\microfluidics\config\sim_control_config.json` (`--config` is required and must name an existing file, since this entry never creates a config; SIM-FLM uses `systems\flm\config\sim_control_config.json`)
 - Qt binding: `PyQt5`
 - Generated settings dialog: `sim_control/ui_sim_settings_dialog.py` from `sim_control/sim_settings_dialog.ui`
 
 ## Main SIM Files
 
-- `sim_control_app.py`: QApplication setup and `SimControlWindow` launch.
+- `sim_control/sim_acquisition_app.py`: QApplication setup and standalone `SimControlWindow` launch.
 - `sim_control/gui.py`: hand-written dialogs, main window logic, signals, settings synchronization.
 - `sim_control/preview.py`: latest-frame-wins live preview worker/cache.
 - `sim_control/controller.py`: acquisition orchestration.
@@ -28,9 +28,9 @@
 
 ## Testing Targets
 
-- `tests/test_ui_regressions.py`: generated UI and SIM dialog geometry regressions.
-- `tests/test_main_window_scroll_area.py`: legacy integrated window scroll wrapper behavior.
-- `tests/test_sim_preview_restart.py`: live preview restart behavior.
+- `tests/microfluidics/test_ui_regressions.py`: generated UI and SIM dialog geometry regressions.
+- `tests/microfluidics/test_main_window_scroll_area.py`: legacy integrated window scroll wrapper behavior.
+- `tests/microfluidics/test_sim_preview_restart.py`: live preview restart behavior.
 - `tests/test_sim_daq_testing.py`: DAQ pulse/SIM acquisition test behavior.
 - `tests/test_legacy_sim_config_migration.py`: legacy config migration including 640 to 647 compatibility.
 

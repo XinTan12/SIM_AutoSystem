@@ -19,7 +19,7 @@ Use this as the project-specific exit checklist after a change. It keeps verific
    - Acquisition, DAQ, camera, SLM, ZDrive, and reconstruction changes must preserve simulation-mode paths.
    - Real-time acquisition paths must not add synchronous disk I/O.
    - Raw SIM9 `(9, H, W) uint16` stacks must not be routed through GUI status paths.
-   - `control_wangbo/` remains read-only unless the task explicitly requires an integration entry change.
+   - `systems/microfluidics/control_wangbo/` remains read-only unless the task explicitly requires an integration entry change.
 4. Run fresh verification appropriate to the change. Prefer focused tests first, then broader tests when shared behavior changed.
 5. Update `PROJECT_MEMORY.md` whenever the project changed. Update `docs/project_memory/decision_log.md` only for new long-term decisions or constraints.
 6. Dispatch an independent review subagent using `references/review-prompt.md`. Include changed files, relevant diff context, verification commands and results, and any known hardware/manual limitations. If a generic review skill is also active, override its headings with the three project-required review categories.
@@ -32,13 +32,13 @@ Use the smallest command that proves the changed behavior, then broaden when ris
 
 | Change area | Focused checks |
 |---|---|
-| GUI layout, `.ui`, generated PyQt code | `.venv\Scripts\python.exe -m pytest tests\test_ui_regressions.py tests\test_sim_preview_restart.py -q` |
+| GUI layout, `.ui`, generated PyQt code | `.venv\Scripts\python.exe -m pytest tests\microfluidics\test_ui_regressions.py tests\microfluidics\test_sim_preview_restart.py -q` |
 | Config schema or migration | `.venv\Scripts\python.exe -m pytest tests\test_legacy_sim_config_migration.py tests\test_z_scan_config_migration.py -q` |
-| Summary text or GUI status payload | `.venv\Scripts\python.exe -m pytest tests\test_sim_summary.py tests\test_sim_preview_restart.py -q` |
+| Summary text or GUI status payload | `.venv\Scripts\python.exe -m pytest tests\test_sim_summary.py tests\microfluidics\test_sim_preview_restart.py -q` |
 | Z-Scan logic, timing history, focus behavior | `.venv\Scripts\python.exe -m pytest tests\test_z_scan_core.py tests\test_z_scan_timing_history.py -q` |
 | Repertoire patching | `.venv\Scripts\python.exe -m pytest tests\test_zscan_repertoire_patch.py -q` |
 | Shared acquisition/controller/reconstruction behavior | `.venv\Scripts\python.exe -m pytest tests\ -q` |
-| Syntax/import confidence after broad Python edits | `.venv\Scripts\python.exe -m compileall -q app.py sim_control reconstruction control_wangbo tests tools` |
+| Syntax/import confidence after broad Python edits | `.venv\Scripts\python.exe -m compileall -q sim_control systems reconstruction tests tools` |
 
 Always read the command output and exit code before claiming success.
 

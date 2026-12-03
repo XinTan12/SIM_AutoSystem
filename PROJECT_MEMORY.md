@@ -20,14 +20,15 @@
   `control_wangbo` 微流控捕获 -> `sim_control` 执行 9 帧 SIM 采集 -> 输出 `(9, H, W)` `numpy.uint16` 图像栈 -> 重建与特征分析 -> 将决策结果回传给微流控流程执行 `release/sort`。
 
 ## 目录职责
-- `sim_control/`：当前 SIM 侧主开发区，包含 GUI、采集控制、波形生成、预览、适配器、配置读写、数据模型和占位 pipeline。
-- `control_wangbo/`：队友历史微流控控制代码，默认只读；仅在用户明确要求或 SIM 集成入口必须调整时修改。
-- `app.py`：项目集成 GUI 顶层启动入口，启动 `control_wangbo/main.py` 的主界面。
+- 本仓库同时服务两套 SIM 系统（2026-12-03 起按目录管理）：第四路红光 638 nm 的 SIM-Microfluidics（key `microfluidics`）和 647 nm 的 SIM-FLM（key `flm`）。两套共用 `main`/`dev` 分支，不开每系统长期分支。
+- `sim_control/`：当前 SIM 侧主开发区、两套共用的核心，包含 GUI、采集控制、波形生成、预览、适配器、配置读写、数据模型和占位 pipeline；不得 import `systems`/`control_wangbo`（边界测试钉住）。
+- `systems/`：按系统划分的入口与专用代码。顶层三个文件两套共用：`__init__.py` 是登记表（key、显示名、配置路径、启动脚本、红光波长、lastConfiguration 位置），`startup.py` 是启动前检查，`launcher.py` 是 Qt 启动流程；只属于某套系统的放 `systems/<key>/`。
+- `systems/microfluidics/`：`app.py` 是微流控入口；`config/` 放受 git 跟踪的微流控配置与 production 示例；`control_wangbo/` 是队友历史微流控控制代码与集成主界面（FLM 暂时也用），默认只读，仅在用户明确要求或 SIM 集成入口必须调整时修改。
+- `systems/flm/`：`app.py` 是 FLM 入口（暂用微流控主界面）；`config/` 放本机生成、不入库的 FLM 配置。
 - `sim_control/sim_acquisition_app.py`：独立 SIM 采集 GUI 启动入口，用于单独调试 SIM 采集链路。
-- `config/sim_control_config.json`：默认 SIM 配置文件，承载设备、时序、后端、SDK 路径和 DAQ 线位配置。
-- `start.cmd`：Windows 下优先使用的项目集成 GUI 启动脚本。
+- `start_mf.cmd` / `start_flm.cmd`：两套系统的 Windows 启动脚本；根目录 `start.cmd` 只是提示桩。`config/` 只剩两套共用的 `repzpro_*.ini`。
 - `SDK/`：本地厂商 SDK、驱动和资料目录；仓库只跟踪 `SDK/README.md` 的目录约定。
-- `tests/`：回归测试、适配器测试和 UI 行为测试。
+- `tests/`：回归测试、适配器测试和 UI 行为测试。根目录放共用核心测试（不 import 系统专用代码）；`tests/microfluidics/`、`tests/flm/` 放系统专用测试。
 
 ## 当前硬件与集成状态
 - Pattern 按 mask 六孔中心圆半径命名。1.75 mm 基准之外，支持 1.1–1.8 mm（步长0.1）及 2.0、2.2、2.4、2.6、2.7 mm 的十三套 `2d_<半径>.repz11` 与同名目录，每档36张RepzPro图案、32个sequence、80个RO。SLM 区采用原两行布局，连接/Refresh 在后台实时读取板载 repertoire 名称及 RO 列表，识别唯一受支持半径；通用包名采用 RO 唯一半径，冲突、混合、旧直径或读取失败清空缓存并阻止依赖 SLM 的操作。正式、Z-Scan、找样品和诊断按同一运行快照匹配，任务前复核板载内容，变化后提示刷新。当前全部十四档按f1=180 mm重新生成，内部图片名为F180。全部半径含1.75使用任务级实时估计和按板载半径和 OBJ 计算的怀柔一楼照明 NA，任务快照及启动预热关闭旧saved-params，原配置与标定文件保留。1.75主包80 RO、ZIP及其解包目录38 RO、old包及其目录28 RO。MetroCon核对激活类型并编译烧录后再连接/刷新，实际 mask 由操作者确认。
@@ -56,8 +57,8 @@
 - 本机已确认 Nikon Ti2 SDK DLL 默认路径 `C:\Program Files\Nikon\Ti2-SDK\bin\Ti2_Mic_Driver.dll` 可由 64-bit Python 加载；关闭卡住的 Nikon SDK helper 后，`MIC_GetDeviceList()` 返回 `[11]`，`MIC_Open(0)` 成功，ZDrive 物理/逻辑范围均为 `0..10000 μm`，当前读数约 `2674.74 μm`；围绕当前 Z 做 `±0.3 μm` 往返 12 次全部 `retcode=0`，移动调用耗时约 `21.3..23.6 ms`，读回误差为 `0.0 μm`。
 - SIM9 GPU Wiener 重建的稳定集成入口已由 `reconstruction.sim_wiener` **迁移到 `sim_control/sim_reconstruction.py`**（决策见 decision_log 2026-06-16）。该模块是项目内唯一依赖重建引擎私有方法的地方，只 `import` 引擎模块 `sim_wiener_gpu_emdapp_batchInGroup_batchBetGroup`，**绝不 import** `reconstruction/sim_wiener.py`（队友新版里它是 import 即执行整段重建、含硬编码 `F:\` 路径的计时 demo，不可当库）。`reconstruction/` 下 4 个 .py 是队友更新过的 GPU 重建算法（引擎已自带 `use_saved_params`/`estimated_params_path` 与 `_load_estimated_params_file`/`_wiener_reconstruct_with_saved_params`）；除 638 nm 默认 OTF 与红光参数兼容所需的最小更新外，引擎主逻辑仍由 `sim_control/` 集成层隔离。
 - 核心机制：`WarmSIMReconstructor` 进程内常驻、跨细胞复用同一引擎实例，使 cuFFT plan / caching-allocator / 坐标网格缓存保留，从第二个细胞起进入热速度（启动后第一个细胞仍冷；自动按首帧形状预热）。`ReconstructionWorker` 持有该热实例；输入 `(9, H, W)` `numpy.uint16`，输出 dict 中 `reconstruction` 为 `float32`，pipeline 取首张 2D 图作为 `ReconstructionResult.preview_image`。延迟导入后端，GUI 启动不因缺 `torch/scipy` 崩溃。重建本身失败走 `signal_reconstruction_failed`。
-- 底层重建引擎保留参数双路API，当前F180采集任务和启动预热全部采用实时估计，配置中的saved设置继续保留供离线与重新标定参考。引擎模式及历史性能为 estimate-per-cell（默认，~287ms 热，无需标定）与 saved-params（~45ms 热，需每波长标定 `.mat` + 固定 SLM RO/光路）。`saved_params_fallback`：`fail`（生产默认，缺/坏 `.mat` 直接报错并由配置校验阻止采集）或 `estimate`（回退每帧估计，记 `fallback_used`）。仓库默认 `use_saved_params=false`（仿真优先，可无 `.mat` 启动）；现场生产档见 `config/sim_control_config.production.example.json` 与 `docs/reconstruction_saved_params.md`。
-- `config/sim_control_config.json` 当前 schema 为 v22，移除持久化手选 `mask_radius_mm`，旧配置可加载，半径由板载识别结果写入任务快照；v20补充机器级 `led_power` 工作预设；v18 引入 `z_scan.acquisition_position_check`（默认误差 0.01 µm、目标周期 1 ms、超时 2000 ms）；迁移保留旧 `stability`、`test_observation_ms` 和其它自定义设置，旧 50 nm / 100 ms / 10 ms 不覆盖新正式采集检查。逐层 SIM9、选焦单帧和最佳面 SIM9 均采用：SDK 成功返回后立即新查询，单次到位才拍摄；采集期间持续回读，有效超差只记录；完整帧校验后重新单次检查，通过并暂停 reader、提交记录后才下一步。Return 单次检查结果在 `return_outcome.position_check` 独立记录，原 `stability` 字段保留兼容。Test 的固定单次规则、移动期间并发回读及 v3 报告不变。
+- 底层重建引擎保留参数双路API，当前F180采集任务和启动预热全部采用实时估计，配置中的saved设置继续保留供离线与重新标定参考。引擎模式及历史性能为 estimate-per-cell（默认，~287ms 热，无需标定）与 saved-params（~45ms 热，需每波长标定 `.mat` + 固定 SLM RO/光路）。`saved_params_fallback`：`fail`（生产默认，缺/坏 `.mat` 直接报错并由配置校验阻止采集）或 `estimate`（回退每帧估计，记 `fallback_used`）。仓库默认 `use_saved_params=false`（仿真优先，可无 `.mat` 启动）；现场生产档见 `systems/microfluidics/config/sim_control_config.production.example.json` 与 `docs/reconstruction_saved_params.md`。
+- 微流控配置 `systems/microfluidics/config/sim_control_config.json`（原 `config/`，被跟踪文件内容仍为 v23）当前 schema 为 v24（2026-12-03 新增 `system` 字段，见目录职责）；v22 起移除持久化手选 `mask_radius_mm`，旧配置可加载，半径由板载识别结果写入任务快照；v20补充机器级 `led_power` 工作预设；v18 引入 `z_scan.acquisition_position_check`（默认误差 0.01 µm、目标周期 1 ms、超时 2000 ms）；迁移保留旧 `stability`、`test_observation_ms` 和其它自定义设置，旧 50 nm / 100 ms / 10 ms 不覆盖新正式采集检查。逐层 SIM9、选焦单帧和最佳面 SIM9 均采用：SDK 成功返回后立即新查询，单次到位才拍摄；采集期间持续回读，有效超差只记录；完整帧校验后重新单次检查，通过并暂停 reader、提交记录后才下一步。Return 单次检查结果在 `return_outcome.position_check` 独立记录，原 `stability` 字段保留兼容。Test 的固定单次规则、移动期间并发回读及 v3 报告不变。
 - 主 GUI `Test Z-Scan` 使用独占 session 和单独采样线程记录移动前、命令期间及返回后的原始 SDK Z 位置；首层、层间、零位移和 Return 均完整记录。新规则取消 11 次/10 ms 窗口及观察，只有确认 SDK 成功返回后开始的新查询可单次放行；移动期间、跨返回边界或成功通知前的背景回读仅记录。首查不等待移动中轮询的下一节拍，但线程调度及在途查询收尾仍可能产生实际延迟，报告不将其强制写为零。超时/SDK/无效/越界/取消/保存错误停止并保数，SDK 调用及采样结束后才能 Return 或关闭设备。不受 Enable/Select Focus Plane 影响、不采图/SLM/激光。报告 v3 保存在 data/test_captures/z_stability_tests，保留有效检查延迟/次数/通过误差，稳定和观察指标标为未测量；旧报告不改写。perf_counter 计时及实际查询间隔记录保留，测试结果不能证明持续稳定或真实机械精度。
 - 正式采集用全任务独占 Z session 和单 reader，移动时 reader 暂停；采样期间原始 DataGet 加 Python 换算。选焦最佳面沿用获选层实测坐标，在暂停时追加准备目标，正式 RO/曝光恢复后才定位最佳面并采 SIM9。GUI 强制读位置也服从采集占用，使用 worker/adapter 缓存；窗口关闭异步等待采集、reader、Return 和报告结束。
 - SIM9 Z-Scan 与宽场 Z-Scan 的位置报告均独立异步保存在本次图像目录的 `z_position_records/时间_任务ID/`，包括 `run.json`、`records.jsonl`、`captures.csv`、`samples.csv`，不依赖选焦图像诊断开关。每条回读记录原始计数、位置误差及实际查询时序；TIFF/GUI 仅引用摘要和路径。单记录 100000 样本上限，错误不静默丢样本；未被 writer 接受和未写完的记录分别计数。拍后失败/取消仍保全完整图像，最终 SIM9 仅保存而不进入正常重建/决策；采集有效性、单次到位和保存结果分开报告。
@@ -67,16 +68,16 @@
 ## 环境与运行约定
 - 当前工作目录根以本地实际工作区为准；本次实际工作区为 `F:\SIM_AutoSystem`。历史 GPU 真机环境记录可能来自其他 worktree/机器，运行重建前仍以当前 `.venv` 的实际依赖与 CUDA 探测结果为准。
 - SIM 侧统一使用根目录 `.venv` 作为项目环境。
-- 不依赖 `control_wangbo/.venv`，该旧环境不属于当前主流程。
-- 默认配置路径为 `config/sim_control_config.json`。
-- 启动项目集成 GUI：`.\.venv\Scripts\python.exe app.py`。
-- Windows 启动脚本：`.\start.cmd`。
-- 启动独立 SIM 采集 GUI：`.\.venv\Scripts\python.exe -m sim_control.sim_acquisition_app --config config\sim_control_config.json`。
-- 基准测试命令：`.\.venv\Scripts\python.exe -m unittest discover -s tests -q`。
-- pytest 可用时运行：`.\.venv\Scripts\python.exe -m pytest tests\ -q`。
+- 不依赖 `control_wangbo` 目录里的旧 `.venv`，该旧环境不属于当前主流程。
+- 配置按系统区分：微流控 `systems/microfluidics/config/sim_control_config.json`（受 git 跟踪），FLM `systems/flm/config/sim_control_config.json`（本机生成，不入库）。核心 `DEFAULT_CONFIG_PATH` 指向微流控那份；入口在启动前检查通过后用 `set_default_config_path()` 设成本系统配置。
+- 启动集成 GUI：微流控 `.\start_mf.cmd`（= `.\.venv\Scripts\python.exe -m systems.microfluidics.app`），FLM `.\start_flm.cmd`（= `-m systems.flm.app`）；直接运行 `systems/microfluidics/control_wangbo/main.py` 也转到微流控入口。
+- 启动独立 SIM 采集 GUI：`.\.venv\Scripts\python.exe -m sim_control.sim_acquisition_app --config systems\microfluidics\config\sim_control_config.json`（`--config` 必填，指向的文件不存在时报错退出、不新建配置；不经启动前检查）。
+- 基准测试命令：`.\.venv\Scripts\python.exe -m pytest tests -q`（根目录的共用核心测试加 `tests\microfluidics`、`tests\flm` 全部运行；pytest 已装进 `.venv`）。
+- unittest 方式照旧可用：`.\.venv\Scripts\python.exe -m unittest discover -s tests -q`。
 
 ## 当前关键约束
-- 默认不修改 `control_wangbo/`；新 SIM 侧开发优先放在 `sim_control/` 或新的顶层模块。
+- 默认不修改 `systems/microfluidics/control_wangbo/`；新 SIM 侧开发优先放在 `sim_control/`（两套共用）或 `systems/<key>/`（系统专用）。
+- 所有图形入口都经 `systems/<key>/app.py` 与启动前检查；`system` 字段表示配置归属，`red_laser_nm` 只表示第四路红光，旧配置按红光推断（647 → flm）。
 - 日常开发默认在 `dev` 分支进行；`main` 只接收通过测试、review 和必要真机验收后的合并。
 - stable worktree 只用于运行远程稳定版和真机对照，不在其中开发或提交。
 - 配置驱动优先；设备路径、TTL 线位、SDK 定位和后端选择不要硬编码。
@@ -110,8 +111,16 @@
 - 真机 Hamamatsu + R11 + NI USB-6423 的 Stop 响应、DAQ 全低和下一次采集可启动仍需硬件验收。
 - Z-Scan 的 Ti2 SDK DLL 路径和 ZDrive 小步进移动已在本机确认；新增 405/561/647 三相位 RO 仍需 MetroCon 编译/烧录并现场枚举。还需逐波长用示波器确认 guard、单次 SLM trigger、相机/激光曝光窗、FINISH 始终低、三相位顺序、SML 曲线/最佳 Z、正式 RO/曝光恢复，以及大 ROI Z-stack 的异步写盘、BigTIFF、Stop/partial 行为。
 
+- 两系统拆分后，FLM 仍借用微流控主界面和它的 `systems/microfluidics/control_wangbo/lastConfiguration.json`。FLM 那台新克隆或重置后，要从备份还原或删除这个被跟踪的文件；以后上游改它时，FLM 那台要按 README 先 stash 再 `git pull`。FLM 有独立主界面后才能消除。
+- 旧配置没有 `system` 字段，按红光推断身份：哪台机器曾把红光下拉切到另一种波长并保存过，更新后会被拒绝启动，需按 README 在配置和 lastConfiguration 的 SIM 段都写明 `system`。
+
 ## 当前待办
-- 核实 `config/sim_control_config.json` 中与 SDK 路径、设备配置和时序相关的字段是否足以支持真实硬件接入。
+- 两台真机按 README「真机更新到这一版的步骤」更新到两系统拆分版：确认 `git stash pop` 改名跟随、启动前检查的弹窗文案和窗口标题；FLM 那台用 `start_flm.cmd` 首次启动接管配置后，再把微流控路径还原成仓库版本。合并前是否要求两套各做一次真机冒烟启动，由用户决定。
+- 启动前检查弹窗的后续打磨（两系统拆分第 5 轮审查留下的，已到审查轮数上限、未改，真机试过再定）：① 第 1 步按红光推断的弹窗不提 lastConfiguration，modify/delete 加曾切红光时要连着拒绝两次；② 第 3 步点名的配置文件没说加在哪，只引 README 第 4 步；③ 接管候选的括注不看那份配置自己的身份，微流控路径上的配置已写明 `microfluidics` 时括注不对；④ 要加的那一行后面紧跟全角括注，可能被一起抄进 JSON，可考虑单独成行显示；⑤ FLM 新克隆时若误选第 3 条做法，会把仓库里微流控路径的默认配置也改成 `flm` 并被接管，少了“新建默认配置”那道提醒，要不要加防护由用户判断。
+- 测试在仓库根写出未跟踪、也未被忽略的 `z_position_records/`：`tests/test_sim_camera_adapter.py`（`task_id` 为 `focus-soft-fail` 等）用相对输出路径，在仓库里原地跑一次全量约多出 19 个目录，2026-12-03 已积累约 300 个。早于两系统拆分；待改用临时目录，清理已有目录前先问用户。在此之前，全量测试可在被跟踪文件的副本里跑。
+- `AGENTS.md`、本文件和 `.agents/skills/pyqt5-sim-gui/references/sim-gui-map.md` 仍引用早已不存在的 `sim_control/sim_settings_dialog.ui`、`ui_sim_settings_dialog.py` 和 `SimSettingsDialog`（现有的是 `sim_live_view.ui` → `ui_sim_live_view.py`），待核实后更正。
+- `tests/test_z_stability_test_io.py` 偶发失败（`save_status` 为 `failed`，重跑通过），早于两系统拆分，原因待查。
+- 核实 `systems/microfluidics/config/sim_control_config.json`（FLM 为 `systems/flm/config/`）中与 SDK 路径、设备配置和时序相关的字段是否足以支持真实硬件接入。
 - 在 `sim_control/adapters.py` 中补齐 Hamamatsu `DCAM-SDK4` 的真实绑定实现。
 - 在 `sim_control/adapters.py` 中补齐 `R11CommLib` 的真实绑定实现。
 - 在真机上验证 NI USB-6423 规范线位 `0/1/2/5/8/6/7/9` 中 9 帧采集时序是否满足联动要求。
@@ -135,6 +144,8 @@
 - 在 `simulation_mode=True` 下手动跑「开始预览→停止预览」，确认 #5 后仿真 preview 停止不再产生非预期 `signal_error`、按钮状态切换正常（自动化测试未直接覆盖该 GUI 信号路径）。
 
 ## 最近更新
+
+- 2026-12-03（两套系统按目录管理，分支 `refactor/system-split`，本地 5 个提交、未推送）SIM-Microfluidics（638）与 SIM-FLM（647）改在同一仓库、同一组分支里按目录管理（决策见 decision_log 同日条目）。微流控专用的 `control_wangbo/`、`app.py` 和 `config/sim_control_config*.json` 用 `git mv` 搬进 `systems/microfluidics/`，依赖它们的测试搬进 `tests/microfluidics/`。新增 `systems/flm/`（入口暂用微流控主界面，配置本机生成、不入库）、系统登记表 `systems/__init__.py`、启动前检查 `systems/startup.py` 和两套共用的 `systems/launcher.py`。入口改为 `start_mf.cmd`/`start_flm.cmd`，`start.cmd` 只打印新入口名。配置 schema 升到 v24，新增顶层 `system`（旧配置按红光推断，647 → flm），`red_laser_nm` 仍只表示红光；核心新增 `set_default_config_path()`，入口在检查通过后设成本系统配置，此后找不到配置直接报错、不新建。启动前检查在创建主窗口前完成：旧位置文件迁到新位置，内容相同的改名 `*.pre-split.bak`，内容冲突则拒绝；FLM 接管落在微流控路径上的自己的配置；配置或 lastConfiguration 的 SIM 段身份不符时拒绝，并先提示另一套系统的入口（文件没写 `system`、身份按红光推断时注明）；带 BOM 的 JSON 拒绝；要新建默认配置或红光与本系统不符时先确认。拒绝或选“否”时不写任何文件。独立 SIM 采集 GUI 的 `--config` 改为必填，指向的文件不存在时报错退出、不新建配置。`control_wangbo` 只改了用户授权的 3 处（`main.py` 的仓库根和直接运行转统一入口，`generate_ui_py.cmd` 的项目根）。验证：拆分前 1198 个用例编号全部映射到新位置并通过；全量测试在被跟踪文件的副本里跑：`pytest tests -q` 共 1294 项，1293 项通过、跳过 1 项（缺历史 `BEFORE_MERGE` 对照文件），1180 个子测试；早已存在的偶发用例 `test_z_stability_test_io` 在主会话那次失败 1 项、单独重跑 3 次均通过（见当前待办），审查子代理那次全部通过；`unittest discover -s tests` Ran 1035 OK（skipped=1）；跑完后真实仓库（含未跟踪文件）无变化。审查：本机 codex CLI 读不了用户配置，经用户同意降级为 Claude 子代理审查。方案审查 3 轮通过。实现第 1 轮 0 blocking，6 条 non-blocking 已在本分支修完：lastConfiguration 拒绝缺另一入口提示、README 对存过另一红光的机器建议有误、BOM 编码不一致、独立 GUI 在缺失路径新建配置、工作区配置版本断言、文字问题。实现第 2–4 轮均 0 blocking，non-blocking 都已修：没写 `system` 的文件提示“加一行”、已有键（含空值）提示“改值”，身份按红光推断时注明；带 BOM 的文件拒绝，并给旧版记事本用的 PowerShell 去 BOM 命令；README 补了 `git stash pop` 的 modify/delete 冲突（含中文界面提示）、存过另一种红光的处理、Git 2.23+ 要求和 stable worktree 的备份目录；文档、注释和行尾统一。第 5 轮复审第 4 轮意见的修复（新旧位置有同一份文件时提示两份一起处理、点名要改哪份配置、要加的那一行连逗号整行写出、`NaN` 不再误报为空）：0 blocking，照弹窗原话逐步模拟 modify/delete 加曾切红光（两个入口）都能走通，穷举 10850 种文件组合、不拒绝场景的结论与改前一致。第 5 轮的 non-blocking 里两处措辞已照改；其余 3 条和 2 条待确认已到审查轮数上限、未改代码，记入“当前待办”。真机待确认：两台按 README「真机更新到这一版的步骤」实操（stash 改名跟随、弹窗文案、窗口标题），FLM 首次启动接管配置，FLM 新克隆时仓库自带的 lastConfiguration（638）会被拒绝一次。
 
 - 2026-12-03（控制台样式细化）主窗与 SIM Camera Live 统一为中性灰平面样式，采用直角边框、常规 Segoe UI 标题、灰底按钮与下拉、白底输入、浅底深字页签和蓝色焦点。SLM 首行排列设备下拉、连接与刷新，次行图案下拉跨列。Z-Scan 顶行放 Enable 与 Z 读数，中部保留四列参数，底部集中 Return、Select Focus Plane、Test/Cancel 和可折行状态。保留控件标识、信号、选择语义及硬件互锁。两份 `.ui` 均用 pyuic5 5.15.11 再生并核对。隔离仿真 GUI 回归通过 306 项及 73 个子测试。Win Qt 的 1×、1.25×、1.5× 缩放通过 1440×900、1150×760 和 900×600 的两页布局验收，Live 同步截图验收。 独立审查无阻塞，实际工作站的混合 DPI 多屏切换留待现场观察。
 

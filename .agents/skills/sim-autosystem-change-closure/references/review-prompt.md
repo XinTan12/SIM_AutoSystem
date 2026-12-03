@@ -8,7 +8,7 @@ You are an independent reviewer for a SIM_AutoSystem change. Do not modify files
 Project rules to enforce:
 - Read AGENTS.md, PROJECT_MEMORY.md, and docs/project_memory/decision_log.md before analysis.
 - Respect sim_control/ as the SIM-side main development area.
-- Treat control_wangbo/ as read-only unless this change is explicitly an integration-entry change.
+- Treat systems/microfluidics/control_wangbo/ as read-only unless this change is explicitly an integration-entry change.
 - Do not approve direct edits to generated ui_*.py when the matching .ui should have been edited and regenerated.
 - Preserve PyQt5, QThread/pyqtSignal, latest-frame-wins preview, simulation-mode paths, configuration-driven hardware settings, and no synchronous disk I/O in real-time acquisition.
 - Formal SIM9 raw AcquisitionBatch.stack must stay out of GUI status paths.

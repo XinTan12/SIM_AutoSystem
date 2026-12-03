@@ -1,6 +1,6 @@
 ---
 name: pyqt5-sim-gui
-description: Use when editing, reviewing, testing, redesigning, or debugging the SIM_AutoSystem PyQt5 GUI, including sim_control_app.py, sim_control/gui.py, sim_control/ui_*.py, .ui files, QThread/pyqtSignal workflows, QSS styling, Qt layouts, generated pyuic5 code, and GUI regression tests.
+description: Use when editing, reviewing, testing, redesigning, or debugging the SIM_AutoSystem PyQt5 GUI, including sim_control/sim_acquisition_app.py, sim_control/gui.py, sim_control/ui_*.py, .ui files, QThread/pyqtSignal workflows, QSS styling, Qt layouts, generated pyuic5 code, and GUI regression tests.
 ---
 
 # PyQt5 SIM GUI
@@ -13,11 +13,11 @@ Treat this repository as a PyQt5 desktop control system, not a PyQt6, PySide, or
 
 1. Read `AGENTS.md`, `PROJECT_MEMORY.md`, and `docs/project_memory/decision_log.md` before project work.
 2. Confirm the target file type:
-   - Hand-written GUI logic: `sim_control/gui.py`, `sim_control_app.py`, controller/pipeline modules.
-   - Generated UI code: `sim_control/ui_*.py` or `control_wangbo/*_ui.py`.
+   - Hand-written GUI logic: `sim_control/gui.py`, `sim_control/sim_acquisition_app.py`, controller/pipeline modules.
+   - Generated UI code: `sim_control/ui_*.py` or `systems/microfluidics/control_wangbo/*_ui.py`.
    - Qt Designer source: `.ui` files.
 3. If touching generated files, prefer editing the `.ui` source and regenerating with `pyuic5`; only edit generated Python directly when the repo already treats that exact file as hand-maintained or the user asks for a surgical patch.
-4. Keep `control_wangbo/` read-only unless the user explicitly asks to modify it.
+4. Keep `systems/microfluidics/control_wangbo/` read-only unless the user explicitly asks to modify it.
 
 ## PyQt5 Compatibility
 
@@ -60,7 +60,7 @@ from PySide6 import QtWidgets
 ## Configuration And Hardware Boundaries
 
 - Keep device names, SDK paths, DAQ line mappings, timing values, and pattern paths configuration-driven.
-- Default SIM-side work belongs in `sim_control/` or new top-level modules, not `control_wangbo/`.
+- Shared SIM-side work belongs in `sim_control/` or new shared top-level modules, system-specific work in `systems/<key>/`, not in `systems/microfluidics/control_wangbo/`.
 - Preserve simulation mode behavior for camera, SLM, and DAQ adapters when real hardware is absent.
 - Do not hard-code local SDK or device paths.
 
@@ -69,7 +69,7 @@ from PySide6 import QtWidgets
 Run focused checks after GUI changes:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest tests\test_ui_regressions.py tests\test_main_window_scroll_area.py -q
+.venv\Scripts\python.exe -m pytest tests\microfluidics\test_ui_regressions.py tests\microfluidics\test_main_window_scroll_area.py -q
 ```
 
 Run broader checks when shared GUI helpers, configuration, controller, preview, or adapter behavior changes:
@@ -89,7 +89,7 @@ For visual layout changes, instantiate the target dialog/window and process even
 | Blocking the GUI thread with hardware or disk work | Move blocking work to adapters/workers and emit signals |
 | Hard-coding DAQ or SDK paths | Add or use config fields |
 | Styling by broad QSS selectors only | Use object names for targeted controls |
-| Assuming `control_wangbo/` is free to refactor | Treat it as read-only unless explicitly requested |
+| Assuming `systems/microfluidics/control_wangbo/` is free to refactor | Treat it as read-only unless explicitly requested |
 
 ## Optional References
 
