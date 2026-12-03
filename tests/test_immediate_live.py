@@ -699,6 +699,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         _main, window, combo, controller = self._alignment_window()
         window.sim_camera_connected = True
         window.sim_preview_active = True
+        window.sim_preview_requested = True
         window.sim_preview_controller = None
         window.update_sim_camera_action_buttons = mock.Mock()
 
@@ -1016,7 +1017,6 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         window.sim_preview_active = True
         window.sim_preview_started_confirmed = True
         window.sim_preview_restart_requested = False
-        window.ui.lb_sCMOS_FPSshow = mock.Mock()
         jobs, enqueue, complete_job = self._alignment_scheduler(window)
         with (
             mock.patch.object(main.MainWindow, "_async_sim_hardware_available", return_value=True),
@@ -1042,6 +1042,40 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
             sim_immediate_active_wavelength=488,
             _reset_immediate_ro_dropdown=mock.Mock(),
         )
+
+    def test_live_window_close_defers_laser_off_until_the_current_hardware_command_finishes(self):
+        main, window, combo, controller = self._alignment_window()
+        window.sim_camera_connected = True
+        window.sim_preview_requested = True
+        window.sim_preview_active = True
+        window.sim_preview_started_confirmed = True
+        window.sim_preview_restart_timer = mock.Mock()
+        window.sim_preview_controller = SimpleNamespace(active=True, stopping=False, stop=mock.Mock())
+        jobs, enqueue, complete_job = self._alignment_scheduler(window)
+        with (
+            mock.patch.object(main.MainWindow, "_async_sim_hardware_available", return_value=True),
+            mock.patch.object(main.MainWindow, "_start_sim_hardware_command", side_effect=enqueue),
+        ):
+            self._pick_alignment_ro(combo, "488_1.75_2d_imm_f1")
+            complete_job()
+            self.assertTrue(controller.is_immediate_live_engaged)
+            enqueue(window, lambda: None, lambda _result: None, mock.Mock(), "DAQ configuration")
+
+            window._abort_sim_live_view()
+            window.slot_handle_sim_preview_status("preview_stopped", {})
+            self.assertFalse(window.sim_preview_requested)
+            self.assertTrue(window._sim_live_stop_pending)
+            self.assertEqual([job[0] for job in jobs], ["DAQ configuration"])
+            self.assertTrue(controller.is_immediate_live_engaged)
+
+            complete_job()
+            self.assertEqual([job[0] for job in jobs], ["immediate-live stop"])
+            complete_job()
+
+        self.assertFalse(window._sim_live_stop_pending)
+        self.assertFalse(controller.is_immediate_live_engaged)
+        self.assertEqual(jobs, [])
+        window.start_sim_preview.assert_not_called()
 
     def test_stop_immediate_live_mode_keeps_state_when_controller_fails(self):
         # 激光安全状态机回归（codex blocking B3）：controller 关光失败时，GUI 必须保留状态、

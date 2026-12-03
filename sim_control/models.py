@@ -306,10 +306,10 @@ class TimingConfig:
         但它们仍作为内部可调参数保留，便于实验时修改。
 
     维护要点：
-        - ``inter_frame_gap_us`` 默认 50_000 µs，与 ``DEFAULT_INTER_FRAME_GAP_US`` 一致；
-          运行时实际生效值由 ``effective_inter_frame_gap_us`` 决定。
-        - ``edge_pulse_us`` 控制 SLM trigger / camera trigger / laser 的上升沿持续时间，
-          一般不需要改。
+        - ``inter_frame_gap_us`` 是 SIM9 曝光结束到下一次 SLM trigger 的间隔，
+          默认 50_000 µs，运行时采用 ``effective_inter_frame_gap_us`` 返回的值。
+        - ``edge_pulse_us`` 控制 SLM trigger 和 finish 脉冲宽度，
+          相机与激光的高电平宽度由曝光时间决定。
         - ``slm_enable_guard_us`` 应大于 ``R11_HARDWARE_ACTIVATION_MAX_US``（500 µs），
           否则首个 trigger 可能落在 RO 硬件激活窗口内被丢弃（waveform builder 会
           告警但不硬拦截）；默认取 ``SLM_ENABLE_GUARD_RECOMMENDED_US``。

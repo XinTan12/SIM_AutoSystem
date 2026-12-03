@@ -20,7 +20,7 @@
       与几何断言锁定 .ui 设计意图。
     - SimControlWindow 的几个测试都用 ``SimpleNamespace`` mock 整个 controller，
       把"GUI 不应再做的事情"标成 ``AssertionError``；若实现回归会立即失败。
-    - 修改 .ui 文件后必须重新生成 ``.py`` 并跑本测试，确认控件名/几何/字体未漂移。
+    - 修改 .ui 文件后须重新生成 ``.py`` 并运行测试，检查控件归组和交互约束。
 """
 
 import os
@@ -40,14 +40,25 @@ if str(PROJECT_ROOT) not in sys.path:
 
 
 def load_windows_gui_fonts():
-    """Keep offscreen geometry checks on the same Arial/Times metrics as Windows."""
+    """Use the Windows font metrics in offscreen layout checks."""
     if sys.platform != "win32":
         return
     font_root = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-    for name in ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf", "times.ttf", "timesbd.ttf"):
+    for name in (
+        "segoeui.ttf", "segoeuib.ttf", "arial.ttf", "arialbd.ttf", "ariali.ttf",
+        "arialbi.ttf", "times.ttf", "timesbd.ttf",
+    ):
         font_path = font_root / name
         if font_path.is_file():
             QtGui.QFontDatabase.addApplicationFont(str(font_path))
+
+
+def _combo_text_width(combo):
+    option = QtWidgets.QStyleOptionComboBox()
+    combo.initStyleOption(option)
+    return combo.style().subControlRect(
+        QtWidgets.QStyle.CC_ComboBox, option, QtWidgets.QStyle.SC_ComboBoxEditField, combo,
+    ).width()
 
 
 def _wait_for_qt_condition(predicate, timeout_seconds=5.0):
@@ -106,26 +117,13 @@ class UiRegressionTests(unittest.TestCase):
             self.assertIs(row.itemAt(1).widget(), ui.lbl_main_savePath_objective)
             self.assertIs(row.itemAt(2).widget(), ui.cmb_main_savePath_objective)
             self.assertEqual(ui.lbl_main_savePath_objective.text(), "OBJ")
-            self.assertEqual(ui.btn_main_savePath_browse.minimumWidth(), 32)
-            self.assertEqual(ui.btn_main_savePath_browse.maximumWidth(), 32)
-            self.assertEqual(ui.edit_main_savePath_folder.minimumWidth(), 0)
             self.assertEqual(ui.edit_main_savePath_folder.sizePolicy().horizontalPolicy(), QtWidgets.QSizePolicy.Expanding)
             self.assertTrue(ui.edit_main_savePath_folder.isReadOnly())
-            self.assertEqual(ui.edit_main_savePath_prefix.minimumWidth(), 120)
             self.assertEqual(ui.lbl_main_savePath_prefix.text(), "Suffix")
-            self.assertEqual(ui.spb_main_savePath_startNumber.minimumWidth(), 50)
-            self.assertEqual(ui.spb_main_savePath_startNumber.maximumWidth(), 50)
             label = ui.lbl_main_savePath_preview
-            self.assertEqual(label.font().family(), "Arial")
-            self.assertEqual(label.font().pointSize(), 10)
             self.assertTrue(label.wordWrap())
             self.assertTrue(label.alignment() & QtCore.Qt.AlignLeft)
             self.assertEqual(label.sizePolicy().horizontalPolicy(), QtWidgets.QSizePolicy.Ignored)
-            self.assertEqual(ui.grp_savePath.maximumHeight(), 180)
-            self.assertEqual(ui.layoutWidget_simConfiguration.height(), 930)
-            self.assertEqual(ui.grp_simConfiguration.height(), 950)
-            self.assertEqual(host.height(), 1020)
-            self.assertEqual(ui.grp_zscan.maximumHeight(), 150)
         finally:
             host.close()
 
@@ -173,11 +171,9 @@ class UiRegressionTests(unittest.TestCase):
         self.assertNotIn("Sort ROI View", all_text)
 
         # 5) 新 SIM 相机/SLM 文本必须出现（确认重新设计后的 UI 没漏掉）。
-        self.assertIn("ROI_X", all_text)
-        self.assertIn("ROI_Y", all_text)
         self.assertIn("Width", all_text)
         self.assertIn("Height", all_text)
-        self.assertIn("Hardvare Connection (SIM Camera)", all_text)
+        self.assertIn("Hardware Connection (SIM Camera)", all_text)
         self.assertIn("Hardvare Connection (SLM)", all_text)
         self.assertIn("Connect SIM Camera", all_text)
         self.assertIn("Connect SLM", all_text)
@@ -196,11 +192,6 @@ class UiRegressionTests(unittest.TestCase):
         self.assertTrue(hasattr(ui, "btn_SLM_connection"))
         self.assertTrue(hasattr(ui, "lbl_SLM_status"))
         self.assertTrue(hasattr(ui, "btn_sCMOS_live"))
-        self.assertTrue(hasattr(ui, "chb_sCMOS_autoContrast"))
-        self.assertTrue(hasattr(ui, "spb_sCMOS_ROI_X"))
-        self.assertTrue(hasattr(ui, "spb_sCMOS_ROI_Y"))
-        self.assertTrue(hasattr(ui, "cmb_sCMOS_imageSize"))
-        self.assertTrue(hasattr(ui, "cmb_sCMOS_bitDepth"))
         self.assertFalse(hasattr(ui, "grp_simRuntime"))
         self.assertTrue(hasattr(ui, "grp_savePath"))
         self.assertTrue(hasattr(ui, "edit_main_savePath_folder"))
@@ -210,16 +201,6 @@ class UiRegressionTests(unittest.TestCase):
         self.assertTrue(hasattr(ui, "lbl_main_savePath_preview"))
         self.assertTrue(ui.edit_main_savePath_folder.isReadOnly())
         self.assertEqual(ui.btn_main_savePath_browse.text(), "...")
-        self.assertLessEqual(
-            ui.grp_savePath.layout().minimumSize().width(),
-            ui.layoutWidget_simConfiguration.width(),
-        )
-        self.assertEqual(ui.edit_main_savePath_prefix.font().family(), "Arial")
-        self.assertEqual(ui.lbl_main_savePath_folder.font().family(), "Arial")
-        self.assertEqual(ui.lbl_main_savePath_folder.font().pointSize(), 12)
-        self.assertEqual(ui.lbl_main_savePath_prefix.font().pointSize(), 12)
-        self.assertEqual(ui.lbl_main_savePath_startNumber.font().pointSize(), 12)
-        self.assertEqual(ui.lbl_main_savePath_preview.font().pointSize(), 10)
         self.assertEqual(ui.spb_main_savePath_startNumber.minimum(), 1)
         self.assertEqual(ui.spb_main_savePath_startNumber.maximum(), 99999)
         self.assertEqual(ui.lbl_main_savePath_preview.text(), "Next: 1_NA_NA_100X-NA1.49-Oil_NAms_NA.tif")
@@ -228,16 +209,12 @@ class UiRegressionTests(unittest.TestCase):
         self.assertFalse(hasattr(ui, "spb_sCMOS_delayTime"))
         self.assertFalse(hasattr(ui, "spb_sCMOS_pixelWidth"))
         self.assertFalse(hasattr(ui, "spb_sCMOS_pixelHeight"))
+        for preview_name in (
+            "grp_realTimeLiveView_2", "lb_sCMOS_cameraView", "lb_sCMOS_FPSshow",
+            "chb_sCMOS_autoContrast", "lbl_sCMOS_maxRawLabel", "lbl_sCMOS_maxRawValue",
+        ):
+            self.assertFalse(hasattr(ui, preview_name), preview_name)
 
-        # 8) 类型 / 默认值 / 下拉项内容 / 控件范围逐一锁定。
-        self.assertIsInstance(ui.spb_sCMOS_ROI_X, QtWidgets.QSpinBox)
-        self.assertIsInstance(ui.spb_sCMOS_ROI_Y, QtWidgets.QSpinBox)
-        self.assertIsInstance(ui.spb_sCMOS_exposureTime, QtWidgets.QSpinBox)
-        self.assertIsInstance(ui.cmb_sCMOS_imageSize, QtWidgets.QComboBox)
-        self.assertIsInstance(ui.cmb_sCMOS_bitDepth, QtWidgets.QComboBox)
-        self.assertIsInstance(ui.chb_sCMOS_autoContrast, QtWidgets.QCheckBox)
-        self.assertFalse(ui.chb_sCMOS_autoContrast.isChecked())
-        self.assertEqual(ui.chb_sCMOS_autoContrast.text(), "Auto Contrast")
         self.assertIsInstance(ui.spb_triggerFunction_time, QtWidgets.QDoubleSpinBox)
         self.assertEqual(ui.spb_triggerFunction_time.maximum(), 600_000)
         trigger_time_spinboxes = [
@@ -252,21 +229,6 @@ class UiRegressionTests(unittest.TestCase):
                 self.assertEqual(spinbox.decimals(), 0)
                 self.assertEqual(spinbox.minimum(), 1)
                 self.assertEqual(spinbox.singleStep(), 1)
-        # ROI 尺寸下拉必须列出 3 档预设；位深下拉必须列出 3 个档位。
-        self.assertEqual(
-            [ui.cmb_sCMOS_imageSize.itemText(index) for index in range(ui.cmb_sCMOS_imageSize.count())],
-            ["2304 x 2304", "1152 x 1152", "576 x 576"],
-        )
-        self.assertEqual(
-            [ui.cmb_sCMOS_bitDepth.itemText(index) for index in range(ui.cmb_sCMOS_bitDepth.count())],
-            ["8-bit", "12-bit", "16-bit"],
-        )
-        # 曝光控件单位为毫秒；旧 us 标签不应再出现。
-        self.assertEqual(ui.spb_sCMOS_exposureTime.minimum(), 1)
-        self.assertEqual(ui.spb_sCMOS_exposureTime.maximum(), 10_000)
-        self.assertEqual(ui.spb_sCMOS_exposureTime.value(), 10)
-        self.assertIn("Exp(ms)", all_text)
-        self.assertNotIn("Exp(us)", all_text)
 
     def test_cellsorting_main_title_matches_super_resolution_product_name(self):
         """主窗口标题应为产品名 ``Intelligent Super-Resolution Imaging``；``.ui`` 源文件也要含同一字符串。"""
@@ -287,60 +249,47 @@ class UiRegressionTests(unittest.TestCase):
             ui_source.read_text(encoding="utf-8"),
         )
 
-    def test_cellsorting_left_column_uses_uniform_lines_between_groups(self):
-        """主窗口左列 6 条分隔线必须几何对齐，宽 291、高 1，且紧贴上下 GroupBox。"""
+    def test_cellsorting_fast_camera_groups_controls_with_their_roi_views(self):
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
 
         widget = QtWidgets.QWidget()
+        self.addCleanup(widget.close)
         ui = Ui_Single_Cell_Sorting()
         ui.setupUi(widget)
+        widget.show()
+        self.app.processEvents()
 
-        # 1) 左列 7 个 GroupBox 与对应 6 条分隔线的顺序锁定。
-        column_groups = [
-            ui.grp_hardvareConnection,
-            ui.grp_hardvareConnection_sCMOS,
-            ui.grp_hardvareConnection_2,
-            ui.grp_releaseROI,
-            ui.grp_captureROI,
-            ui.grp_trappedROI,
-            ui.grp_collectedCellsROI,
-        ]
-        lines = [
-            getattr(ui, name)
-            for name in (
-                "line_21",
-                "line_18",
-                "line_16",
-                "line_19",
-                "line_17",
-                "line_22",
-            )
-        ]
-
-        # 2) 顶部 GroupBox 起点 y=50 锁定，避免和工具栏重叠。
-        self.assertEqual(ui.grp_hardvareConnection.geometry().y(), 50)
-
-        # 3) 每条分隔线在 (x=10, y=upper.bottom)，宽 291，高 1；下一个 GroupBox 紧接其下。
-        for upper, line, lower in zip(column_groups, lines, column_groups[1:]):
-            self.assertEqual(line.geometry().x(), 10)
-            self.assertEqual(line.geometry().width(), 291)
-            self.assertEqual(line.geometry().height(), 1)
-            self.assertEqual(line.geometry().y(), upper.geometry().y() + upper.geometry().height())
-            self.assertEqual(lower.geometry().y(), line.geometry().y() + line.geometry().height())
-
-        # 4) 整列必须完整在窗口高度之内，避免被裁。
-        lowest_bottom = max(group.geometry().y() + group.geometry().height() for group in column_groups)
-        self.assertLessEqual(
-            lowest_bottom,
-            widget.height(),
-            "The entire left column should fit inside the main window height.",
+        panel = ui.panel_fast_camera
+        for control in (
+            ui.grp_hardvareConnection, ui.grp_realTimeLiveView, ui.grp_triggerControl,
+            ui.grp_rinseChannel, ui.grp_videoSave, ui.groupBox,
+        ):
+            self.assertTrue(panel.isAncestorOf(control), control.objectName())
+            self.assertTrue(control.isVisible(), control.objectName())
+        trigger, rinse = (
+            QtCore.QRect(group.mapTo(panel, QtCore.QPoint()), group.size())
+            for group in (ui.grp_triggerControl, ui.grp_rinseChannel)
         )
+        self.assertEqual(trigger.top(), rinse.top())
+        self.assertLess(trigger.right(), rinse.left())
+        for settings, view in (
+            (ui.grp_releaseROI, ui.grp_captureROIView),
+            (ui.grp_captureROI, ui.grp_releaseROIView),
+            (ui.grp_trappedROI, ui.grp_trappedROIView),
+            (ui.grp_collectedCellsROI, ui.grp_collectedROIView),
+        ):
+            self.assertTrue(panel.isAncestorOf(settings), settings.objectName())
+            self.assertTrue(settings.isAncestorOf(view), view.objectName())
+            self.assertTrue(settings.rect().contains(QtCore.QRect(
+                view.mapTo(settings, QtCore.QPoint()), view.size(),
+            )), view.objectName())
 
     def test_flow_rate_detection_widgets_removed(self):
         """Flow Rate Detection ROI 模块已整体删除：相关控件与分隔线均不存在。"""
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
 
         widget = QtWidgets.QWidget()
+        self.addCleanup(widget.close)
         ui = Ui_Single_Cell_Sorting()
         ui.setupUi(widget)
 
@@ -372,6 +321,7 @@ class UiRegressionTests(unittest.TestCase):
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
 
         widget = QtWidgets.QWidget()
+        self.addCleanup(widget.close)
         ui = Ui_Single_Cell_Sorting()
         ui.setupUi(widget)
         widget.show()
@@ -380,10 +330,10 @@ class UiRegressionTests(unittest.TestCase):
         self.assertFalse(hasattr(ui, "lb_cameraState_48"))
         self.assertEqual(ui.lb_cameraState_49.text(), "Collected")
         self.assertEqual(ui.lb_cameraState_49.alignment(), QtCore.Qt.AlignCenter)
-        self.assertEqual(ui.lb_cameraState_49.geometry().width(), ui.lb_collectedROIView_BgDiff_Bi.geometry().width())
-        self.assertEqual(
+        self.assertAlmostEqual(
             ui.lb_cameraState_49.geometry().center().x(),
             ui.lb_collectedROIView_BgDiff_Bi.geometry().center().x(),
+            delta=1,
         )
 
     def test_cellsorting_collected_roi_has_no_angle_control(self):
@@ -391,6 +341,7 @@ class UiRegressionTests(unittest.TestCase):
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
 
         widget = QtWidgets.QWidget()
+        self.addCleanup(widget.close)
         ui = Ui_Single_Cell_Sorting()
         ui.setupUi(widget)
         widget.show()
@@ -410,14 +361,17 @@ class UiRegressionTests(unittest.TestCase):
             ui.spb_collectedROI_width,
             ui.spb_collectedROI_height,
         ]
-        for label in labels:
-            self.assertEqual(label.geometry().size(), QtCore.QSize(50, 15))
-        for spinbox in spinboxes:
-            self.assertEqual(spinbox.geometry().size(), QtCore.QSize(50, 25))
-        self.assertEqual(ui.btn_collectedROI_view.geometry().size(), QtCore.QSize(55, 25))
+        settings = ui.grp_collectedCellsROI
+        for control in (*labels, *spinboxes, ui.btn_collectedROI_view):
+            self.assertTrue(settings.isAncestorOf(control), control.objectName())
+            self.assertTrue(settings.rect().contains(QtCore.QRect(
+                control.mapTo(settings, QtCore.QPoint()), control.size(),
+            )), control.objectName())
         for label, spinbox in zip(labels, spinboxes):
-            self.assertEqual(label.geometry().center().x(), spinbox.geometry().center().x())
-        self.assertGreater(ui.btn_collectedROI_view.geometry().x(), ui.spb_collectedROI_height.geometry().x())
+            label_rect = QtCore.QRect(label.mapTo(settings, QtCore.QPoint()), label.size())
+            spinbox_rect = QtCore.QRect(spinbox.mapTo(settings, QtCore.QPoint()), spinbox.size())
+            self.assertLess(label_rect.right(), spinbox_rect.left())
+            self.assertAlmostEqual(label_rect.center().y(), spinbox_rect.center().y(), delta=1)
 
     def test_sim_test_capture_root_lives_under_data_directory(self):
         from sim_control.gui import TEST_CAPTURE_ROOT

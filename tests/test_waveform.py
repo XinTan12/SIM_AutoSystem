@@ -4,8 +4,8 @@
     覆盖 ``NIDaqWaveformBuilder.build`` 的边界与正确性：
         1. 短曝光 + 零帧间隔 → 报告告警（不致命，但提示用户检查）。
         2. SLM finish 脉冲超出帧间隔 → 报告告警。
-        3. 标准 SIM9 配置（50 ms gap，500 ms 曝光）下，帧起止 sample index 差异
-           严格等于 50 000 sample；SLM trigger / finish 边沿位置准确。
+        3. SIM9 与三相位 Z-Scan 的相机和激光同步晚于 SLM trigger，
+           曝光门宽、SIM9 帧间保护和 SLM 脉冲均可由采样点验证。
         4. ``include_role_matrix=False`` 生产路径与默认全矩阵路径产生**等价**的
            packed port 波形（用于性能优化路径校验）。
 
@@ -77,38 +77,70 @@ class WaveformValidationTests(unittest.TestCase):
 
         self.assertTrue(any("slm_finish" in warning for warning in plan.warnings))
 
-    def test_standard_sim9_waveform_has_50ms_gap_from_finish_to_next_trigger(self):
-        """标准 SIM9（50ms gap + 500ms 曝光）下，相邻帧 finish→next trigger 间距 = 50 000 sample。"""
+    def test_sim9_starts_each_exposure_300_us_after_slm_trigger(self):
+        import numpy as np
+
         from sim_control.models import DaqLineConfig, TimingConfig
         from sim_control.waveform import NIDaqWaveformBuilder
 
-        # 1) 1 MHz 采样率 → 1 sample = 1 µs；50 ms gap = 50 000 sample。
         plan = NIDaqWaveformBuilder().build(
             daq_config=DaqLineConfig(),
             timing=TimingConfig(
                 sample_rate_hz=1_000_000,
                 edge_pulse_us=50,
                 inter_frame_gap_us=50_000,
-                slm_enable_guard_us=50,
+                slm_enable_guard_us=1_000,
             ),
             laser_wavelength_nm=488,
-            exposure_us=500_000,
+            exposure_us=10_000,
             frame_count=9,
         )
 
-        # 2) 元数据里的 frame_start / frame_end 必须相邻差 50_000 sample。
         frame_starts = plan.metadata["frame_start_samples"]
         frame_ends = plan.metadata["frame_end_samples"]
-        for frame_index in range(8):
-            self.assertEqual(frame_starts[frame_index + 1] - frame_ends[frame_index], 50_000)
-
-        # 3) trigger 应在下一帧起点拉高、上一帧终点（即本帧 finish 位置）保持低；finish 反之。
         slm_trigger = plan.role_matrix["slm_trigger_line"]
         slm_finish = plan.role_matrix["slm_finish_line"]
-        self.assertEqual(int(slm_trigger[frame_starts[1]]), 1)
-        self.assertEqual(int(slm_finish[frame_ends[0]]), 1)
-        self.assertEqual(int(slm_trigger[frame_ends[0]]), 0)
-        self.assertEqual(int(slm_finish[frame_starts[1]]), 0)
+        camera = plan.role_matrix["camera_trigger_line"]
+        trigger_starts = (np.flatnonzero(slm_trigger[1:] > slm_trigger[:-1]) + 1).tolist()
+
+        self.assertEqual(trigger_starts, [start - 300 for start in frame_starts])
+        self.assertEqual(len(trigger_starts), 9)
+        self.assertEqual(trigger_starts[0], 1_000)
+        self.assertEqual(plan.metadata["slm_trigger_start_samples"], trigger_starts)
+        self.assertEqual(plan.metadata["slm_trigger_to_exposure_delay_samples"], 300)
+        self.assertEqual(plan.sample_count, 544_700)
+        self.assertEqual(int(slm_trigger.sum()), 9 * 50)
+        self.assertEqual(int(slm_finish.sum()), 9 * 50)
+        self.assertEqual(int(camera.sum()), 9 * 10_000)
+        np.testing.assert_array_equal(camera, plan.role_matrix["laser_488_line"])
+
+        for start, end in zip(frame_starts, frame_ends, strict=True):
+            self.assertEqual(end - start, 10_000)
+            self.assertEqual(camera[start - 1:start + 1].tolist(), [0, 1])
+            self.assertEqual(camera[end - 1:end + 1].tolist(), [1, 0])
+            self.assertEqual(slm_finish[end - 1:end + 1].tolist(), [0, 1])
+        for slot in range(8):
+            self.assertEqual(trigger_starts[slot + 1] - frame_ends[slot], 50_000)
+            self.assertEqual(frame_starts[slot + 1] - frame_ends[slot], 50_300)
+
+    def test_slm_to_exposure_delay_rounds_up_to_whole_samples(self):
+        import numpy as np
+
+        from sim_control.models import DaqLineConfig, TimingConfig
+        from sim_control.waveform import NIDaqWaveformBuilder
+
+        builder = NIDaqWaveformBuilder()
+        for build in (builder.build, builder.build_z_scan):
+            with self.subTest(builder=build.__name__):
+                plan = build(
+                    daq_config=DaqLineConfig(),
+                    timing=TimingConfig(sample_rate_hz=44_100),
+                    exposure_us=4_884,
+                    laser_wavelength_nm=488,
+                )
+                trigger_start = int(np.flatnonzero(plan.role_matrix["slm_trigger_line"])[0])
+                camera_start = int(np.flatnonzero(plan.role_matrix["camera_trigger_line"])[0])
+                self.assertEqual(camera_start - trigger_start, 14)
 
     def test_packed_only_waveform_matches_full_matrix_plan_without_role_matrix(self):
         """``include_role_matrix=False`` 路径与默认完整路径产出相同 packed 波形。"""
@@ -152,7 +184,7 @@ class WaveformValidationTests(unittest.TestCase):
         self.assertEqual(packed_only_plan.warnings, full_plan.warnings)
 
     def test_z_scan_waveform_guards_slm_enable_uses_requested_laser_and_omits_finish(self):
-        """Z-scan 单帧波形应先拉高 enable，再同步当前激光，且不使用 finish。"""
+        """Z-scan 单次触发后延迟开光，保留四档曝光门宽和低电平尾段。"""
         from sim_control.models import DaqLineConfig, TimingConfig
         from sim_control.waveform import NIDaqWaveformBuilder
 
@@ -164,36 +196,41 @@ class WaveformValidationTests(unittest.TestCase):
             slm_enable_guard_us=50,
         )
 
-        for wavelength, laser_role in (
-            (405, "laser_405_line"),
-            (488, "laser_488_line"),
-            (561, "laser_561_line"),
-            (638, "laser_red_line"),
-            (647, "laser_red_line"),
-        ):
-            with self.subTest(wavelength=wavelength):
+        cases = (
+            (405, "laser_405_line", 4_884),
+            (488, "laser_488_line", 7_884),
+            (561, "laser_561_line", 13_884),
+            (638, "laser_red_line", 19_884),
+            (647, "laser_red_line", 19_884),
+        )
+        for wavelength, laser_role, exposure_us in cases:
+            with self.subTest(wavelength=wavelength, exposure_us=exposure_us):
                 plan = NIDaqWaveformBuilder().build_z_scan(
                     daq_config=daq_config,
                     timing=timing,
-                    exposure_us=7_884,
+                    exposure_us=exposure_us,
                     laser_wavelength_nm=wavelength,
                     include_role_matrix=True,
                 )
 
                 frame_start = plan.metadata["frame_start_samples"][0]
                 frame_end = plan.metadata["frame_end_samples"][0]
-                self.assertEqual(frame_start, 50)
-                self.assertEqual(frame_end - frame_start, 7_884)
+                self.assertEqual(frame_start, 350)
+                self.assertEqual(frame_end - frame_start, exposure_us)
+                self.assertEqual(plan.sample_count, frame_end + 50)
+                self.assertEqual(plan.metadata["slm_trigger_start_samples"], [50])
+                self.assertEqual(plan.metadata["slm_trigger_to_exposure_delay_samples"], 300)
                 self.assertEqual(int(plan.role_matrix["slm_enable_line"][0]), 1)
                 self.assertEqual(int(plan.role_matrix["slm_trigger_line"][0]), 0)
                 self.assertEqual(int(plan.role_matrix["camera_trigger_line"][0]), 0)
                 self.assertEqual(int(plan.role_matrix[laser_role][0]), 0)
                 self.assertEqual(int(plan.role_matrix["slm_trigger_line"].sum()), 50)
-                self.assertEqual(int(plan.role_matrix["slm_trigger_line"][frame_start]), 1)
-                self.assertEqual(int(plan.role_matrix["camera_trigger_line"][frame_start]), 1)
-                self.assertEqual(int(plan.role_matrix[laser_role][frame_start]), 1)
-                self.assertEqual(int(plan.role_matrix["camera_trigger_line"][frame_end]), 0)
-                self.assertEqual(int(plan.role_matrix[laser_role][frame_end]), 0)
+                self.assertEqual(plan.role_matrix["slm_trigger_line"][49:51].tolist(), [0, 1])
+                for role in ("camera_trigger_line", laser_role):
+                    line = plan.role_matrix[role]
+                    self.assertEqual(int(line.sum()), exposure_us)
+                    self.assertEqual(line[frame_start - 1:frame_start + 1].tolist(), [0, 1])
+                    self.assertEqual(line[frame_end - 1:frame_end + 1].tolist(), [1, 0])
                 self.assertEqual(int(plan.role_matrix["slm_enable_line"][frame_end]), 0)
                 self.assertEqual(int(plan.role_matrix["slm_finish_line"].sum()), 0)
                 self.assertEqual(int(sum(role[-1] for role in plan.role_matrix.values())), 0)

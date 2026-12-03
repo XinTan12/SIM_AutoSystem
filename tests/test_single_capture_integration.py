@@ -12,7 +12,9 @@ from unittest import mock
 import numpy as np
 import pytest
 import tifffile
-from PyQt5 import QtCore, QtTest, QtWidgets
+from PyQt5 import QtTest, QtWidgets
+
+from tests.test_ui_regressions import load_windows_gui_fonts
 
 from sim_control.adapters import HardwareError
 from sim_control.errors import SingleCaptureCleanupError
@@ -135,6 +137,7 @@ def test_single_capture_error_or_abort_finishes_once(app, abort_live):
 
 
 def test_integrated_single_button_layout_wiring_and_interlock(app, main, monkeypatch):
+    load_windows_gui_fonts()
     host = QtWidgets.QWidget()
     host.ui = main.CellSorting_ui.Ui_Single_Cell_Sorting()
     main.setup_scrollable_cellsorting_ui(host, host.ui)
@@ -153,7 +156,7 @@ def test_integrated_single_button_layout_wiring_and_interlock(app, main, monkeyp
         main.MainWindow._build_sim_immediate_and_acquire_controls(host)
         button = host.ui.btn_single_capture
         assert not button.isEnabled()
-        assert button.geometry() == QtCore.QRect(1370, 20, 100, 36)
+        assert host.ui.panel_sim.isAncestorOf(button)
         assert button.parentWidget() is host.ui.btn_widefield_acquire.parentWidget()
         host.sim_camera_connected = True
         main.MainWindow._update_single_capture_button(host)
@@ -163,7 +166,7 @@ def test_integrated_single_button_layout_wiring_and_interlock(app, main, monkeyp
         host.sim_acquisition_in_progress = True
         main.MainWindow._update_single_capture_button(host)
         assert not button.isEnabled()
-        host.resize(800, 600)
+        host.resize(900, 600)
         host.show()
         app.processEvents()
         host.cellsorting_scroll_area.ensureWidgetVisible(button)
@@ -217,6 +220,132 @@ def activate_first_pattern(app, window):
     return combo.currentText()
 
 
+def test_camera_connect_opens_live_view_and_close_turns_off_alignment(app, window, monkeypatch):
+    controller = window.sim_acquisition_controller
+    camera = controller.camera_adapter
+    monkeypatch.setattr(camera, "_generate_frame", mock.Mock(return_value=np.zeros((4, 8), dtype=np.uint16)))
+    window.ui.btn_sCMOS_connection.click()
+    window.refresh_sim_camera_devices()
+    window.show()
+
+    assert window.ui.btn_sCMOS_live.text() == "Settings"
+    assert not window.sim_preview_window.isVisible()
+    window.ui.btn_sCMOS_live.click()
+    viewer = window.sim_preview_window
+    assert viewer.isVisible()
+    assert viewer.ui.cmb_sCMOS_laser.isEnabled()
+    assert all(not widget.isEnabled() for widget in (
+        viewer.ui.cmb_sCMOS_imageSize, viewer.ui.cmb_sCMOS_bitDepth,
+        viewer.ui.spb_sCMOS_ROI_X, viewer.ui.spb_sCMOS_ROI_Y, viewer.ui.spb_sCMOS_exposureTime,
+    ))
+    laser = viewer.ui.cmb_sCMOS_laser
+    laser.setCurrentIndex(laser.findData(561))
+    assert window.sim_app_config.selected_laser_nm == 561
+    laser.setCurrentIndex(laser.findData(488))
+    window.ui.btn_sCMOS_connection.click()
+    wait_for(app, lambda: window.sim_last_preview_sequence > 0)
+
+    assert viewer is window.sim_preview_window
+    assert viewer.isWindow() and not viewer.isModal()
+    assert viewer.isVisible() and window.isVisible()
+    assert window.sim_preview_started_confirmed
+    assert viewer.ui.spb_sCMOS_exposureTime.isEnabled()
+    activate_first_pattern(app, window)
+
+    viewer.close()
+    wait_for(app, lambda: not window.sim_preview_controller.stopping)
+    assert window.sim_camera_connected and camera.is_connected()
+    assert not controller.is_immediate_live_engaged
+    assert not window.sim_preview_requested
+    assert not viewer.isVisible()
+
+    window.ui.btn_sCMOS_live.click()
+    wait_for(app, lambda: window.sim_last_preview_sequence > 0)
+    assert viewer is window.sim_preview_window
+    assert viewer.isVisible()
+    assert not controller.is_immediate_live_engaged
+
+    window.ui.btn_sCMOS_connection.click()
+    wait_for(app, lambda: not window.sim_camera_connected)
+    assert not viewer.isVisible()
+    assert window.ui.btn_sCMOS_live.text() == "Settings"
+
+
+def test_opening_and_closing_offline_settings_preserves_slm_alignment(app, window):
+    window.ui.btn_sCMOS_connection.click()
+    window.show()
+    activate_first_pattern(app, window)
+    controller = window.sim_acquisition_controller
+    camera = controller.camera_adapter
+    with (
+        mock.patch.object(camera, "connect", wraps=camera.connect) as connect_camera,
+        mock.patch.object(window, "start_sim_preview", wraps=window.start_sim_preview) as start_preview,
+        mock.patch.object(window, "stop_sim_preview", wraps=window.stop_sim_preview) as stop_preview,
+        mock.patch.object(controller.daq_adapter, "set_all_low", wraps=controller.daq_adapter.set_all_low) as turn_off,
+        mock.patch.object(QtWidgets.QMessageBox, "information") as information,
+    ):
+        assert window.ui.btn_sCMOS_live.isEnabled()
+        window.ui.btn_sCMOS_live.click()
+        viewer = window.sim_preview_window
+        assert viewer.isVisible()
+        laser = viewer.ui.cmb_sCMOS_laser
+        laser.setCurrentIndex(laser.findData(561))
+        information.assert_called_once()
+        assert laser.currentData() == window.sim_app_config.selected_laser_nm == 488
+        viewer.close()
+
+        connect_camera.assert_not_called()
+        start_preview.assert_not_called()
+        stop_preview.assert_not_called()
+        turn_off.assert_not_called()
+    assert controller.is_immediate_live_engaged
+    assert not viewer.isVisible()
+
+
+def test_offline_settings_can_be_used_after_camera_connection_fails(app, window, monkeypatch):
+    window.ui.btn_sCMOS_connection.click()
+    window.refresh_sim_camera_devices()
+    window.show()
+    window.ui.btn_sCMOS_live.click()
+    viewer = window.sim_preview_window
+    connect_started = Event()
+    allow_failure = Event()
+
+    def fail_connection(**_kwargs):
+        connect_started.set()
+        allow_failure.wait(2)
+        raise HardwareError("Simulated connection failure")
+
+    monkeypatch.setattr(window.sim_acquisition_controller, "connect_camera", fail_connection)
+    try:
+        window.ui.btn_sCMOS_connection.click()
+        wait_for(app, connect_started.is_set)
+        assert viewer.ui.label_status.text() == "Connecting…"
+        assert not viewer.ui.cmb_sCMOS_laser.isEnabled()
+        assert not window.ui.btn_sCMOS_live.isEnabled()
+    finally:
+        allow_failure.set()
+    wait_for(app, lambda: window._cam_connect_thread is None)
+
+    assert viewer.isVisible()
+    assert viewer.ui.label_status.text() == "Camera connection failed"
+    assert viewer.ui.cmb_sCMOS_laser.isEnabled()
+    assert window.ui.btn_sCMOS_live.isEnabled()
+    assert not window.sim_preview_requested
+
+
+def test_legacy_fast_camera_still_renders_a_gray_frame(window):
+    window.index_number = 0
+    window.ui.spb_fastCamera_displayGray_max.setValue(4096)
+    frame = np.full((4, 8), 2048, dtype=np.uint16)
+
+    window._render_fast_camera_frame_index_fps(-1, 20, frame_16bit=frame)
+
+    assert window.ui.lb_FPSshow.text() == "FPS:20"
+    image = window.ui.lb_cameraView.pixmap().toImage()
+    assert image.pixelColor(0, 0).red() == 127
+
+
 @pytest.mark.parametrize("pattern_active", [False, True])
 def test_button_saves_one_simulated_frame_using_click_time_exposure(app, window, monkeypatch, tmp_path, pattern_active):
     controller = window.sim_acquisition_controller
@@ -225,7 +354,8 @@ def test_button_saves_one_simulated_frame_using_click_time_exposure(app, window,
     monkeypatch.setattr(camera, "_generate_frame", generate_frame)
     capture = mock.Mock(wraps=camera.capture_single_frame)
     monkeypatch.setattr(camera, "capture_single_frame", capture)
-    window.ui.spb_sCMOS_exposureTime.setValue(13)
+    exposure = window.sim_preview_window.ui.spb_sCMOS_exposureTime
+    exposure.setValue(13)
     pattern_name = None
     confirmed_wavelength = None
     exposure_ms = 13
@@ -233,7 +363,7 @@ def test_button_saves_one_simulated_frame_using_click_time_exposure(app, window,
         pattern_name = activate_first_pattern(app, window)
         # A click can consume the exposure edit before the Live restart timer fires.
         exposure_ms = 17
-        window.ui.spb_sCMOS_exposureTime.setValue(exposure_ms)
+        exposure.setValue(exposure_ms)
         assert window.sim_preview_restart_timer.isActive()
         # Make both sources distinguishable when checking filename precedence.
         confirmed_wavelength = 561

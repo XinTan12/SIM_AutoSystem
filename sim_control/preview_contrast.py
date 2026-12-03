@@ -134,25 +134,32 @@ def fast_auto_preview_uint16_to_uint8(frame: Any, state: AutoContrastState, outp
         - 采样像素数受 ``state.max_sample_pixels`` 限制（默认 262_144），
           百分位估计在抽样上跑，避免 1080p 以上整帧统计。
     """
-    # 1) 空帧 → 直接返回输出尺寸的全黑数组。
     frame_array = np.asarray(frame)
-    if frame_array.size == 0:
+    window = update_auto_contrast_window(frame_array, state)
+    if window is None:
         return np.zeros(_output_shape(output_size), dtype=np.uint8)
 
-    # 2) 帧形状变化（ROI 切换、相机重连）→ 清状态，避免老 lo/hi 影响新帧的预览。
+    resized = _resize_uint16_for_preview(frame_array.astype(np.uint16, copy=False), output_size)
+    return _window_lut(*window)[resized]
+
+
+def update_auto_contrast_window(
+    frame_array: np.ndarray, state: AutoContrastState,
+) -> tuple[float, float] | None:
+    """根据一帧估计并推进平滑窗口，供该帧的多个视图共用。"""
+    if frame_array.size == 0:
+        return None
     if tuple(frame_array.shape) != state.frame_shape:
         state.reset()
         state.frame_shape = tuple(frame_array.shape)
 
-    # 3) 抽样后估计 lo/hi 百分位。非有限值或 hi<=lo（极端均值场景）直接走"全黑"分支并尽量更新状态。
     sample = _sample_pixels(frame_array, state.max_sample_pixels)
     lo, hi = _percentile_limits(sample, state.low_percentile, state.high_percentile)
     if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
         state.lo = lo if math.isfinite(lo) else state.lo
         state.hi = hi if math.isfinite(hi) else state.hi
-        return np.zeros(_output_shape(output_size), dtype=np.uint8)
+        return None
 
-    # 4) 一阶低通平滑：第一帧直接采用估计值；后续帧按 alpha 加权融合旧/新值。
     if state.lo is None or state.hi is None:
         state.lo = lo
         state.hi = hi
@@ -161,17 +168,9 @@ def fast_auto_preview_uint16_to_uint8(frame: Any, state: AutoContrastState, outp
         state.lo = ((1.0 - alpha) * state.lo) + (alpha * lo)
         state.hi = ((1.0 - alpha) * state.hi) + (alpha * hi)
 
-    # 5) 平滑后仍出现窗口退化（hi<=lo） → 当帧返回全黑，保护除零。
     if state.hi <= state.lo:
-        return np.zeros(_output_shape(output_size), dtype=np.uint8)
-
-    # 6) 先 resize（INTER_AREA 在 uint16 上执行），再 LUT 映射；LUT 本身处理 lo/hi 边界夹紧，
-    #    与 manual 路径保持一致（resize-before-LUT）。
-    resized = _resize_uint16_for_preview(
-        np.asarray(frame_array).astype(np.uint16, copy=False), output_size
-    )
-    lut = _window_lut(float(state.lo), float(state.hi))
-    return lut[resized]
+        return None
+    return state.lo, state.hi
 
 
 def auto_uint16_to_uint8(frame: Any, state: AutoContrastState) -> np.ndarray:
@@ -181,38 +180,13 @@ def auto_uint16_to_uint8(frame: Any, state: AutoContrastState) -> np.ndarray:
         - 不做 resize，输出与输入同尺寸。
         - 不依赖 LUT 缓存，直接做 float 运算（避免 LUT 命中失败时反复构建 65536 元素表）。
     """
-    # 1) 空帧 → 返回与输入同 shape 的全黑 uint8。
     frame_array = np.asarray(frame)
-    if frame_array.size == 0:
+    window = update_auto_contrast_window(frame_array, state)
+    if window is None:
         return np.zeros(frame_array.shape, dtype=np.uint8)
 
-    # 2) 帧形状变化 → 清状态。
-    if tuple(frame_array.shape) != state.frame_shape:
-        state.reset()
-        state.frame_shape = tuple(frame_array.shape)
-
-    # 3) 与 ``fast_auto_*`` 同样的百分位估计 + 异常分支处理。
-    sample = _sample_pixels(frame_array, state.max_sample_pixels)
-    lo, hi = _percentile_limits(sample, state.low_percentile, state.high_percentile)
-    if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
-        state.lo = lo if math.isfinite(lo) else state.lo
-        state.hi = hi if math.isfinite(hi) else state.hi
-        return np.zeros(frame_array.shape, dtype=np.uint8)
-
-    # 4) 一阶低通平滑（与 fast 路径完全一致）。
-    if state.lo is None or state.hi is None:
-        state.lo = lo
-        state.hi = hi
-    else:
-        alpha = min(1.0, max(0.0, float(state.smoothing_alpha)))
-        state.lo = ((1.0 - alpha) * state.lo) + (alpha * lo)
-        state.hi = ((1.0 - alpha) * state.hi) + (alpha * hi)
-
-    if state.hi <= state.lo:
-        return np.zeros(frame_array.shape, dtype=np.uint8)
-
-    # 5) 不缩放：直接做 float32 线性映射 + clip。
-    display = (np.asarray(frame_array, dtype=np.float32) - float(state.lo)) * (255.0 / (float(state.hi) - float(state.lo)))
+    lo, hi = window
+    display = (np.asarray(frame_array, dtype=np.float32) - lo) * (255.0 / (hi - lo))
     return np.clip(display, 0, 255).astype(np.uint8)
 
 

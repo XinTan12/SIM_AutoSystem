@@ -31,7 +31,7 @@ sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
 
 from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting  # noqa: E402
 from sim_control.models import AppConfig, ReconstructionConfig  # noqa: E402
-from tests.test_ui_regressions import load_windows_gui_fonts  # noqa: E402
+from tests.test_ui_regressions import _combo_text_width, load_windows_gui_fonts  # noqa: E402
 
 legacy_main = importlib.import_module("control_wangbo.main")
 
@@ -267,52 +267,36 @@ class MainWindowReconModuleTests(unittest.TestCase):
         host = _ReconHost()
         try:
             host.setup_sim_recon_module()
+            host.ui.tabWidget_simConfiguration.setCurrentWidget(host.ui.tab_sim_recon)
+            host.show()
+            self.app.processEvents()
             combo = host.ui.cmb_main_recon_wavelength
-            option = QtWidgets.QStyleOptionComboBox()
-            combo.initStyleOption(option)
-            text_rect = combo.style().subControlRect(
-                QtWidgets.QStyle.CC_ComboBox,
-                option,
-                QtWidgets.QStyle.SC_ComboBoxEditField,
-                combo,
-            )
+            text_width = _combo_text_width(combo)
             metrics = combo.fontMetrics()
             for index in range(combo.count()):
                 label = combo.itemText(index)
-                self.assertGreaterEqual(text_rect.width(), metrics.horizontalAdvance(label), label)
+                self.assertGreaterEqual(text_width, metrics.horizontalAdvance(label), label)
         finally:
             host.close()
 
-    def test_layout_widths_fonts_and_wiener_para_label(self):
-        """验证 Wiener Para 标签、紧凑控件宽度、列伸缩和字体。"""
+    def test_recon_path_fields_have_room_to_expand(self):
         host = _ReconHost()
         try:
             host.setup_sim_recon_module()
             ui = host.ui
-            # ① Wiener 改名
+            ui.tabWidget_simConfiguration.setCurrentWidget(ui.tab_sim_recon)
+            host.show()
+            self.app.processEvents()
             self.assertEqual(ui.lbl_main_recon_wiener.text(), "Wiener Para")
-            # ② 参数栏保留紧凑尺寸，波长下拉容纳完整单位。
-            for name, maximum_width in (
-                ("spb_main_recon_wiener", 70),
-                ("spb_main_recon_na", 60),
-                ("spb_main_recon_pixel_nm", 70),
-                ("cmb_main_recon_wavelength", 80),
-            ):
-                self.assertEqual(getattr(ui, name).maximumWidth(), maximum_width, name)
-            self.assertEqual(ui.cmb_main_recon_wavelength.minimumWidth(), 80)
-            # ③ 列伸缩：col1=1 让 OTF/Background/Output 的 edit_* 跨列拉伸；col3=0 参数列不拉伸
             grid = ui.gridLayout_recon
-            self.assertEqual(grid.columnStretch(1), 1)
-            self.assertEqual(grid.columnStretch(3), 0)
-            # ④ 路径输入框可拉伸（无宽度上限），browse 按钮限宽 40 → 路径框比按钮宽
-            self.assertEqual(ui.btn_main_recon_browse_otf.maximumWidth(), 40)
-            self.assertGreater(
-                ui.edit_main_recon_otf.maximumWidth(),
-                ui.btn_main_recon_browse_otf.maximumWidth(),
-            )
-            # ⑤ 字体：标签 10pt / 控件 12pt（与 SIM Camera Settings 一致）
-            self.assertEqual(ui.lbl_main_recon_wiener.font().pointSize(), 10)
-            self.assertEqual(ui.spb_main_recon_wiener.font().pointSize(), 12)
+            self.assertGreater(grid.columnStretch(1), grid.columnStretch(3))
+            for edit, browse in (
+                (ui.edit_main_recon_otf, ui.btn_main_recon_browse_otf),
+                (ui.edit_main_recon_background, ui.btn_main_recon_browse_background),
+                (ui.edit_main_recon_output, ui.btn_main_recon_browse_output),
+            ):
+                self.assertGreater(edit.width(), browse.width(), edit.objectName())
+                self.assertLess(edit.geometry().right(), browse.x(), edit.objectName())
         finally:
             host.close()
 

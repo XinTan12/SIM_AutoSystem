@@ -10,6 +10,7 @@ import pytest
 from PyQt5 import QtCore, QtWidgets
 
 from sim_control.models import AppConfig
+from tests.test_ui_regressions import load_windows_gui_fonts
 
 
 CONTROL_ROOT = Path(__file__).resolve().parents[1] / "control_wangbo"
@@ -22,7 +23,9 @@ legacy_main = importlib.import_module("control_wangbo.main")
 
 @pytest.fixture(scope="module")
 def app():
-    return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    instance = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    load_windows_gui_fonts()
+    return instance
 
 
 class FakeController(QtCore.QObject):
@@ -94,28 +97,40 @@ def host(app):
     widget.close()
 
 
-def test_static_button_fits_right_of_sim9_and_scrolls_with_content(app):
+def test_led_buttons_are_stacked_beside_sim9_in_scroll_content(app):
     widget = Host()
     try:
         led, sim9 = widget.ui.btn_led_power, widget.ui.btn_sim9_acquire
         connect = widget.ui.btn_led_connect
-        assert connect.geometry() == QtCore.QRect(1370, 112, 100, 36)
         assert connect.text() == "LED连接"
         assert connect.isEnabled()
         assert not led.isEnabled()
-        assert connect.font() == led.font()
-        assert connect.parentWidget() is led.parentWidget()
-        assert led.geometry().top() - connect.geometry().bottom() - 1 == 10
-        assert not connect.geometry().intersects(widget.ui.grp_rinseChannel.geometry())
-        assert not connect.geometry().intersects(widget.ui.grp_simConfiguration.geometry())
-        assert not connect.geometry().intersects(led.geometry())
-        assert led.geometry() == QtCore.QRect(1370, 158, 100, 36)
         assert led.text() == "LED：OFF"
-        assert led.font().family() == sim9.font().family()
-        assert led.font().pointSize() == sim9.font().pointSize()
-        assert led.parentWidget() is sim9.parentWidget()
-        assert led.geometry().left() - sim9.geometry().right() - 1 == 10
-        assert led.geometry().right() < widget.ui.grp_simConfiguration.geometry().left()
+        assert connect.parentWidget() is led.parentWidget()
+
+        widget.resize(900, 600)
+        widget.show()
+        app.processEvents()
+        panel = widget.ui.panel_sim
+        controls = (connect, led, sim9, widget.ui.grp_simConfiguration)
+        assert all(panel.isAncestorOf(control) for control in controls)
+        connect_rect, led_rect, sim9_rect, config_rect = (
+            QtCore.QRect(control.mapTo(panel, QtCore.QPoint()), control.size())
+            for control in controls
+        )
+        assert connect_rect.center().x() == led_rect.center().x()
+        assert connect_rect.bottom() < led_rect.top()
+        assert sim9_rect.right() < led_rect.left()
+        assert led_rect.bottom() < config_rect.top()
+
+        scroll_area = widget.cellsorting_scroll_area
+        scroll_area.ensureWidgetVisible(led.parentWidget(), 0, 0)
+        app.processEvents()
+        viewport = scroll_area.viewport()
+        for button in (connect, led):
+            assert viewport.rect().contains(QtCore.QRect(
+                button.mapTo(viewport, QtCore.QPoint()), button.size(),
+            ))
     finally:
         widget.close()
 

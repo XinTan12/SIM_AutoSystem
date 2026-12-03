@@ -16,8 +16,8 @@
     - ``runtime_timing``：相机实际下发配置后回报的 dict，包含当次
       ``camera_config`` 签名、三个原始 timing、理论最小 gap、安全余量、最终
       有效 gap 与 fallback 诊断。
-    - SIM9 总时长估算：``2 × guard_samples + 9 × (exposure_samples +
-      gap_samples)``，再加固定 10 ms stack 整理开销。
+    - SIM9 每帧依次包含图案等待、曝光和 FINISH 后的间隔。总时长估算另含
+      首尾 guard 和固定 10 ms stack 整理开销。
     - runtime 的 ``camera_config`` 必须与当前正式配置逐字段匹配；否则视为 stale
       preview timing，全部运行时 timing 显示未知并回退 50 ms 估时。
 
@@ -36,6 +36,7 @@ from typing import Any, Sequence
 
 from .camera_timing import camera_config_signature
 from .models import AppConfig, DEFAULT_INTER_FRAME_GAP_US, Z_SCAN_EXPOSURE_PRESETS_US
+from .waveform import slm_trigger_to_exposure_delay_samples
 from .z_stability import test_z_position_check_settings
 from .z_scan_timing_history import (
     ZScanTimingEntry,
@@ -169,19 +170,6 @@ def _format_runtime_microseconds_ms(runtime_timing: dict[str, Any] | None, field
     return f"{value_us / 1000.0:.3f} ms"
 
 
-def _summary_inter_frame_gap_us(
-    sim_config: AppConfig,
-    runtime_timing: dict[str, Any] | None,
-) -> int:
-    """生成摘要展示用的实际帧间隔（微秒）。
-
-    规则：
-        - runtime 相机配置签名不匹配或推荐值非法 → 回退 50 ms。
-        - 签名匹配且推荐值合法 → 使用完整推荐值，不以 50 ms 为上限。
-    """
-    return int(_runtime_timing_state(sim_config, runtime_timing)["effective_gap_us"])
-
-
 def _duration_us_to_samples(microseconds: int, sample_rate_hz: int) -> int:
     """按 DAQ 波形 builder 的规则把微秒时长折算成采样点数。
 
@@ -193,31 +181,21 @@ def _duration_us_to_samples(microseconds: int, sample_rate_hz: int) -> int:
     return max(1, int(math.ceil((int(microseconds) / 1_000_000.0) * int(sample_rate_hz))))
 
 
-def _format_sim9_estimated_total_time_ms(
+def _format_sim9_waveform_times_ms(
     sim_config: AppConfig,
-    runtime_timing: dict[str, Any] | None,
-) -> str:
-    """估算从发起 SIM9 采集指令到 9 帧 stack 可读出的总时长（毫秒）。
-
-    公式：
-        sample_count = 2 × guard + 9 × (exposure + gap)
-        duration_ms  = sample_count / sample_rate × 1000 + 10 ms（stack 整理开销）
-
-    这是给用户的预估时间，与真实硬件运行存在硬件抖动、相机准备等不可建模因素差。
-    """
-    # 1) 取得当前 timing 子配置；不存在或异常都会被上层捕获。
+    effective_gap_us: int,
+) -> tuple[str, str]:
+    """返回相邻曝光间的相机 TTL 低电平时长与 SIM9 总时长估算。"""
     timing = sim_config.timing
-    # 2) 采样率夹到 ≥1，避免后续 ``/ sample_rate_hz`` 触发 ZeroDivisionError。
     sample_rate_hz = max(1, int(timing.sample_rate_hz))
-    # 3) 三类时长（曝光 / 帧间隔 / 保护时间）都折算成同一采样率下的样本点数。
     exposure_samples = _duration_us_to_samples(int(sim_config.camera.exposure_us), sample_rate_hz)
-    gap_samples = _duration_us_to_samples(_summary_inter_frame_gap_us(sim_config, runtime_timing), sample_rate_hz)
+    gap_samples = _duration_us_to_samples(effective_gap_us, sample_rate_hz)
     guard_samples = _duration_us_to_samples(int(timing.slm_enable_guard_us), sample_rate_hz)
-    # 4) 一次完整 SIM9 波形 = 头/尾 guard + 9 × (曝光 + 帧间隔)。
-    sample_count = (guard_samples * 2) + (SIM9_FRAME_COUNT * (exposure_samples + gap_samples))
-    # 5) 转毫秒后再加固定 10 ms stack 整理开销，得到面向用户的估算总时长。
-    duration_ms = (sample_count / float(sample_rate_hz) * 1000.0) + (SIM9_STACK_TRANSFER_OVERHEAD_US / 1000.0)
-    return f"{duration_ms:.3f} ms"
+    camera_low_samples = gap_samples + slm_trigger_to_exposure_delay_samples(sample_rate_hz)
+    sample_count = (guard_samples * 2) + (SIM9_FRAME_COUNT * (exposure_samples + camera_low_samples))
+    camera_low_ms = camera_low_samples / sample_rate_hz * 1000.0
+    total_ms = sample_count / sample_rate_hz * 1000.0 + SIM9_STACK_TRANSFER_OVERHEAD_US / 1000.0
+    return f"{camera_low_ms:.3f} ms", f"{total_ms:.3f} ms"
 
 
 def _format_z_scan_estimated_times_ms(
@@ -262,6 +240,7 @@ def build_sim_settings_summary(
     timing_state = _runtime_timing_state(sim_config, runtime_timing)
     valid_runtime_timing = timing_state["runtime_timing"]
     effective_gap_us = int(timing_state["effective_gap_us"])
+    camera_low_time_ms, sim9_total_time_ms = _format_sim9_waveform_times_ms(sim_config, effective_gap_us)
     fallback_reason = str(timing_state["fallback_reason"] or "-")
     summary_lines = [
         f"Pattern RO: {selected_ro}",
@@ -275,9 +254,10 @@ def build_sim_settings_summary(
         "TIMING_INTER_FRAME_GAP_SAFETY_MARGIN: "
         f"{_format_runtime_microseconds_ms(valid_runtime_timing, 'inter_frame_gap_safety_margin_us')}",
         f"TIMING_EFFECTIVE_INTER_FRAME_GAP: {effective_gap_us / 1000.0:.3f} ms",
+        f"DAQ_CAMERA_TRIGGER_LOW_TIME: {camera_low_time_ms}",
         f"TIMING_FALLBACK_USED: {'yes' if timing_state['fallback_used'] else 'no'}",
         f"TIMING_FALLBACK_REASON: {fallback_reason}",
-        f"SIM9_ESTIMATED_TOTAL_TIME: {_format_sim9_estimated_total_time_ms(sim_config, runtime_timing)}",
+        f"SIM9_ESTIMATED_TOTAL_TIME: {sim9_total_time_ms}",
     ]
     if sim_config.z_scan.enabled:
         start_um = "-" if sim_config.z_scan.start_um is None else f"{float(sim_config.z_scan.start_um):.3f}"

@@ -1410,8 +1410,7 @@ class FusionBtCameraAdapter:
 
     职责：
         - 封装 DCAM-API / DCAM-SDK4 的初始化、设备枚举、连接 / 断开。
-        - 通过 ``apply_config`` 把 ``CameraConfig`` 翻译成 DCAM 属性集：
-          ROI、曝光、位深、触发模式、触发极性、Readout speed。
+        - 通过 ``apply_config`` 设置外部全局复位电平触发及 ROI、曝光、位深和 Readout speed。
         - 提供 ``start_preview`` / ``read_preview_frame`` / ``stop_preview`` 三件
           套（内部触发 + EDGE）。
         - 提供 ``arm`` / ``read_frame_sequence`` / ``disarm``（外部 LEVEL 触发，
@@ -1950,7 +1949,7 @@ class FusionBtCameraAdapter:
         self._close_camera()
 
     def apply_config(self, config: CameraConfig) -> dict[str, Any]:
-        """把 ``CameraConfig`` 翻译并写入 DCAM；用于正式 9 帧采集（external_level 触发）。
+        """应用外部全局复位电平触发，并回传本次配置的 DCAM 时序。
 
         失败处理：
             ``_configure_camera`` 抛错时主动关闭相机，避免遗留半配置状态。
@@ -1969,6 +1968,7 @@ class FusionBtCameraAdapter:
                 config,
                 trigger_source=self._dcamapi4.DCAMPROP.TRIGGERSOURCE.EXTERNAL,
                 trigger_active=self._dcamapi4.DCAMPROP.TRIGGERACTIVE.LEVEL,
+                global_reset_level=True,
             )
         except Exception:
             # 4) 任何配置失败都关相机，防止下次 apply_config 继承坏状态。
@@ -1976,35 +1976,68 @@ class FusionBtCameraAdapter:
             raise
         return result
 
-    def _configure_camera(self, config: CameraConfig, trigger_source: int, trigger_active: int) -> dict[str, Any]:
-        """``apply_config`` 与 ``start_preview`` 共享的核心写属性序列。"""
+    def _set_global_reset_level_trigger(self, trigger_settings: tuple[tuple[int, int], ...]) -> None:
+        dcamapi4 = self._dcamapi4
+        try:
+            prop = dcamapi4.DCAM_IDPROP.TRIGGER_GLOBALEXPOSURE
+            global_reset = dcamapi4.DCAMPROP.TRIGGER_GLOBALEXPOSURE.GLOBALRESET
+        except AttributeError as exc:
+            raise HardwareError("DCAM SDK does not provide the TRIGGER_GLOBALEXPOSURE/GLOBALRESET setting.") from exc
+
+        try:
+            applied = self._set_property(prop, global_reset)
+            if applied != global_reset:
+                raise HardwareError(f"DCAM returned {applied:g} when setting TRIGGER_GLOBALEXPOSURE to GLOBALRESET.")
+            for prop_id, expected in (*trigger_settings, (prop, global_reset)):
+                actual = self._get_property(prop_id)
+                if actual != expected:
+                    name = getattr(prop_id, "name", prop_id)
+                    raise HardwareError(f"DCAM {name} readback was {actual:g}, expected {expected:g}.")
+        except HardwareError as exc:
+            raise HardwareError(f"Failed to configure the DCAM global reset level trigger. {exc}") from exc
+
+    def _configure_camera(
+        self,
+        config: CameraConfig,
+        trigger_source: int,
+        trigger_active: int,
+        *,
+        global_reset_level: bool = False,
+    ) -> dict[str, Any]:
+        """下发外触发采集、Live 预览和内触发单拍共用的相机属性。"""
         self._camera_config = config
         dcamapi4 = self._dcamapi4
-        # 1) 触发相关四件套：source / active 由调用方传入，mode/polarity 固定。
-        self._set_property(dcamapi4.DCAM_IDPROP.TRIGGERSOURCE, trigger_source)
-        self._set_property(dcamapi4.DCAM_IDPROP.TRIGGERACTIVE, trigger_active)
-        self._set_property(dcamapi4.DCAM_IDPROP.TRIGGER_MODE, dcamapi4.DCAMPROP.TRIGGER_MODE.NORMAL)
-        self._set_property(dcamapi4.DCAM_IDPROP.TRIGGERPOLARITY, dcamapi4.DCAMPROP.TRIGGERPOLARITY.POSITIVE)
+        trigger_settings = (
+            (dcamapi4.DCAM_IDPROP.TRIGGERSOURCE, trigger_source),
+            (dcamapi4.DCAM_IDPROP.TRIGGERACTIVE, trigger_active),
+            (dcamapi4.DCAM_IDPROP.TRIGGER_MODE, dcamapi4.DCAMPROP.TRIGGER_MODE.NORMAL),
+            (dcamapi4.DCAM_IDPROP.TRIGGERPOLARITY, dcamapi4.DCAMPROP.TRIGGERPOLARITY.POSITIVE),
+        )
+        for prop_id, value in trigger_settings:
+            self._set_property(prop_id, value)
         # 2) Readout speed：按型号挑档位；SDK 返回实际接受值。
         applied_readout_speed_value = self._set_property(
             dcamapi4.DCAM_IDPROP.READOUTSPEED,
             self._fixed_readout_speed_value(),
         )
-        # 3) 位深：先解析支持列表，再写入硬件。``config.bit_depth`` 回写实际生效值。
+        # 3) 位深：先解析支持列表，再写入硬件。
         supported_bit_depths, applied_bit_depth = self._resolve_bit_depth(config.bit_depth)
         self._apply_bit_depth(applied_bit_depth)
-        config.bit_depth = int(applied_bit_depth)
-        # 4) ROI：先求出对齐结果，再写入相机；同时把实际 ROI 回写 config。
+        # 4) ROI：先求出对齐结果，再写入相机。
         roi_summary = self._resolve_roi_config(config)
         self._apply_roi_config(roi_summary)
+        # 5) 曝光：转换 us → s，写入 DCAM EXPOSURETIME。
+        exposure_s = config.exposure_us / 1_000_000.0
+        self._set_property(dcamapi4.DCAM_IDPROP.EXPOSURETIME, exposure_s)
+        # 采集时序必须来自已确认的外部全局复位电平触发模式。
+        if global_reset_level:
+            self._set_global_reset_level_trigger(trigger_settings)
+        config.bit_depth = int(applied_bit_depth)
         applied_roi = roi_summary["applied_roi"]
         config.roi_x = int(applied_roi["x"])
         config.roi_y = int(applied_roi["y"])
         config.roi_width = int(applied_roi["width"])
         config.roi_height = int(applied_roi["height"])
-        # 5) 曝光：转换 us → s，写入 DCAM EXPOSURETIME。
-        exposure_s = config.exposure_us / 1_000_000.0
-        self._set_property(dcamapi4.DCAM_IDPROP.EXPOSURETIME, exposure_s)
         # 6) 读 timing 摘要，合并 roi_summary 一并返回，供 controller 缓存。
         summary = self._read_timing_summary(
             config,

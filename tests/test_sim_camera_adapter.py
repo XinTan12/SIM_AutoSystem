@@ -163,8 +163,8 @@ class CameraConfigTests(unittest.TestCase):
         self.assertEqual(restored.camera.bit_depth, 12)
 
 
-def _fake_dcamapi4_for_roi_tests():
-    """为测试准备 _fake_dcamapi4_for_roi_tests 所需的轻量对象、导入入口或断言辅助。"""
+def _fake_dcamapi4():
+    """提供相机配置测试使用的 DCAM 枚举。"""
     return type(
         "FakeDcamapi4",
         (),
@@ -177,6 +177,7 @@ def _fake_dcamapi4_for_roi_tests():
                     "TRIGGERACTIVE": 102,
                     "TRIGGER_MODE": 103,
                     "TRIGGERPOLARITY": 104,
+                    "TRIGGER_GLOBALEXPOSURE": 105,
                     "READOUTSPEED": 401,
                     "SUBARRAYMODE": 201,
                     "SUBARRAYHPOS": 202,
@@ -199,6 +200,7 @@ def _fake_dcamapi4_for_roi_tests():
                     "TRIGGERACTIVE": type("TriggerActive", (), {"LEVEL": 3, "EDGE": 4}),
                     "TRIGGER_MODE": type("TriggerMode", (), {"NORMAL": 5}),
                     "TRIGGERPOLARITY": type("TriggerPolarity", (), {"POSITIVE": 6}),
+                    "TRIGGER_GLOBALEXPOSURE": SimpleNamespace(GLOBALRESET=7),
                     "MODE": type("Mode", (), {"OFF": 0, "ON": 1}),
                     "READOUTSPEED": type("ReadoutSpeed", (), {"FASTEST": 0x7FFFFFFF}),
                     "BITSPERCHANNEL": type(
@@ -209,8 +211,58 @@ def _fake_dcamapi4_for_roi_tests():
                 },
             ),
             "DCAM_PIXELTYPE": type("PixelType", (), {"MONO8": 1, "MONO16": 2}),
+            "DCAMCAP_STATUS": SimpleNamespace(STABLE=1, UNSTABLE=2, READY=3, BUSY=4),
         },
     )()
+
+
+def _opened_fusion_camera():
+    from sim_control.adapters import FusionBtCameraAdapter
+
+    dcamapi4 = _fake_dcamapi4()
+    ids = dcamapi4.DCAM_IDPROP
+    values = {
+        ids.TIMING_READOUTTIME: 0.031649,
+        ids.TIMING_CYCLICTRIGGERPERIOD: 0.0155,
+        ids.TIMING_MINTRIGGERBLANKING: 0.0,
+    }
+
+    def write_property(prop_id, value):
+        values[prop_id] = float(value)
+        return values[prop_id]
+
+    camera = mock.Mock()
+    camera.prop_setgetvalue.side_effect = write_property
+    camera.prop_getvalue.side_effect = lambda prop_id: values.get(prop_id, False)
+    camera.prop_getattr.return_value = False
+    camera.prop_queryvalue.side_effect = lambda prop_id, value: value
+    camera.prop_getvaluetext.return_value = "Fast scan"
+    camera.lasterr.return_value = SimpleNamespace(name="NOTSUPPORT")
+    camera.buf_alloc.return_value = True
+    camera.cap_start.return_value = True
+    camera.cap_snapshot.return_value = True
+    camera.cap_stop.return_value = True
+    camera.buf_release.return_value = True
+
+    adapter = FusionBtCameraAdapter()
+    adapter._initialized = True
+    adapter._device_open = True
+    adapter._dcamapi4 = dcamapi4
+    adapter._dcam_camera = camera
+    adapter._connection_info = {"model": "ORCA-Fusion BT", "camera_id": "C15440-20UP"}
+    return adapter, camera
+
+
+def _external_trigger_settings(dcamapi4):
+    ids = dcamapi4.DCAM_IDPROP
+    modes = dcamapi4.DCAMPROP
+    return {
+        ids.TRIGGERSOURCE: modes.TRIGGERSOURCE.EXTERNAL,
+        ids.TRIGGERACTIVE: modes.TRIGGERACTIVE.LEVEL,
+        ids.TRIGGER_MODE: modes.TRIGGER_MODE.NORMAL,
+        ids.TRIGGERPOLARITY: modes.TRIGGERPOLARITY.POSITIVE,
+        ids.TRIGGER_GLOBALEXPOSURE: modes.TRIGGER_GLOBALEXPOSURE.GLOBALRESET,
+    }
 
 
 class FusionBtCameraAdapterTests(unittest.TestCase):
@@ -305,20 +357,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
 
         adapter = FusionBtCameraAdapter()
         adapter._initialized = True
-        adapter._dcamapi4 = type(
-            "FakeDcamapi4",
-            (),
-            {
-                "DCAMPROP": type(
-                    "Props",
-                    (),
-                    {
-                        "TRIGGERSOURCE": type("TriggerSource", (), {"EXTERNAL": 1}),
-                        "TRIGGERACTIVE": type("TriggerActive", (), {"LEVEL": 2}),
-                    },
-                )
-            },
-        )()
+        adapter._dcamapi4 = _fake_dcamapi4()
         adapter._ensure_camera_open = mock.Mock()
         adapter._configure_camera = mock.Mock(side_effect=RuntimeError("INVALIDPARAM"))
         adapter._close_camera = mock.Mock()
@@ -327,6 +366,135 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
             adapter.apply_config(CameraConfig())
 
         adapter._close_camera.assert_called_once()
+
+    def test_external_trigger_verifies_global_reset_and_trigger_settings_before_timing(self):
+        from sim_control.models import CameraConfig
+
+        adapter, camera = _opened_fusion_camera()
+        ids = adapter._dcamapi4.DCAM_IDPROP
+        settings = _external_trigger_settings(adapter._dcamapi4)
+
+        adapter.apply_config(CameraConfig())
+
+        calls = camera.mock_calls
+        first_timing_query = min(
+            calls.index(mock.call.prop_getvalue(prop_id))
+            for prop_id in (
+                ids.TIMING_READOUTTIME,
+                ids.TIMING_CYCLICTRIGGERPERIOD,
+                ids.TIMING_MINTRIGGERBLANKING,
+            )
+        )
+        trigger_write_indices = {}
+        for prop_id, value in settings.items():
+            write = mock.call.prop_setgetvalue(prop_id, value)
+            self.assertIn(write, calls[:first_timing_query])
+            trigger_write_indices[prop_id] = calls.index(write)
+        self.assertLess(trigger_write_indices[ids.TRIGGERSOURCE], trigger_write_indices[ids.TRIGGERACTIVE])
+        last_trigger_write = max(trigger_write_indices.values())
+        self.assertEqual(last_trigger_write, trigger_write_indices[ids.TRIGGER_GLOBALEXPOSURE])
+        for prop_id in settings:
+            self.assertIn(
+                mock.call.prop_getvalue(prop_id),
+                calls[last_trigger_write + 1 : first_timing_query],
+            )
+
+    def _assert_external_trigger_failure_closes_camera(self, adapter, camera):
+        from sim_control.errors import HardwareError
+        from sim_control.models import CameraConfig
+
+        ids = adapter._dcamapi4.DCAM_IDPROP
+        with self.assertRaises(HardwareError):
+            adapter.apply_config(CameraConfig())
+
+        camera.dev_close.assert_called_once_with()
+        self.assertFalse(adapter.is_connected())
+        for prop_id in (
+            ids.TIMING_READOUTTIME,
+            ids.TIMING_CYCLICTRIGGERPERIOD,
+            ids.TIMING_MINTRIGGERBLANKING,
+        ):
+            self.assertNotIn(mock.call(prop_id), camera.prop_getvalue.call_args_list)
+
+    def test_external_trigger_rejects_missing_global_exposure_sdk_constants(self):
+        for missing_constant in ("TRIGGER_GLOBALEXPOSURE", "GLOBALRESET"):
+            with self.subTest(missing_constant=missing_constant):
+                adapter, camera = _opened_fusion_camera()
+                sdk = adapter._dcamapi4
+                if missing_constant == "TRIGGER_GLOBALEXPOSURE":
+                    del sdk.DCAM_IDPROP.TRIGGER_GLOBALEXPOSURE
+                else:
+                    del sdk.DCAMPROP.TRIGGER_GLOBALEXPOSURE.GLOBALRESET
+                self._assert_external_trigger_failure_closes_camera(adapter, camera)
+
+    def test_external_trigger_rejects_global_exposure_property_access_failure(self):
+        for operation in ("prop_setgetvalue", "prop_getvalue"):
+            with self.subTest(operation=operation):
+                adapter, camera = _opened_fusion_camera()
+                prop_id = adapter._dcamapi4.DCAM_IDPROP.TRIGGER_GLOBALEXPOSURE
+                sdk_method = getattr(camera, operation)
+                original = sdk_method.side_effect
+                sdk_method.side_effect = (
+                    lambda requested, *args: False if requested == prop_id else original(requested, *args)
+                )
+                self._assert_external_trigger_failure_closes_camera(adapter, camera)
+
+    def test_external_trigger_rejects_mismatched_trigger_readback(self):
+        for prop_name in (
+            "TRIGGERSOURCE",
+            "TRIGGERACTIVE",
+            "TRIGGER_MODE",
+            "TRIGGERPOLARITY",
+            "TRIGGER_GLOBALEXPOSURE",
+        ):
+            with self.subTest(prop_name=prop_name):
+                adapter, camera = _opened_fusion_camera()
+                prop_id = getattr(adapter._dcamapi4.DCAM_IDPROP, prop_name)
+                read_property = camera.prop_getvalue.side_effect
+                camera.prop_getvalue.side_effect = (
+                    lambda requested: 99.0 if requested == prop_id else read_property(requested)
+                )
+                self._assert_external_trigger_failure_closes_camera(adapter, camera)
+
+    def test_external_trigger_reapplies_global_reset_after_internal_capture(self):
+        from sim_control.models import CameraConfig
+
+        for internal_capture in ("preview", "single frame"):
+            with self.subTest(internal_capture=internal_capture):
+                adapter, camera = _opened_fusion_camera()
+                sdk = adapter._dcamapi4
+                ids = sdk.DCAM_IDPROP
+                modes = sdk.DCAMPROP
+                config = CameraConfig(roi_width=5, roi_height=5)
+                adapter.apply_config(config)
+                camera.reset_mock()
+
+                if internal_capture == "preview":
+                    adapter.start_preview(config)
+                    adapter.stop_preview()
+                else:
+                    camera.cap_status.side_effect = (sdk.DCAMCAP_STATUS.STABLE, sdk.DCAMCAP_STATUS.READY)
+                    camera.cap_transferinfo.return_value = SimpleNamespace(nFrameCount=1)
+                    camera.buf_getframe.return_value = (
+                        SimpleNamespace(),
+                        np.zeros((config.roi_height, config.roi_width), dtype=np.uint16),
+                    )
+                    adapter.capture_single_frame(config, stop_event=threading.Event())
+
+                writes = camera.prop_setgetvalue.call_args_list
+                self.assertIn(mock.call(ids.TRIGGERSOURCE, modes.TRIGGERSOURCE.INTERNAL), writes)
+                self.assertIn(mock.call(ids.TRIGGERACTIVE, modes.TRIGGERACTIVE.EDGE), writes)
+                self.assertTrue(all(call.args[0] != ids.TRIGGER_GLOBALEXPOSURE for call in writes))
+                camera.reset_mock()
+
+                adapter.apply_config(config)
+
+                self.assertIn(
+                    mock.call(ids.TRIGGER_GLOBALEXPOSURE, modes.TRIGGER_GLOBALEXPOSURE.GLOBALRESET),
+                    camera.prop_setgetvalue.call_args_list,
+                )
+                camera.dev_close.assert_not_called()
+                self.assertIs(adapter._dcam_camera, camera)
 
     def test_read_frame_sequence_returns_frames_already_buffered_before_waiting(self):
         from sim_control.adapters import FusionBtCameraAdapter
@@ -550,7 +718,8 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                     return float(int(value))
                 if prop_id == 505:
                     return 2
-                return float(value)
+                self.values[prop_id] = float(value)
+                return self.values[prop_id]
 
             def prop_getvalue(self, prop_id):
                 self.get_calls.append(prop_id)
@@ -585,6 +754,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                         "TRIGGERACTIVE": 102,
                         "TRIGGER_MODE": 103,
                         "TRIGGERPOLARITY": 104,
+                        "TRIGGER_GLOBALEXPOSURE": 105,
                         "READOUTSPEED": 401,
                         "BITSPERCHANNEL": 504,
                         "IMAGE_PIXELTYPE": 505,
@@ -607,6 +777,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                         "TRIGGERACTIVE": type("TriggerActive", (), {"LEVEL": 3, "EDGE": 4}),
                         "TRIGGER_MODE": type("TriggerMode", (), {"NORMAL": 5}),
                         "TRIGGERPOLARITY": type("TriggerPolarity", (), {"POSITIVE": 6}),
+                        "TRIGGER_GLOBALEXPOSURE": SimpleNamespace(GLOBALRESET=7),
                         "MODE": type("Mode", (), {"OFF": 0, "ON": 1}),
                         "READOUTSPEED": type("ReadoutSpeed", (), {"FASTEST": 0x7FFFFFFF}),
                         "BITSPERCHANNEL": type(
@@ -688,7 +859,8 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                     return float(int(value))
                 if prop_id == 505:
                     return 2
-                return float(value)
+                self.values[prop_id] = float(value)
+                return self.values[prop_id]
 
             def prop_getvalue(self, prop_id):
                 if prop_id == 501:
@@ -720,6 +892,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                         "TRIGGERACTIVE": 102,
                         "TRIGGER_MODE": 103,
                         "TRIGGERPOLARITY": 104,
+                        "TRIGGER_GLOBALEXPOSURE": 105,
                         "READOUTSPEED": 401,
                         "BITSPERCHANNEL": 504,
                         "IMAGE_PIXELTYPE": 505,
@@ -742,6 +915,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                         "TRIGGERACTIVE": type("TriggerActive", (), {"LEVEL": 3}),
                         "TRIGGER_MODE": type("TriggerMode", (), {"NORMAL": 5}),
                         "TRIGGERPOLARITY": type("TriggerPolarity", (), {"POSITIVE": 6}),
+                        "TRIGGER_GLOBALEXPOSURE": SimpleNamespace(GLOBALRESET=7),
                         "MODE": type("Mode", (), {"OFF": 0, "ON": 1}),
                         "READOUTSPEED": type("ReadoutSpeed", (), {"FASTEST": 0x7FFFFFFF}),
                         "BITSPERCHANNEL": type("BitsPerChannel", (), {"_12": 12, "_16": 16}),
@@ -788,7 +962,8 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                     return float(int(value))
                 if prop_id == 505:
                     return 2
-                return float(value)
+                self.values[prop_id] = float(value)
+                return self.values[prop_id]
 
             def prop_getvalue(self, prop_id):
                 return self.values[prop_id]
@@ -820,6 +995,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                         "TRIGGERACTIVE": 102,
                         "TRIGGER_MODE": 103,
                         "TRIGGERPOLARITY": 104,
+                        "TRIGGER_GLOBALEXPOSURE": 105,
                         "READOUTSPEED": 401,
                         "BITSPERCHANNEL": 504,
                         "IMAGE_PIXELTYPE": 505,
@@ -842,6 +1018,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                         "TRIGGERACTIVE": type("TriggerActive", (), {"LEVEL": 3, "EDGE": 4}),
                         "TRIGGER_MODE": type("TriggerMode", (), {"NORMAL": 5}),
                         "TRIGGERPOLARITY": type("TriggerPolarity", (), {"POSITIVE": 6}),
+                        "TRIGGER_GLOBALEXPOSURE": SimpleNamespace(GLOBALRESET=7),
                         "MODE": type("Mode", (), {"OFF": 0, "ON": 1}),
                         "READOUTSPEED": type("ReadoutSpeed", (), {"FASTEST": 0x7FFFFFFF}),
                         "BITSPERCHANNEL": type(
@@ -923,7 +1100,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
             def lasterr(self):
                 return type("Err", (), {"name": "INVALIDPARAM"})()
 
-        dcamapi4 = _fake_dcamapi4_for_roi_tests()
+        dcamapi4 = _fake_dcamapi4()
         adapter = FusionBtCameraAdapter()
         adapter._initialized = True
         adapter._dcamapi4 = dcamapi4
@@ -994,7 +1171,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
             def lasterr(self):
                 return type("Err", (), {"name": "none"})()
 
-        dcamapi4 = _fake_dcamapi4_for_roi_tests()
+        dcamapi4 = _fake_dcamapi4()
         adapter = FusionBtCameraAdapter()
         adapter._initialized = True
         adapter._dcamapi4 = dcamapi4
@@ -1060,7 +1237,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
             def lasterr(self):
                 return type("Err", (), {"name": "none"})()
 
-        dcamapi4 = _fake_dcamapi4_for_roi_tests()
+        dcamapi4 = _fake_dcamapi4()
         adapter = FusionBtCameraAdapter()
         adapter._initialized = True
         adapter._dcamapi4 = dcamapi4

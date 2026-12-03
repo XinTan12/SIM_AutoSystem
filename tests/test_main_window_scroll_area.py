@@ -1,23 +1,4 @@
-"""历史 CellSorting 主界面滚动容器测试。
-
-作用：
-    确认 ``control_wangbo/main.py`` 中的 ``setup_scrollable_cellsorting_ui`` helper
-    满足以下不变量：
-        - 把固定尺寸的旧 Ui 放进 ``QScrollArea``。
-        - 保留主界面内容最小尺寸 ``1815×1020`` 像素。
-        - 当 host 窗口比内容小时，``QScrollArea`` 出现水平/垂直滚动条。
-
-协作关系：
-    上游：``unittest``、``PyQt5`` 真实 QApplication。
-    下游：``control_wangbo/main.py``（仅读取 helper 函数）、``control_wangbo/CellSorting_ui.py``。
-
-维护要点：
-    - 测试导入 ``control_wangbo.main`` 时会触发它对 ``MCUTriggerThread`` / ``mvsdk`` /
-      ``FastCameraThread`` 的 import；缺失这些模块会 ImportError，因此本文件用
-      ``sys.modules.setdefault(...)`` 提前注入空 stub。
-    - 滚动条出现的判定基于 ``host.resize(900, 600)``；如果旧 UI 设计尺寸调整，需同步
-      修改这里的 host 尺寸。
-"""
+"""集成主界面的自适应布局、配置页和相机画布测试。"""
 
 import importlib
 import sys
@@ -25,7 +6,7 @@ import types
 import unittest
 from pathlib import Path
 
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
 
 from tests.test_ui_regressions import load_windows_gui_fonts
 
@@ -47,7 +28,7 @@ sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
 
 
 class MainWindowScrollAreaTests(unittest.TestCase):
-    """验证 ``setup_scrollable_cellsorting_ui`` 在小窗口下提供滚动条。"""
+    """验证宽窄窗口的布局和控件可达性。"""
 
     @classmethod
     def setUpClass(cls):
@@ -57,67 +38,164 @@ class MainWindowScrollAreaTests(unittest.TestCase):
             cls.app = QtWidgets.QApplication([])
         load_windows_gui_fonts()
 
-    def test_cellsorting_ui_wrapper_exposes_scrollbars_when_host_is_smaller(self):
-        """host 窗口 900×600 时，wrapper 必须能让用户在两个方向滚动。"""
-        # 1) 动态 import 让上面 stub 优先生效，避免 import-time 错误。
+    def test_cellsorting_ui_wrapper_reflows_instead_of_scrolling_horizontally(self):
         legacy_main = importlib.import_module("control_wangbo.main")
-        helper = getattr(legacy_main, "setup_scrollable_cellsorting_ui", None)
-        self.assertTrue(
-            callable(helper),
-            "control_wangbo.main should expose setup_scrollable_cellsorting_ui().",
-        )
-
-        # 2) 把旧 UI 类 + host 容器交给 helper；它返回 (scroll_area, content_widget)。
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
 
         host = QtWidgets.QWidget()
         ui = Ui_Single_Cell_Sorting()
-        scroll_area, content_widget = helper(host, ui)
-
-        # 3) 类型与拥有关系断言：scroll_area 必须是 QScrollArea，且持有 content_widget。
-        self.assertIsInstance(scroll_area, QtWidgets.QScrollArea)
+        self.addCleanup(host.close)
+        scroll_area, content_widget = legacy_main.setup_scrollable_cellsorting_ui(host, ui)
         self.assertIs(scroll_area.widget(), content_widget)
-        # 4) content_widget 必须保留主界面的最小尺寸约束。
-        self.assertEqual(content_widget.minimumWidth(), 1815)
-        self.assertEqual(content_widget.minimumHeight(), 1020)
+        self.assertTrue(scroll_area.widgetResizable())
+        self.assertLessEqual(host.width(), min(1440, host.screen().availableGeometry().width()))
+        self.assertLessEqual(host.height(), min(900, host.screen().availableGeometry().height()))
 
-        # 5) 把 host 调小，触发滚动条出现；``processEvents`` 让 Qt 完成 layout 计算。
-        host.resize(900, 600)
+        fast_camera = ui.panel_fast_camera
+        sim = ui.panel_sim
+        columns = ui.layout_main_columns
+        host.resize(1600, 900)
         host.show()
         self.app.processEvents()
+        self.assertEqual(columns.direction(), QtWidgets.QBoxLayout.LeftToRight)
+        self.assertEqual((columns.stretch(0), columns.stretch(1)), (3, 2))
+        self.assertLess(fast_camera.geometry().right(), sim.geometry().left())
+        self.assertEqual(scroll_area.viewport().width(), content_widget.width())
 
-        # 6) 横纵滚动条的 maximum > 0 表示真的有可滚动距离。
-        self.assertGreater(scroll_area.horizontalScrollBar().maximum(), 0)
+        host.resize(900, 600)
+        self.app.processEvents()
+        self.assertEqual(columns.direction(), QtWidgets.QBoxLayout.TopToBottom)
+        self.assertLess(fast_camera.geometry().bottom(), sim.geometry().top())
+        self.assertEqual(scroll_area.viewport().width(), content_widget.width())
+        self.assertEqual(scroll_area.horizontalScrollBar().maximum(), 0)
         self.assertGreater(scroll_area.verticalScrollBar().maximum(), 0)
 
-        # 7) 清理：关闭 host 防止后续测试看到遗留窗口。
-        host.close()
+        host.resize(1280, 720)
+        self.app.processEvents()
+        self.assertEqual(columns.direction(), QtWidgets.QBoxLayout.LeftToRight)
+        self.assertEqual(scroll_area.horizontalScrollBar().maximum(), 0)
+        self.assertIs(columns.itemAt(0).widget(), fast_camera)
+        self.assertIs(columns.itemAt(1).widget(), sim)
 
-    def test_save_path_height_budget_keeps_zscan_intact_and_bottom_panel_scrollable(self):
+    def test_sim_configuration_tabs_are_clickable_in_small_window_and_keep_input(self):
         legacy_main = importlib.import_module("control_wangbo.main")
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
 
         host = QtWidgets.QWidget()
         ui = Ui_Single_Cell_Sorting()
-        scroll_area, content = legacy_main.setup_scrollable_cellsorting_ui(host, ui)
+        scroll_area, _ = legacy_main.setup_scrollable_cellsorting_ui(host, ui)
         try:
-            self.assertEqual(content.minimumHeight(), 1020)
-            self.assertEqual(ui.layoutWidget_simConfiguration.height(), 930)
-            self.assertEqual(ui.grp_simConfiguration.height(), 950)
+            tabs = ui.tabWidget_simConfiguration
+            self.assertTrue(ui.panel_sim.isAncestorOf(ui.grp_simConfiguration))
+            self.assertTrue(ui.panel_sim.isAncestorOf(ui.grp_simSummary))
+            self.assertEqual(ui.verticalLayout_simConfiguration.count(), 1)
+            self.assertIs(ui.verticalLayout_simConfiguration.itemAt(0).widget(), tabs)
+            pages = (
+                ("Save Path", ui.tab_sim_savePath, ui.grp_savePath),
+                ("SLM", ui.tab_sim_slm, ui.grp_hardvareConnection_SLM),
+                ("Z-Scan", ui.tab_sim_zscan, ui.grp_zscan),
+                ("DAQ", ui.tab_sim_daq, ui.grp_daq),
+                ("Recon", ui.tab_sim_recon, ui.grp_recon),
+            )
+            self.assertEqual(tabs.count(), len(pages))
+            self.assertIs(tabs.currentWidget(), ui.tab_sim_savePath)
+            self.assertEqual(tabs.tabToolTip(1), "Hardvare Connection (SLM)")
+            self.assertTrue(tabs.usesScrollButtons())
             host.resize(900, 600)
             host.show()
             self.app.processEvents()
-            scroll_area.verticalScrollBar().setValue(scroll_area.verticalScrollBar().maximum())
-            scroll_area.horizontalScrollBar().setValue(scroll_area.horizontalScrollBar().maximum())
+            scroll_area.ensureWidgetVisible(tabs.tabBar(), 0, 0)
             self.app.processEvents()
-            zscan_container = ui.cmb_main_zscan_direction.parentWidget()
-            self.assertEqual(zscan_container.geometry(), QtCore.QRect(0, 20, 312, 121))
-            self.assertLessEqual(zscan_container.geometry().bottom(), ui.grp_zscan.height() - 1)
-            recon_bottom = ui.grp_recon.mapTo(scroll_area.viewport(), ui.grp_recon.rect().bottomLeft())
-            self.assertTrue(scroll_area.viewport().rect().contains(recon_bottom))
-            self.assertLessEqual(ui.grp_recon.mapTo(content, ui.grp_recon.rect().bottomLeft()).y(), content.height() - 1)
+
+            suffix = ui.edit_main_savePath_prefix
+            suffix.clear()
+            QtTest.QTest.keyClicks(suffix, "sample-42")
+
+            tab_bar = tabs.tabBar()
+            viewport = scroll_area.viewport()
+
+            def click_tab(index, scroll_arrow):
+                scroll_area.ensureWidgetVisible(tab_bar, 0, 0)
+                for _ in range(tabs.count()):
+                    point = tab_bar.tabRect(index).center()
+                    # QTest 会直接向指定控件发送事件，先确认点击位置没有被滚动按钮覆盖。
+                    if tab_bar.rect().contains(point) and tab_bar.childAt(point) is None:
+                        self.assertTrue(viewport.rect().contains(tab_bar.mapTo(viewport, point)))
+                        QtTest.QTest.mouseClick(tab_bar, QtCore.Qt.LeftButton, pos=point)
+                        self.app.processEvents()
+                        return
+                    scroll_button = next(
+                        (
+                            button for button in tab_bar.findChildren(QtWidgets.QToolButton)
+                            if button.isVisible() and button.arrowType() == scroll_arrow
+                        ),
+                        None,
+                    )
+                    self.assertIsNotNone(scroll_button)
+                    self.assertTrue(scroll_button.isEnabled())
+                    QtTest.QTest.mouseClick(scroll_button, QtCore.Qt.LeftButton)
+                    self.app.processEvents()
+                self.fail(f"Could not reach the {tabs.tabText(index)} tab")
+
+            for index, (title, page, panel) in enumerate(pages):
+                with self.subTest(tab=title):
+                    self.assertEqual(tabs.tabText(index), title)
+                    self.assertIs(tabs.widget(index), page)
+                    self.assertTrue(page.isAncestorOf(panel))
+                    click_tab(index, QtCore.Qt.RightArrow)
+                    self.assertIs(tabs.currentWidget(), page)
+                    self.assertEqual(
+                        [candidate.isVisible() for _, _, candidate in pages],
+                        [candidate is panel for _, _, candidate in pages],
+                    )
+                    if page is not ui.tab_sim_daq:
+                        self.assertTrue(page.rect().contains(panel.geometry()))
+
+            host.resize(1600, 900)
+            self.app.processEvents()
+            self.assertIs(tabs.currentWidget(), ui.tab_sim_recon)
+            click_tab(0, QtCore.Qt.LeftArrow)
+            self.assertTrue(suffix.isVisible())
+            self.assertEqual(suffix.text(), "sample-42")
         finally:
             host.close()
+
+    def test_preview_pixmap_stays_complete_when_window_changes_shape(self):
+        from sim_control.aspect_fit_label import AspectFitImageLabel
+
+        view = AspectFitImageLabel()
+        self.addCleanup(view.close)
+        view.setStyleSheet("background: #131a21")
+        background = QtGui.QColor("#131a21")
+        base = QtGui.QColor("#aabbcc")
+        mark = QtGui.QColor("#d34566")
+        pixmap = QtGui.QPixmap(120, 60)
+        pixmap.fill(base)
+        painter = QtGui.QPainter(pixmap)
+        painter.fillRect(20, 10, 20, 10, mark)
+        painter.end()
+        view.setPixmap(pixmap)
+        view.show()
+
+        for width, height in ((300, 180), (140, 240), (400, 95)):
+            with self.subTest(width=width, height=height):
+                view.resize(width, height)
+                self.app.processEvents()
+                rendered = view.grab()
+                image = rendered.toImage()
+                dpr = rendered.devicePixelRatio()
+
+                def pixel(x, y):
+                    return image.pixelColor(int(x * dpr), int(y * dpr))
+
+                scale = min(width / 120, height / 60)
+                x = (width - 120 * scale) / 2
+                y = (height - 60 * scale) / 2
+                self.assertEqual(pixel(x + 3, y + 3), base)
+                self.assertEqual(pixel(x + 120 * scale - 4, y + 60 * scale - 4), base)
+                self.assertEqual(pixel(x + 30 * scale, y + 15 * scale), mark)
+                self.assertEqual(pixel(0, 0), background)
+                self.assertEqual(view.pixmap().size(), pixmap.size())
 
 
 if __name__ == "__main__":

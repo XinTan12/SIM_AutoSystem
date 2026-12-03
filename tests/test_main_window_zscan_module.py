@@ -1,8 +1,8 @@
-"""主 GUI Z-Scan 模块（位于 SLM 与 DAQ 之间；Save Path 位于 SIM Configuration 列顶）的回归测试。
+"""主 GUI Z-Scan 页的回归测试。
 
 复用 test_main_window_sim_footer 的 stub/host 模式：用一个持有真实 Ui 的 QWidget 宿主，
 把待测 MainWindow 方法以 ``legacy_main.MainWindow.<m>(host)`` 直接调用，外部依赖打桩。
-覆盖：控件存在/选项、插入顺序（Save Path<SLM<Z-Scan, index 2）、不越界、配置初值/回写往返、
+覆盖：控件存在/选项、页签位置、不越界、配置初值/回写往返、
 blockSignals 防回环、独立位置测试、保存失败、硬件互斥、取消、轮询让路。
 """
 
@@ -16,8 +16,8 @@ from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
-from PyQt5 import QtCore, QtGui, QtWidgets
-from PyQt5.QtCore import pyqtSignal
+from PyQt5 import QtWidgets
+from PyQt5.QtCore import Qt, pyqtSignal
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONTROL_ROOT = PROJECT_ROOT / "control_wangbo"
@@ -32,7 +32,7 @@ sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
 from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting  # noqa: E402
 from sim_control.config_store import CURRENT_CONFIG_VERSION  # noqa: E402
 from sim_control.models import AppConfig, ZScanConfig, Z_SCAN_EXPOSURE_PRESETS_MS  # noqa: E402
-from tests.test_ui_regressions import load_windows_gui_fonts  # noqa: E402
+from tests.test_ui_regressions import _combo_text_width, load_windows_gui_fonts  # noqa: E402
 
 legacy_main = importlib.import_module("control_wangbo.main")
 
@@ -292,110 +292,106 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             self.assertIn("No camera capture, SLM playback or laser activation", ui.btn_main_zscan_run.toolTip())
             self.assertIn("data/test_captures/z_stability_tests", ui.btn_main_zscan_run.toolTip())
 
-            # 保留 legacy Z-Scan 的紧凑几何：group 本身无 layout，四列 grid 位于固定
-            # layoutWidget 内；新增功能不得把它改成 group-owned 2×2 排布。
-            self.assertIsNone(ui.grp_zscan.layout())
-            self.assertEqual(ui.grp_zscan.maximumHeight(), 150)
+            panel_layout = ui.grp_zscan.layout()
+            self.assertIs(panel_layout, ui.verticalLayout_zscan)
+            top_row = ui.horizontalLayout_simZStatus
+            self.assertIs(panel_layout.itemAt(0).layout(), top_row)
+            self.assertIs(top_row.itemAt(0).widget(), ui.chk_main_zscan_enabled)
+            self.assertEqual(top_row.stretch(1), 1)
+            self.assertIs(top_row.itemAt(2).widget(), ui.lbl_z_position_label)
+            self.assertIs(top_row.itemAt(3).widget(), ui.lbl_z_position_value)
+
             layout_widget = ui.cmb_main_zscan_direction.parentWidget()
-            self.assertIsNotNone(layout_widget)
             self.assertIs(layout_widget.parentWidget(), ui.grp_zscan)
-            self.assertEqual(layout_widget.geometry(), QtCore.QRect(0, 20, 312, 121))
+            self.assertIs(panel_layout.itemAt(1).widget(), layout_widget)
             grid = layout_widget.layout()
             self.assertIs(grid, ui.gridLayout_zscan)
             self.assertEqual(grid.columnCount(), 4)
-            self.assertEqual(grid.horizontalSpacing(), 4)
-            self.assertEqual(
-                grid.getItemPosition(grid.indexOf(ui.chk_main_zscan_enabled)),
-                (0, 0, 1, 2),
-            )
-            self.assertEqual(
-                grid.getItemPosition(grid.indexOf(ui.chk_main_zscan_return)),
-                (0, 2, 1, 2),
-            )
-            self.assertEqual(grid.getItemPosition(grid.indexOf(ui.cmb_main_zscan_direction)), (2, 0, 1, 1))
-            self.assertEqual(grid.getItemPosition(grid.indexOf(ui.spb_main_zscan_step_nm)), (2, 1, 1, 1))
-            self.assertEqual(grid.getItemPosition(grid.indexOf(ui.spb_main_zscan_num_steps)), (2, 2, 1, 1))
-            self.assertEqual(grid.getItemPosition(grid.indexOf(ui.cmb_main_zscan_exposure)), (2, 3, 1, 1))
-            run_item = grid.itemAtPosition(3, 0)
-            self.assertIsNotNone(run_item)
-            self.assertIs(run_item.layout(), ui.hbox_zscan_run)
+            self.assertEqual(grid.rowCount(), 2)
+
+            actions = ui.hbox_zscan_run
+            self.assertIs(panel_layout.itemAt(2).layout(), actions)
+            self.assertIs(actions.itemAt(0).widget(), ui.chk_main_zscan_return)
+            self.assertIs(actions.itemAt(1).widget(), ui.chk_main_zscan_capture)
+            self.assertEqual(actions.stretch(2), 1)
+            self.assertIs(actions.itemAt(3).widget(), ui.btn_main_zscan_run)
+            self.assertGreaterEqual(ui.btn_main_zscan_run.minimumWidth(), 88)
+            self.assertIs(panel_layout.itemAt(3).widget(), ui.lbl_main_zscan_status)
+            self.assertTrue(ui.lbl_main_zscan_status.wordWrap())
+
+            ui.tabWidget_simConfiguration.setCurrentWidget(ui.tab_sim_zscan)
             host.show()
             self.app.processEvents()
-            self.assertEqual(ui.lbl_main_zscan_status.geometry(), QtCore.QRect(80, 1, 225, 19))
-            self.assertTrue(ui.grp_zscan.rect().contains(ui.lbl_main_zscan_status.geometry()))
-            self.assertFalse(ui.lbl_main_zscan_status.geometry().intersects(grid.parentWidget().geometry()))
+            for label in (ui.lbl_z_position_label, ui.lbl_z_position_value):
+                self.assertTrue(ui.grp_zscan.rect().contains(label.geometry()))
+                self.assertLess(label.geometry().bottom(), layout_widget.geometry().top())
+            self.assertLess(ui.chk_main_zscan_enabled.geometry().right(), ui.lbl_z_position_label.x())
+            self.assertLess(ui.lbl_z_position_label.geometry().right(), ui.lbl_z_position_value.x())
+            self.assertEqual(ui.lbl_z_position_label.text(), "Z:")
+            self.assertEqual(ui.lbl_z_position_value.text(), "-- um")
 
-            # 每个参数控件正上方一格 (row-1, 同列) 应是其文字标签（label-on-top）。
-            for control, expected_text in (
+            fields = (
                 (ui.cmb_main_zscan_direction, "Direction"),
                 (ui.spb_main_zscan_step_nm, "Step (nm)"),
                 (ui.spb_main_zscan_num_steps, "Layers"),
                 (ui.cmb_main_zscan_exposure, "Exposure (ms)"),
-            ):
-                row, col, _, _ = grid.getItemPosition(grid.indexOf(control))
-                item_above = grid.itemAtPosition(row - 1, col)
-                self.assertIsNotNone(item_above)
-                label_above = item_above.widget()
+            )
+            for col, (control, expected_text) in enumerate(fields):
+                self.assertIs(grid.itemAtPosition(1, col).widget(), control)
+                label_above = grid.itemAtPosition(0, col).widget()
                 self.assertIsInstance(label_above, QtWidgets.QLabel)
                 self.assertEqual(label_above.text(), expected_text)
-                self.assertEqual(label_above.font().pointSize(), 10)
+                self.assertTrue(label_above.alignment() & Qt.AlignLeft)
+                self.assertGreaterEqual(
+                    label_above.contentsRect().width(),
+                    label_above.fontMetrics().horizontalAdvance(expected_text),
+                )
 
-            # 仅 Direction 扩宽以容纳 Center(Down)，其余三列仍保持既有宽度。
-            self.assertEqual(ui.cmb_main_zscan_direction.minimumWidth(), 120)
-            self.assertEqual(ui.cmb_main_zscan_direction.maximumWidth(), 120)
-            self.assertEqual(ui.spb_main_zscan_step_nm.maximumWidth(), 50)
-            self.assertEqual(ui.spb_main_zscan_num_steps.maximumWidth(), 50)
-            self.assertEqual(ui.cmb_main_zscan_exposure.maximumWidth(), 60)
-            self.assertEqual(ui.btn_main_zscan_run.maximumWidth(), 100)
-            self.assertEqual(ui.btn_main_zscan_run.font().pointSize(), 10)
             self.assertEqual(ui.spb_main_zscan_num_steps.minimum(), 2)
             self.assertEqual(ui.spb_main_zscan_num_steps.maximum(), 1001)
-            # Select Focus Plane 与 Test Z-Scan 仍位于底部同一行。
-            self.assertEqual(ui.chk_main_zscan_capture.maximumWidth(), 165)
-            # 控件字体 12pt（与 SIM Camera Settings 数值控件一致）
-            self.assertEqual(ui.cmb_main_zscan_direction.font().pointSize(), 12)
-            self.assertEqual(ui.spb_main_zscan_step_nm.font().pointSize(), 12)
+            self.assertLess(ui.chk_main_zscan_return.geometry().right(), ui.chk_main_zscan_capture.x())
+            self.assertLess(ui.chk_main_zscan_capture.geometry().right(), ui.btn_main_zscan_run.x())
+            self.assertLess(ui.btn_main_zscan_run.geometry().bottom(), ui.lbl_main_zscan_status.y())
         finally:
             host.close()
 
-    def test_module_order_save_path_first_then_slm_zscan(self):
+    def test_zscan_module_is_in_the_third_tab(self):
         host = _ZScanHost()
         try:
             host.setup_sim_zscan_module()
-            layout = host.ui.verticalLayout_simConfiguration
-            idx_slm = layout.indexOf(host.ui.grp_hardvareConnection_SLM)
-            idx_zscan = layout.indexOf(host.ui.grp_zscan)
-            idx_save_path = layout.indexOf(host.ui.grp_savePath)
-            self.assertFalse(hasattr(host.ui, "grp_simRuntime"))
-            # Save Path replaces the old runtime panel at index 0; then SLM -> Z-Scan -> DAQ -> Recon.
-            self.assertEqual(idx_save_path, 0)
-            self.assertEqual(idx_zscan, 2)
-            self.assertLess(idx_save_path, idx_slm)
-            self.assertLess(idx_slm, idx_zscan)
+            ui = host.ui
+            self.assertIs(ui.grp_zscan.parentWidget(), ui.tab_sim_zscan)
+            self.assertIs(ui.tabWidget_simConfiguration.widget(2), ui.tab_sim_zscan)
         finally:
             host.close()
 
     def test_module_idempotent(self):
         host = _ZScanHost()
         try:
+            host.on_main_zscan_run_clicked = mock.Mock()
             host.setup_sim_zscan_module()
             first = host.ui.grp_zscan
             host.setup_sim_zscan_module()  # 二次调用应直接返回，不重建
             self.assertIs(host.ui.grp_zscan, first)
+            host.ui.btn_main_zscan_run.click()
+            host.on_main_zscan_run_clicked.assert_called_once_with()
         finally:
             host.close()
 
-    def test_module_preserves_legacy_fixed_width_within_panel(self):
+    def test_zscan_four_column_grid_expands_within_the_panel(self):
         host = _ZScanHost()
         try:
             host.setup_sim_zscan_module()
-            panel_w = host.ui.layoutWidget_simConfiguration.width()
-            self.assertGreaterEqual(panel_w, 280)
+            host.ui.tabWidget_simConfiguration.setCurrentWidget(host.ui.tab_sim_zscan)
+            host.show()
+            self.app.processEvents()
             layout_widget = host.ui.cmb_main_zscan_direction.parentWidget()
-            self.assertIsNotNone(layout_widget)
             self.assertIs(layout_widget.parentWidget(), host.ui.grp_zscan)
-            self.assertEqual(layout_widget.width(), 312)
-            self.assertLessEqual(layout_widget.width(), panel_w)
+            original_width = layout_widget.width()
+            host.resize(host.width() + 160, host.height())
+            self.app.processEvents()
+            self.assertGreater(layout_widget.width(), original_width)
+            self.assertTrue(host.ui.grp_zscan.rect().contains(layout_widget.geometry()))
         finally:
             host.close()
 
@@ -587,31 +583,32 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         finally:
             host.close()
 
-    def test_center_direction_tooltip_and_control_text_fit_legacy_four_column_grid(self):
+    def test_center_direction_tooltip_and_control_text_fit_four_column_grid(self):
         host = _ZScanHost()
         try:
             host.setup_sim_zscan_module()
+            host.ui.tabWidget_simConfiguration.setCurrentWidget(host.ui.tab_sim_zscan)
             host.show()
             self.app.processEvents()
             combo = host.ui.cmb_main_zscan_direction
             for token in ("Center(Up)", "Center(Down)", "2N+1", "z0-N", "z0+N"):
                 self.assertIn(token, combo.toolTip())
-            self.assertEqual(QtGui.QFontInfo(combo.font()).family(), "Times New Roman")
-            self.assertEqual(combo.width(), 120)
-            option = QtWidgets.QStyleOptionComboBox()
-            combo.initStyleOption(option)
-            text_rect = combo.style().subControlRect(
-                QtWidgets.QStyle.CC_ComboBox, option, QtWidgets.QStyle.SC_ComboBoxEditField, combo,
+            self.assertGreaterEqual(
+                _combo_text_width(combo), combo.fontMetrics().horizontalAdvance("Center(Down)"),
             )
-            self.assertGreaterEqual(text_rect.width(), combo.fontMetrics().horizontalAdvance("Center(Down)"))
             controls = (combo, host.ui.spb_main_zscan_step_nm,
                         host.ui.spb_main_zscan_num_steps, host.ui.cmb_main_zscan_exposure)
             for left, right in zip(controls, controls[1:]):
                 self.assertFalse(left.geometry().intersects(right.geometry()))
             container = combo.parentWidget()
-            self.assertLessEqual(container.geometry().bottom(), host.ui.grp_zscan.height() - 1)
-            for control in (*controls, host.ui.chk_main_zscan_capture, host.ui.btn_main_zscan_run):
+            panel = host.ui.grp_zscan
+            self.assertTrue(panel.rect().contains(container.geometry()))
+            for control in controls:
                 self.assertTrue(container.rect().contains(control.geometry()), control.objectName())
+            for control in (
+                host.ui.chk_main_zscan_return, host.ui.chk_main_zscan_capture, host.ui.btn_main_zscan_run,
+            ):
+                self.assertTrue(panel.rect().contains(control.geometry()), control.objectName())
         finally:
             host.close()
 
@@ -1064,14 +1061,24 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         host = _ZScanHost()
         try:
             host.setup_sim_zscan_module()
+            host.ui.tabWidget_simConfiguration.setCurrentWidget(host.ui.tab_sim_zscan)
+            host.show()
+            self.app.processEvents()
             host._on_zscan_status("z_scan_return_failed", {"error": "stage timeout"})
 
-            host._on_zscan_move_error("camera failed")
+            host._on_zscan_move_error(
+                "camera failed while transferring the frame after waiting for the acquisition worker. "
+                "The scan stopped before it could save the remaining image planes."
+            )
+            self.app.processEvents()
 
-            status = host.ui.lbl_main_zscan_status.text()
-            self.assertIn("camera failed", status)
-            self.assertIn("Return failed", status)
-            self.assertIn("stage timeout", status)
+            status = host.ui.lbl_main_zscan_status
+            self.assertIn("camera failed", status.text())
+            self.assertIn("Return failed", status.text())
+            self.assertIn("stage timeout", status.text())
+            required_height = status.heightForWidth(status.width())
+            self.assertGreater(required_height, status.fontMetrics().height())
+            self.assertGreaterEqual(status.height(), required_height)
         finally:
             host.close()
 

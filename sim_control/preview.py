@@ -18,7 +18,7 @@
     - ``latest-frame-wins``：发布端总是覆盖旧帧；消费端取一次后清空槽位。
     - ``_snapshot_lock``：保护 ``_latest_snapshot`` 和 ``_frame_sequence`` 的
       ``threading.Lock``。读写都在锁内完成，避免 GUI 取走"半构造"的快照。
-    - ``preview_started`` / ``preview_stopped`` 状态信号：GUI 据此切换按钮可用状态。
+    - ``preview_started`` 在首次发布有效帧后发出，``preview_stopped`` 在预览退出后发出。
 
 维护要点：
     - **不要**把 ``_latest_snapshot`` 改成 ``queue.Queue``：那是 FIFO 模型，会
@@ -223,6 +223,7 @@ class SimPreviewWorker(QObject):
             - 调用 ``camera.start_preview(config)`` 开启硬件预览。
             - 持续读帧并 ``publish_preview_frame`` 直到 ``_stop_requested`` 置位或
               相机自身关闭预览。
+            - 第一次发布有效帧后广播 ``preview_started``，供找样品照明确认相机已出帧。
             - 退出时（无论成功或异常）都调用 ``stop_preview()`` 并广播
               ``preview_stopped``。
         """
@@ -237,6 +238,7 @@ class SimPreviewWorker(QObject):
         frame_counter = 0
         last_fps_at = time.perf_counter()
         fps = 0
+        started = False
         try:
             # 3) 启动相机预览前先检查取消信号，避免"未启动就被请求停止"的并发竞争。
             if self._stop_requested.is_set():
@@ -244,12 +246,7 @@ class SimPreviewWorker(QObject):
             self._camera.start_preview(self._config)
             if self._stop_requested.is_set():
                 return
-            # 4) 广播"预览已启动"，GUI 据此切换按钮可用状态。
-            self.signal_status_changed.emit(
-                "preview_started",
-                {"camera_config": self._config.__dict__, "generation": generation},
-            )
-            # 5) 主循环：持续读帧；HardwareError 在 preview 正常停止时被吞掉。
+            # 主循环：持续读帧；HardwareError 在 preview 正常停止时被吞掉。
             while not self._stop_requested.is_set():
                 self._take_single_capture(self._config)
                 if self._stop_requested.is_set():
@@ -262,10 +259,17 @@ class SimPreviewWorker(QObject):
                     if self._stop_requested.is_set() or not self._camera.preview_active:
                         break
                     raise
-                # 6) 拿到帧后再次检查取消信号，避免把停止后的帧发到 GUI。
+                # 拿到帧后再次检查取消信号，避免把停止后的帧发到 GUI。
                 if self._stop_requested.is_set():
                     break
-                # 7) FPS 估算：累计 1 秒内的帧数，再除以时长得到瞬时 FPS。
+                if (
+                    not isinstance(frame, np.ndarray)
+                    or frame.ndim != 2
+                    or not frame.size
+                    or frame.dtype != np.uint16
+                ):
+                    raise HardwareError("SIM preview requires a non-empty 2D uint16 frame.")
+                # FPS 估算：累计 1 秒内的帧数，再除以时长得到瞬时 FPS。
                 frame_counter += 1
                 now = time.perf_counter()
                 elapsed = now - last_fps_at
@@ -273,24 +277,30 @@ class SimPreviewWorker(QObject):
                     fps = int(round(frame_counter / elapsed))
                     frame_counter = 0
                     last_fps_at = now
-                # 8) 发布最新帧快照；旧帧自动被覆盖。
+                # 先发布首帧，接收启动通知的 GUI 才能从 latest-frame 缓存取到画面。
                 self.publish_preview_frame(frame, fps)
+                if not started and not self._stop_requested.is_set():
+                    started = True
+                    self.signal_status_changed.emit(
+                        "preview_started",
+                        {"camera_config": self._config.__dict__, "generation": generation},
+                    )
         except Exception as exc:
-            # 9) 任何未预料的异常都通过 ``signal_error`` 发回 GUI；带堆栈便于排查。
+            # 任何未预料的异常都通过 ``signal_error`` 发回 GUI；带堆栈便于排查。
             self.signal_error.emit(f"{exc}\n{traceback.format_exc()}")
         finally:
-            # 10) 不论成功或异常，最后都要把硬件预览关掉。
+            # 不论成功或异常，最后都要把硬件预览关掉。
             if self._camera is not None:
                 try:
                     self._camera.stop_preview()
                 except Exception:
                     pass
-            # 11) 清最新快照并广播"预览已停止"，让 GUI 进入空闲态。
+            # 清最新快照并广播"预览已停止"，让 GUI 进入空闲态。
             with self._snapshot_lock:
                 self._latest_snapshot = None
             self._take_single_capture()
             self.signal_status_changed.emit("preview_stopped", {"generation": generation})
-            # 12) 最后置位 stopped event（先 emit 后 set：保证等待方醒来时 stopped
+            # 最后置位 stopped event（先 emit 后 set：保证等待方醒来时 stopped
             #     信号已经在 Qt 队列里，不会丢广播）。
             self._stopped_event.set()
 
@@ -382,12 +392,11 @@ class SimPreviewController(QObject):
         generation = payload.get("generation") if isinstance(payload, dict) else None
         if generation is not None and int(generation) != self._generation:
             return
-        # ``preview_started`` 表示 worker 已经成功打开相机预览；切到 active=True。
-        if status == "preview_started":
-            self._active = True
-            self._stopping = False
+        # start() 已锁定本代为 active。首帧通知可能排在 stop 请求之后，不能再转发给照明互锁。
+        if status == "preview_started" and (not self._active or self._stopping or self._shutdown_requested):
+            return
         # ``preview_stopped`` 在 worker 主循环退出后才广播；此处清空两个状态。
-        elif status == "preview_stopped":
+        if status == "preview_stopped":
             self._active = False
             self._stopping = False
         # 对外转发前剥掉内部 "generation" 键，保持外部 payload 合同不变。

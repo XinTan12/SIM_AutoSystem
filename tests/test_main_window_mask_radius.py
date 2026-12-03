@@ -131,26 +131,28 @@ class MaskRadiusGuiTests(unittest.TestCase):
         self.assertEqual(controller.mask_radius_mm, 1.75)
         self.assertEqual(warning.call_count, 2)
 
-    def test_static_slm_layout_restores_two_rows_and_original_heights(self):
+    def test_slm_tab_retains_static_two_row_layout(self):
         host = self.make_host()
         self.assertFalse(hasattr(host.ui, "lbl_main_mask_radius"))
         self.assertFalse(hasattr(host.ui, "cmb_main_mask_radius"))
         grid = host.ui.gridLayout_SLMConnection
         expected = (
-            (0, 0, host.ui.cmb_SLM_device), (0, 1, host.ui.btn_SLM_connection),
-            (1, 0, host.ui.btn_SLM_refresh), (1, 1, host.ui.cmb_SLM_immediateRO),
+            (0, 0, host.ui.lbl_SLM_device),
+            (0, 1, host.ui.cmb_SLM_device),
+            (0, 2, host.ui.btn_SLM_connection),
+            (0, 3, host.ui.btn_SLM_refresh),
+            (1, 0, host.ui.lbl_SLM_pattern),
+            (1, 1, host.ui.cmb_SLM_immediateRO),
         )
         for row, column, widget in expected:
             self.assertIs(grid.itemAtPosition(row, column).widget(), widget)
         self.assertIsNone(grid.itemAtPosition(2, 0))
-        self.assertEqual(host.ui.grp_hardvareConnection_SLM.maximumHeight(), 100)
-        self.assertEqual(host.ui.layoutWidget_simConfiguration.height(), 930)
-        self.assertEqual(host.ui.grp_simConfiguration.height(), 950)
-        self.assertEqual(host.height(), 1020)
+        host.ui.tabWidget_simConfiguration.setCurrentWidget(host.ui.tab_sim_slm)
         host.show()
         self.app.processEvents()
         widgets = [widget for _, _, widget in expected]
         for index, widget in enumerate(widgets):
+            self.assertTrue(widget.isVisible(), widget.objectName())
             self.assertTrue(widget.parentWidget().rect().contains(widget.geometry()))
             for other in widgets[index + 1:]:
                 self.assertFalse(widget.geometry().intersects(other.geometry()))

@@ -7,10 +7,9 @@ import copy
 from concurrent.futures import ThreadPoolExecutor
 import html
 import sys
-from PyQt5.QtCore import QEvent, QMetaObject, QObject, QRegExp, QThread, Qt, pyqtSlot,pyqtSignal,QTimer
-from PyQt5.QtGui import QFont, QFontMetrics, QImage, QPixmap, QRegExpValidator, QTextLayout, QTextOption
+from PyQt5.QtCore import QEvent, QMetaObject, QObject, QRegExp, QSize, QThread, Qt, pyqtSlot,pyqtSignal,QTimer
+from PyQt5.QtGui import QFont, QFontMetrics, QImage, QPixmap, QRegExpValidator, QResizeEvent, QTextLayout, QTextOption
 import PyQt5.QtWidgets as qw
-import CellSorting_ui
 from PyQt5.QtSerialPort import QSerialPortInfo
 import MCUTriggerThread
 from PyQt5.QtWidgets import QApplication
@@ -38,6 +37,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
+import CellSorting_ui
 from sim_control.config_store import (
     DEFAULT_RECONSTRUCTION_OUTPUT_DIR,
     app_config_from_dict,
@@ -57,6 +57,7 @@ from sim_control.illumination_na import (
     illumination_na_from_running_order_name,
 )
 from sim_control.led_power_controller import LedPowerController
+from sim_control.live_view import SimLiveViewWindow
 from sim_control.daq_testing import TEST_CAPTURE_ROOT, DaqTestRunner, _PulseTestWorker, build_daq_test_target_items
 from sim_control.gui import (
     create_camera_adapter_for_backend,
@@ -80,7 +81,6 @@ from sim_control.models import (
 )
 from sim_control.pipeline import RawStackSaveWorker, ReconstructionWorker, _safe_filename_token
 from sim_control.preview import SimPreviewController, SingleCaptureResult
-from sim_control.preview_contrast import AutoContrastState, fast_preview_uint16_to_uint8
 from sim_control.runtime_diagnostics import RuntimeDiagnostics
 from sim_control.summary import build_sim_settings_summary
 from sim_control.z_scan_stability_test import run_z_scan_stability_test
@@ -93,7 +93,6 @@ from sim_control.sim_camera_presets import (
     SIM_CAMERA_ROI_STEP_PX,
     build_sim_camera_size_presets,
     centered_sim_camera_roi_origin,
-    fit_image_size_to_bounds,
     is_full_frame_sim_camera_size,
     labels_for_sim_camera_size_presets,
     normalize_sim_camera_roi,
@@ -147,19 +146,56 @@ def _two_line_save_preview_text(text, font, width, paint_device):
     return text[first_start:first_start + first_length].rstrip() + "\n" + second
 
 
-# 旧 CellSorting UI 是固定尺寸生成界面，这里外包一层滚动区以适配较小显示器。
+class _CellSortingScrollArea(QScrollArea):
+    """在同一组静态控件上切换双栏和单栏，通过滚动访问下方模块。"""
+
+    def __init__(self, columns: qw.QBoxLayout, parent: qw.QWidget) -> None:
+        super().__init__(parent)
+        self._columns = columns
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        self._update_column_direction()
+        super().resizeEvent(event)
+
+    def eventFilter(self, source: QObject, event: QEvent) -> bool:
+        if source is self.widget() and event.type() == QEvent.LayoutRequest:
+            self._update_column_direction()
+        return super().eventFilter(source, event)
+
+    def _update_column_direction(self) -> None:
+        content = self.widget()
+        if content is None:
+            return
+
+        columns = self._columns
+        outer_margins = content.layout().contentsMargins()
+        column_margins = columns.contentsMargins()
+        panel_width = sum(columns.itemAt(index).minimumSize().width() for index in range(2))
+        required_width = (
+            panel_width + columns.spacing()
+            + outer_margins.left() + outer_margins.right()
+            + column_margins.left() + column_margins.right()
+        )
+        # 始终预留纵向滚动条宽度，防止切换布局后滚动条显隐导致反复换栏。
+        available_width = self.maximumViewportSize().width() - self.verticalScrollBar().sizeHint().width()
+        wide = available_width >= max(1120, required_width)
+        direction = qw.QBoxLayout.LeftToRight if wide else qw.QBoxLayout.TopToBottom
+        if columns.direction() != direction:
+            columns.setDirection(direction)
+            columns.setStretch(0, 3 if wide else 0)
+            columns.setStretch(1, 2 if wide else 0)
+
+
 def setup_scrollable_cellsorting_ui(window, ui):
-    """把固定尺寸的历史 UI 包进滚动区域，保留原布局同时支持小屏幕查看。"""
+    """按工作区尺寸打开主界面，并提供随视口调整的滚动布局。"""
     content_widget = qw.QWidget()
     ui.setupUi(content_widget)
     content_size = content_widget.size()
-    content_widget.setMinimumSize(content_size)
-    content_widget.resize(content_size)
 
-    scroll_area = QScrollArea(window)
+    scroll_area = _CellSortingScrollArea(ui.layout_main_columns, window)
     scroll_area.setObjectName("cellsortingScrollArea")
     scroll_area.setFrameShape(qw.QFrame.NoFrame)
-    scroll_area.setWidgetResizable(False)
+    scroll_area.setWidgetResizable(True)
     scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
     scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
     scroll_area.setWidget(content_widget)
@@ -173,6 +209,10 @@ def setup_scrollable_cellsorting_ui(window, ui):
     window.setWindowTitle(content_widget.windowTitle())
     window.setCursor(content_widget.cursor())
     window.setMouseTracking(content_widget.hasMouseTracking())
+    screen = window.screen()
+    if screen is not None:
+        available = screen.availableGeometry().size() - QSize(24, 48)
+        content_size = content_size.boundedTo(available.expandedTo(QSize(1, 1)))
     window.resize(content_size)
     QMetaObject.connectSlotsByName(window)
 
@@ -337,48 +377,6 @@ def sim_bit_depth_from_label(label, default=SIM_BIT_DEPTH_DEFAULT):
     return int(digits)
 
 
-# 曝光时间 spinbox 使用非线性步进，方便在 1/10/50ms 等常用桶之间快速切换。
-class SnappingExposureSpinBox(qw.QSpinBox):
-    """SIM exposure control with bucketed stepping in milliseconds."""
-
-    def stepBy(self, steps):
-        if steps == 0:
-            return
-        current = int(self.value())
-        if steps > 0:
-            target = self._step_up(current, steps)
-        else:
-            target = self._step_down(current, -steps)
-        target = max(self.minimum(), min(self.maximum(), target))
-        self.setValue(target)
-
-    def _next_up(self, value):
-        if value < 10:
-            return value + 1
-        if value < 50:
-            return value + 10 if value % 10 == 0 else ((value // 10) + 1) * 10
-        return value + 50 if value % 50 == 0 else ((value // 50) + 1) * 50
-
-    def _next_down(self, value):
-        if value <= 10:
-            return value - 1
-        if value <= 50:
-            return value - 10 if value % 10 == 0 else (value // 10) * 10
-        return value - 50 if value % 50 == 0 else (value // 50) * 50
-
-    def _step_up(self, current, count):
-        value = current
-        for _ in range(count):
-            value = self._next_up(value)
-        return value
-
-    def _step_down(self, current, count):
-        value = current
-        for _ in range(count):
-            value = self._next_down(value)
-        return value
-
-
 class _ConnectWorker(QObject):
     """One-shot hardware-connect worker; runs ``fn()`` in a QThread and reports back.
 
@@ -478,15 +476,27 @@ class MainWindow(qw.QWidget):
         # 初始化UI
         self.ui = CellSorting_ui.Ui_Single_Cell_Sorting()
         setup_scrollable_cellsorting_ui(self, self.ui)
-        self.ui.lb_sCMOS_cameraView.installEventFilter(self)
         self.sim_app_config = load_app_config()
         self.sim_camera_adapter = None
         self.sim_acquisition_controller = None
         self.sim_preview_controller = None
+        self.sim_preview_window = SimLiveViewWindow(self)
+        self.sim_preview_window.close_requested.connect(self._on_sim_live_view_closed)
+        live_ui = self.sim_preview_window.ui
+        # Startup, Save/Load and acquisition also need these controls while Live is hidden.
+        self.ui.spb_sCMOS_ROI_X = live_ui.spb_sCMOS_ROI_X
+        self.ui.spb_sCMOS_ROI_Y = live_ui.spb_sCMOS_ROI_Y
+        self.ui.spb_sCMOS_exposureTime = live_ui.spb_sCMOS_exposureTime
+        self.ui.cmb_sCMOS_imageSize = live_ui.cmb_sCMOS_imageSize
+        self.ui.cmb_sCMOS_bitDepth = live_ui.cmb_sCMOS_bitDepth
+        self.ui.cmb_sCMOS_laser = live_ui.cmb_sCMOS_laser
+        self._sim_preview_request_generation = 0
+        self._sim_live_stop_pending = False
         self.sim_runtime_backend_signature = None
         self.sim_preview_backend_signature = None
         self.sim_runtime_timing_snapshot = {}
         self.sim_camera_connected = False
+        self._sim_camera_disconnecting = False
         self.sim_available_cameras = []
         self.sim_slm_connected = False
         self.sim_available_slms = []
@@ -541,15 +551,12 @@ class MainWindow(qw.QWidget):
         self._sim_hardware_command_bridge = None
         self.sim_save_next_number = 1
         self._sim_raw_pending_save_specs = {}
-        self.sim_last_preview_frame = None
         self.sim_last_preview_sequence = -1
-        self.sim_auto_contrast_state = AutoContrastState()
         self.sim_zscan_timing_records_cache = None
         self.sim_zscan_timing_history_signature = None
         self.sim_camera_sensor_size = DEFAULT_SIM_CAMERA_SIZE
         self.sim_camera_size_presets = SIM_CAMERA_SIZE_PRESETS
         self.sim_camera_roi_step_px = SIM_CAMERA_ROI_STEP_PX
-        self.ui.chb_sCMOS_autoContrast.toggled.connect(lambda _checked: self.sim_auto_contrast_state.reset())
         self.sim_preview_restart_timer = QTimer(self)
         self.sim_preview_restart_timer.setSingleShot(True)
         self.sim_preview_restart_timer.timeout.connect(self.restart_sim_preview_with_current_settings)
@@ -831,7 +838,10 @@ class MainWindow(qw.QWidget):
         if getattr(self, "_close_retry_timeout_reported", False):
             self._close_retry_timeout_reported = False
             self._close_retry_started_at = None
-        self._sim_stage_position_closing = True
+        if not getattr(self, "_sim_stage_position_closing", False):
+            self._sim_stage_position_closing = True
+            MainWindow._cancel_sim_live_request(self)
+            MainWindow._hide_sim_live_view(self)
         self._widefield_preparing = None
         if MainWindow._single_capture_camera_busy(self):
             self.sim_preview_requested = False
@@ -1223,34 +1233,7 @@ class MainWindow(qw.QWidget):
         if getattr(self, "_sim_stage_position_closing", False):
             self._schedule_legacy_close_retry()
 
-    def _promote_sim_exposure_spinbox(self):
-        old = self.ui.spb_sCMOS_exposureTime
-        if isinstance(old, SnappingExposureSpinBox):
-            return
-        parent = old.parentWidget()
-        layout = parent.layout() if parent is not None else None
-        new = SnappingExposureSpinBox(parent)
-        new.setObjectName(old.objectName())
-        new.setFont(old.font())
-        new.setMinimum(SIM_EXPOSURE_MIN_MS)
-        new.setMaximum(SIM_EXPOSURE_MAX_MS)
-        new.setSingleStep(1)
-        new.setKeyboardTracking(False)
-        new.setMinimumSize(old.minimumSize())
-        new.setMaximumSize(old.maximumSize())
-        new.setSizePolicy(old.sizePolicy())
-        new.setEnabled(old.isEnabled())
-        new.setToolTip(old.toolTip())
-        new.setStatusTip(old.statusTip())
-        new.setWhatsThis(old.whatsThis())
-        new.setValue(old.value())
-        if layout is not None:
-            layout.replaceWidget(old, new)
-        old.deleteLater()
-        self.ui.spb_sCMOS_exposureTime = new
-         
     def UI_Init(self):
-        self._promote_sim_exposure_spinbox()
         """Config. 配置保存膜块"""
         #配置保存按钮链接
         self.ui.btn_saveConfigureSettings.clicked.connect(self.btn_saveConfigureSettings_function)
@@ -1285,9 +1268,6 @@ class MainWindow(qw.QWidget):
         self.ui.cmb_sCMOS_bitDepth.currentTextChanged.connect(self.on_sim_camera_setting_changed)
         self.ui.cmb_sCMOS_imageSize.activated.connect(self.on_sim_camera_size_activated)
         self.ui.grp_videoSave_2.setVisible(False)
-        self.ui.btn_sCMOS_connection.setText("Connect SIM Camera")
-        self.ui.btn_sCMOS_live.setText("Live")
-        # 新增：SIM 波长下拉（SIM Camera Settings 组内）、immediate-RO 找样品下拉、SIM9 采集按钮。
         self._build_sim_immediate_and_acquire_controls()
         self.set_sim_camera_controls_enabled(False)
         self.update_sim_camera_action_buttons()
@@ -1478,14 +1458,9 @@ class MainWindow(qw.QWidget):
     def _build_sim_immediate_and_acquire_controls(self):
         """为静态定义的波长下拉、immediate-RO 下拉、SIM9 采集按钮做运行时接线。
 
-        三者均已由 CellSorting_ui 静态定义（``cmb_sCMOS_laser`` 在 SIM Camera Settings 组
-        gridLayout_32；``cmb_SLM_immediateRO`` 在 SLM 组 2×2 的 (1,1)；``btn_sim9_acquire``
-        在滚动内容容器内）；本方法只补 .ui 无法表达的运行时部分——带 itemData 的下拉项填充、
-        列伸缩 / popup 浮层宽、tooltip、字体绑定、信号连接、blockSignals 防回环。
+        波长下拉由 Live 窗口提供。SLM 下拉和采集按钮由主窗口提供。
         """
 
-        # 1) 波长下拉：已由 CellSorting_ui 在 SIM Camera Settings 组 gridLayout_32 (2,1)=标签、
-        #    (3,1)=下拉 静态定义；此处仅填充波长项（带 itemData，无法静态表达）、选默认、接信号。
         red_laser_nm = int(getattr(self.sim_app_config, "red_laser_nm", 638))
         combo = getattr(self.ui, "cmb_sCMOS_laser", None)
         if combo is not None:
@@ -1511,24 +1486,12 @@ class MainWindow(qw.QWidget):
             red_combo.blockSignals(False)
             red_combo.currentIndexChanged.connect(self._on_main_red_laser_changed)
 
-        # 2) SLM 连接区 2×2 已由 CellSorting_ui 静态定义（device(0,0)110 / connect(0,1)154 /
-        #    refresh(1,0)90 / immediateRO(1,1)154；lbl_SLM_status 移出布局作 layout 外 hidden 子）。
-        #    此处仅补 .ui 无法表达的：列伸缩/列最小宽、immediateRO 的 popup 浮层宽、tooltip、初始项、信号。
+        # 2) SLM 的两行布局和列伸展由 .ui 定义，这里配置图案下拉的浮层和信号。
         slm_grid = getattr(self.ui, "gridLayout_SLMConnection", None)
         combo_ro = getattr(self.ui, "cmb_SLM_immediateRO", None)
         if slm_grid is not None and combo_ro is not None:
-            # 列伸缩 / 列最小宽（.ui 的 columnStretch/columnMinimumWidth 不被 pyuic5 生成，运行时补）。
-            slm_grid.setColumnMinimumWidth(0, 110)   # 左列：设备名 / Refresh
-            slm_grid.setColumnMinimumWidth(1, 154)   # 右列：Connect / RO 下拉
-            slm_grid.setColumnMinimumWidth(2, 0)
-            slm_grid.setColumnStretch(0, 0)
-            slm_grid.setColumnStretch(1, 0)
-            slm_grid.setColumnStretch(2, 1)   # 余量由最右空列吸收，窄控件不被拉伸错位
-            # 闭合下拉宽 154（.ui 静态）；弹出列表(浮层)固定加宽到 190，以便出现竖向滚动条(~17px)时
-            # 仍能完整显示最长 RO 名（如 488_3.5_2d_imm_f10/_3dir≈141px）；长项 ElideRight + 全文走 ToolTipRole。
-            # QComboBox.view() 是运行时对象、.ui 无法表达，故 popup 属性留运行时设置。
+            # 浮层跟随下拉宽度，长项仍可通过 tooltip 读取全名。
             combo_ro.view().setMinimumWidth(190)
-            combo_ro.view().setMaximumWidth(190)
             combo_ro.view().setTextElideMode(Qt.ElideRight)
             combo_ro.setToolTip(
                 "找样品：选 immediate RO 让 SLM 持续出图并自动开对应波长激光"
@@ -1895,11 +1858,21 @@ class MainWindow(qw.QWidget):
         camera_fault = getattr(self, "_single_capture_camera_fault", False)
         busy = (self.sim_acquisition_in_progress or single_capture or getattr(self, "_zscan_move_in_progress", False)
                 or MainWindow._widefield_cleanup_pending(self))
-        connect_enabled = (self.sim_camera_connected or has_devices) and not busy
+        connecting = getattr(self, "_cam_connect_thread", None) is not None
+        disconnecting = getattr(self, "_sim_camera_disconnecting", False)
+        configuring = getattr(self, "_sim_camera_apply_thread", None) is not None
+        closing = getattr(self, "_sim_stage_position_closing", False)
+        connect_enabled = (self.sim_camera_connected or has_devices) and not (
+            busy or connecting or disconnecting or configuring or closing
+        )
         live_button_active = bool(
             getattr(self, "sim_preview_requested", False)
             or self.sim_preview_active
             or self.sim_preview_stop_in_progress
+        )
+        light_stop_blocked = (
+            getattr(self, "_sim_live_stop_pending", False)
+            or getattr(self, "_sim_preview_pattern_stop_failed", False)
         )
         self.ui.btn_sCMOS_connection.setEnabled(connect_enabled)
         self.ui.btn_sCMOS_connection.setText(
@@ -1908,16 +1881,30 @@ class MainWindow(qw.QWidget):
         self.ui.btn_sCMOS_connection.setStyleSheet(
             "background-color: #4EEE94" if self.sim_camera_connected else "background-color: #E1E1E1"
         )
-        self.ui.btn_sCMOS_live.setEnabled(
-            self.sim_camera_connected and not camera_fault and (not busy or (single_capture and live_button_active))
-        )
-        self.ui.btn_sCMOS_live.setText("Abort" if live_button_active else "Live")
+        camera_transition = connecting or disconnecting or closing
+        if self.sim_camera_connected:
+            live_enabled = (
+                not (camera_fault or camera_transition)
+                and (not configuring or live_button_active)
+                and (not light_stop_blocked or live_button_active)
+                and (not busy or (single_capture and live_button_active))
+            )
+            live_label = "Abort" if live_button_active else "Live"
+        else:
+            live_enabled = not (busy or configuring or camera_transition)
+            live_label = "Settings"
+        self.ui.btn_sCMOS_live.setEnabled(live_enabled)
+        self.ui.btn_sCMOS_live.setText(live_label)
         self.ui.btn_sCMOS_live.setStyleSheet(
-            "background-color: #4EEE94" if live_button_active else "background-color: #E1E1E1"
+            "background-color: #4EEE94" if live_label == "Abort" else "background-color: #E1E1E1"
         )
-        self.ui.btn_sCMOS_refresh.setEnabled((not self.sim_camera_connected) and not busy)
+        laser_combo = getattr(self.ui, "cmb_sCMOS_laser", None)
+        if laser_combo is not None:
+            laser_combo.setEnabled(not (camera_transition or MainWindow._manual_capture_owns_hardware(self)))
+        can_choose_camera = not (self.sim_camera_connected or busy or connecting or closing)
+        self.ui.btn_sCMOS_refresh.setEnabled(can_choose_camera)
         self.ui.cmb_sCMOS_camera.setEnabled(
-            (not self.sim_camera_connected) and has_devices and not busy
+            can_choose_camera and has_devices
         )
         update_slm = getattr(self, "update_sim_slm_controls", None)
         if callable(update_slm):
@@ -2080,6 +2067,11 @@ class MainWindow(qw.QWidget):
         preview_cancel = getattr(self, "_sim_preview_activation_cancel", None)
         self._sim_preview_activation_cancel = None
         thread.deleteLater()
+        deferred_live_stop = getattr(self, "_sim_live_stop_pending", False)
+        if deferred_live_stop:
+            self.stop_immediate_live_mode()
+            if self._sim_hardware_command_thread is not None:
+                return
         self.update_sim_camera_action_buttons()
         self.update_sim_slm_controls()
         if getattr(self, "_sim_stage_position_closing", False):
@@ -2095,7 +2087,7 @@ class MainWindow(qw.QWidget):
             MainWindow.toggle_sim_slm_connection(self)
         elif getattr(self, "_widefield_preparing", None) == "illumination":
             MainWindow._continue_widefield_after_illumination(self)
-        elif preview_cancel is not None and preview_cancel.is_set():
+        elif not deferred_live_stop and preview_cancel is not None and preview_cancel.is_set():
             self.stop_immediate_live_mode()
 
     def refresh_sim_camera_devices(self, show_dialog_on_error=False):
@@ -2634,7 +2626,10 @@ class MainWindow(qw.QWidget):
         self._cam_connect_worker = None
         self._cam_connect_bridge = None
         thread.deleteLater()
-        MainWindow.update_sim_slm_controls(self)
+        self.update_sim_camera_action_buttons()
+        if self.sim_camera_connected and not getattr(self, "_sim_stage_position_closing", False):
+            self.set_sim_camera_controls_enabled(True)
+            self.start_sim_preview()
 
     def _poll_cam_connect_thread_finished(self, thread):
         """在 GUI 事件循环中确认 QThread 已停止后再释放其引用。"""
@@ -2980,6 +2975,7 @@ class MainWindow(qw.QWidget):
         controller = getattr(self, "sim_acquisition_controller", None)
         if controller is not None:
             def _stop_error(message):
+                self._sim_live_stop_pending = False
                 logger.error("Failed to stop SLM illumination; keeping state for retry: %s", message)
                 if getattr(controller, "is_immediate_live_engaged", getattr(self, "sim_immediate_live_active", False)):
                     self._sim_preview_pattern_stop_failed = True
@@ -3002,6 +2998,7 @@ class MainWindow(qw.QWidget):
                         return False
 
                     def _laser_off(_result):
+                        self._sim_live_stop_pending = False
                         self._sim_preview_pattern_stop_failed = False
                         self.sim_immediate_live_active = False
                         self.sim_immediate_active_ro_index = None
@@ -3035,6 +3032,7 @@ class MainWindow(qw.QWidget):
                 # 关光失败：保留 active/RO/wavelength 与下拉，留待后续入口重试，绝不误清。
                 _stop_error(str(e))
                 return
+        self._sim_live_stop_pending = False
         was_faulted = getattr(self, "_sim_preview_pattern_stop_failed", False)
         self._sim_preview_pattern_stop_failed = False
         self.sim_immediate_live_active = False
@@ -3208,7 +3206,11 @@ class MainWindow(qw.QWidget):
         self.on_sim_camera_setting_changed()
 
     def on_sim_camera_setting_changed(self):
-        if getattr(self, "_loading_configure_settings", False) or MainWindow._manual_capture_owns_hardware(self):
+        if (getattr(self, "_loading_configure_settings", False)
+                or getattr(self, "_cam_connect_thread", None) is not None
+                or getattr(self, "_sim_camera_disconnecting", False)
+                or getattr(self, "_sim_stage_position_closing", False)
+                or MainWindow._manual_capture_owns_hardware(self)):
             return
         # 必须在 sync 之前先记旧波长：sync 后只能读到新值，无法区分"仅改 ROI/曝光"与"换波长"。
         cfg = getattr(self, "sim_app_config", None)
@@ -3371,10 +3373,7 @@ class MainWindow(qw.QWidget):
         self._sim_stage_position_generation = getattr(self, "_sim_stage_position_generation", 0) + 1
         self._sim_cached_z_um = None
         self._sim_stage_position_retry_at = 0.0
-        label = getattr(self.ui, "lbl_z_position_value", None)
-        if label is not None:
-            label.setText("-- um")
-            label.setToolTip("")
+        MainWindow._set_sim_stage_position_display(self, "-- um")
         # 重建 controller 前先关旧 controller 的找样品激光，并清陈旧 immediate 缓存/确认态
         # （新 controller 的 daq/slm/scan 缓存都是空的）。
         stop_immediate = getattr(self, "stop_immediate_live_mode", None)
@@ -3390,6 +3389,8 @@ class MainWindow(qw.QWidget):
             preview_poll_timer.stop()
         self.sim_last_preview_sequence = -1
         if self.sim_preview_controller is not None:
+            MainWindow._cancel_sim_live_request(self)
+            MainWindow._hide_sim_live_view(self)
             if not MainWindow._request_owner_shutdown(self.sim_preview_controller):
                 self._sim_runtime_rebuild_pending = True
                 timer = getattr(self, "sim_stage_position_timer", None)
@@ -3939,9 +3940,7 @@ class MainWindow(qw.QWidget):
             pending_specs.pop(str(task_id or ""), None)
 
     def setup_sim_z_position_widgets(self):
-        """lbl_z_position_label / lbl_z_position_value 已由 CellSorting_ui 在
-        grp_realTimeLiveView_2 内静态定义（绝对坐标 122/142,486、与 FPS 显示同行）；无需运行期
-        创建，文本由 poll_sim_stage_position 更新。保留空方法以兼容既有调用与测试委托。"""
+        """Z-Scan 页的静态位置标签由 poll_sim_stage_position 更新。"""
         return
 
     def start_sim_stage_position_polling(self):
@@ -3982,7 +3981,7 @@ class MainWindow(qw.QWidget):
             )
             return
         if controller is None:
-            label.setText("-- um")
+            MainWindow._set_sim_stage_position_display(self, "-- um")
             return
         # An existing Z-Scan connection may also supply the display before the
         # camera is connected. Startup alone must not open an idle real stage.
@@ -4033,8 +4032,9 @@ class MainWindow(qw.QWidget):
                 MainWindow._update_sim_cached_stage_position(self, getattr(stage, "latest_position_um", None))
                 return
             self._sim_stage_position_retry_at = time.monotonic() + 5.0
-            label.setText("-- um")
-            label.setToolTip(f"物镜 Z 位置读取失败：{message}\n将在 5 秒后自动重试。")
+            MainWindow._set_sim_stage_position_display(
+                self, "-- um", f"物镜 Z 位置读取失败：{message}\n将在 5 秒后自动重试。"
+            )
             logger.warning("SIM stage position read failed; retrying in 5 seconds: %s", message)
 
         thread = QThread()
@@ -4089,7 +4089,7 @@ class MainWindow(qw.QWidget):
         thread.finished.connect(_finished)
         thread.started.connect(worker.run)
         if getattr(self, "_sim_cached_z_um", None) is None:
-            label.setToolTip("正在连接并读取物镜 Z 位置…")
+            MainWindow._set_sim_stage_position_display(self, "-- um", "正在连接并读取物镜 Z 位置…")
         thread.start()
 
     def _schedule_sim_runtime_rebuild(self):
@@ -4133,17 +4133,23 @@ class MainWindow(qw.QWidget):
         if not math.isfinite(position_um):
             return
         self._sim_cached_z_um = position_um
+        MainWindow._set_sim_stage_position_display(self, f"{position_um:.2f} um")
+
+    def _set_sim_stage_position_display(self, text, tooltip=""):
         label = getattr(getattr(self, "ui", None), "lbl_z_position_value", None)
         if label is not None:
-            label.setText(f"{position_um:.2f} um")
-            label.setToolTip("")
+            label.setText(text)
+            label.setToolTip(tooltip)
+        window = getattr(self, "sim_preview_window", None)
+        if window is not None:
+            window.set_stage_position(text, tooltip)
 
-    # ---- Z-Scan 模块（主 GUI 一级界面，位于 SLM 与 SIM Runtime 之间） ----
+    # ---- Z-Scan 页 ----
     def setup_sim_zscan_module(self):
         """为静态定义的主 GUI Z-Scan 模块填充下拉项并接线。
 
-        控件（``*_main_zscan_*`` 前缀）已由 CellSorting_ui 在 SLM 组与 SIM Runtime 组之间
-        静态定义：方向下拉、步进(nm)、Layers、曝光预设下拉、是否开启 Z-Scan 开关、返程开关、
+        CellSorting_ui 在 Z-Scan 页静态定义方向下拉、步进(nm)、Layers、曝光预设下拉、
+        是否开启 Z-Scan 开关、返程开关、
         选择焦面开关、测试按钮、状态标签。本方法仅运行时填充带 itemData 的下拉项、
         从配置初始化并接信号。测试按钮始终逐层检查 SDK Z 位置回读，到位即继续，不拍图。
         Enable / Select Focus Plane 仅决定正式采集的三态分派，不改变测试按钮行为。
@@ -5448,6 +5454,57 @@ class MainWindow(qw.QWidget):
             for device in ("camera", "slm", "daq"):
                 set_device(device, "red", "Error")
 
+    def _show_sim_live_view(self):
+        window = self.sim_preview_window
+        if not window.isVisible():
+            position = self.ui.lbl_z_position_value
+            window.set_stage_position(position.text(), position.toolTip())
+            window.show()
+
+    def _set_sim_live_status(self, text):
+        window = getattr(self, "sim_preview_window", None)
+        if window is not None:
+            window.set_status(text)
+
+    def _hide_sim_live_view(self):
+        MainWindow._clear_sim_preview_display(self)
+        window = getattr(self, "sim_preview_window", None)
+        if window is not None:
+            window.hide()
+
+    def _cancel_sim_live_request(self):
+        self._sim_preview_request_generation = getattr(self, "_sim_preview_request_generation", 0) + 1
+        self.sim_preview_requested = False
+        self.sim_preview_restart_requested = False
+        self.sim_resume_preview_after_acquisition = False
+        self._daq_test_resume_preview = False
+        timer = getattr(self, "sim_preview_restart_timer", None)
+        if timer is not None:
+            timer.stop()
+
+    def _on_sim_live_view_closed(self):
+        # While disconnected or connecting, the window only displays settings.
+        if self.sim_camera_connected and getattr(self, "_cam_connect_thread", None) is None:
+            self._abort_sim_live_view()
+
+    def _abort_sim_live_view(self):
+        MainWindow._cancel_sim_live_request(self)
+        if (getattr(self, "sim_acquisition_in_progress", False)
+                or getattr(self, "_sim_camera_disconnecting", False)
+                or getattr(self, "_zscan_move_in_progress", False)
+                or getattr(self, "_daq_test_thread", None) is not None
+                or MainWindow._widefield_owns_hardware(self)):
+            # The active task owns the hardware. Only withdraw its Live resume request.
+            MainWindow._clear_sim_preview_display(self)
+            self.update_sim_camera_action_buttons()
+            return
+        active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
+        if not MainWindow._sim_alignment_engaged(self) and callable(active_or_pending):
+            # A serial hardware command can finish after the preview has stopped.
+            # Keep the off request until that command frees the DAQ path.
+            self._sim_live_stop_pending = active_or_pending()
+        self.stop_sim_preview(wait=False, clear_restart=True, clear_display=True)
+
     def start_sim_preview(self):
         """启动/调度 live 预览；返回 True 表示已发起或已调度，False 表示未发起（如静默失败）。
 
@@ -5456,34 +5513,76 @@ class MainWindow(qw.QWidget):
         """
         if (
             self.sim_acquisition_in_progress
+            or getattr(self, "_sim_stage_position_closing", False)
+            or getattr(self, "_sim_camera_disconnecting", False)
+            or getattr(self, "_sim_live_stop_pending", False)
+            or getattr(self, "_sim_preview_pattern_stop_failed", False)
+            or getattr(self, "_cam_connect_thread", None) is not None
             or MainWindow._single_capture_camera_unavailable(self)
             or getattr(self, "_zscan_move_in_progress", False)
+            or getattr(self, "_daq_test_thread", None) is not None
             or getattr(self, "_sim_formal_close_pending", False)
-            or MainWindow._widefield_cleanup_pending(self)
+            or MainWindow._widefield_owns_hardware(self)
         ):
-            print("SIM preview start skipped because acquisition or Z test is in progress.")
+            print("SIM preview start skipped while hardware is busy or closing.")
             return False
         if not self.sim_camera_connected:
             qw.QMessageBox.information(self, "SIM Camera", "Please connect the SIM camera before starting Live.")
             return False
+        if getattr(self, "sim_preview_active", False):
+            return True
+        if getattr(self, "_sim_camera_apply_thread", None) is not None:
+            return bool(getattr(self, "sim_preview_requested", False))
         self.sim_preview_requested = True
+        self._show_sim_live_view()
+        MainWindow._set_sim_live_status(self, "Waiting for first frame…")
         if self.sim_preview_stop_in_progress:
             self.sim_preview_restart_requested = True
             self.update_sim_camera_action_buttons()
             return True
+        request_generation = getattr(self, "_sim_preview_request_generation", 0) + 1
+        self._sim_preview_request_generation = request_generation
+
+        def _request_is_current():
+            return (
+                self._sim_preview_request_generation == request_generation
+                and self.sim_preview_requested and self.sim_camera_connected
+                and not getattr(self, "_sim_camera_disconnecting", False)
+                and not getattr(self, "_sim_stage_position_closing", False)
+            )
+
+        def _retry_start():
+            if _request_is_current():
+                self.start_sim_preview()
+
         # 每次真正发起前清 confirmed：它只由后续 preview_started 重新置。
         self.sim_preview_started_confirmed = False
         self.sync_sim_camera_config_from_ui(save_to_disk=False)
-        if not MainWindow._sim_runtime_ready(self, lambda: MainWindow.start_sim_preview(self)):
+        if not MainWindow._sim_runtime_ready(self, _retry_start):
             return False
         preview_camera_config = copy.copy(self.sim_app_config.camera)
         preview_camera_config.exposure_us = SIM_PREVIEW_EXPOSURE_US
+        preview_controller = self.sim_preview_controller
+
+        def _preview_config_error(message):
+            if not _request_is_current():
+                return
+            self.sim_preview_requested = False
+            self.sim_preview_restart_requested = False
+            self.sim_preview_stop_in_progress = False
+            MainWindow._set_sim_live_status(self, "Preview could not start")
+            print(f"SIM camera config apply before preview failed: {message}")
+            qw.QMessageBox.warning(self, "SIM Camera", str(message))
+            self.update_sim_camera_action_buttons()
 
         def _start_preview_after_config(_config, _payload=None):
-            auto_contrast_state = getattr(self, "sim_auto_contrast_state", None)
-            if auto_contrast_state is not None:
-                auto_contrast_state.reset()
-            self.sim_preview_controller.start(_config, timeout_ms=200)
+            if not _request_is_current() or self.sim_preview_controller is not preview_controller:
+                return
+            try:
+                preview_controller.start(_config, timeout_ms=200)
+            except RuntimeError as exc:
+                _preview_config_error(str(exc))
+                return
             self.sim_preview_start_seq = int(getattr(self, "sim_preview_start_seq", 0)) + 1
             self.sim_preview_restart_requested = False
             self.sim_preview_stop_in_progress = False
@@ -5496,35 +5595,26 @@ class MainWindow(qw.QWidget):
             and backend is not None
             and not bool(getattr(backend, "simulation_mode", True))
         ):
-            def _preview_config_error(message):
-                self.sim_preview_requested = False
-                self.sim_preview_restart_requested = False
-                self.sim_preview_stop_in_progress = False
-                print(f"SIM camera config apply before preview failed: {message}")
-                qw.QMessageBox.warning(self, "SIM Camera", str(message))
-                self.update_sim_camera_action_buttons()
-
             if not self._start_sim_camera_config_apply(
                 preview_camera_config,
                 _start_preview_after_config,
                 _preview_config_error,
             ):
                 self.sim_preview_requested = False
+                MainWindow._set_sim_live_status(self, "Camera is busy")
                 return False
+            self.update_sim_camera_action_buttons()
             return True
         try:
             MainWindow.apply_connected_sim_camera_config(self, camera_config=preview_camera_config)
         except Exception as e:
-            self.sim_preview_requested = False
-            self.sim_preview_restart_requested = False
-            print(f"SIM camera config apply before preview failed: {str(e)}")
-            qw.QMessageBox.warning(self, "SIM Camera", str(e))
-            self.update_sim_camera_action_buttons()
+            _preview_config_error(str(e))
             return False
         _start_preview_after_config(preview_camera_config)
-        return True
+        return self.sim_preview_active
 
     def stop_sim_preview(self, wait=True, clear_restart=True, clear_display=False, stop_immediate_live=True):
+        self._sim_preview_request_generation = getattr(self, "_sim_preview_request_generation", 0) + 1
         # 真正停止预览 = 关找样品激光（默认 True）。注意：内部 ROI/曝光 restart 走
         # restart_sim_preview_with_current_settings（直接 controller.stop），不经本函数，
         # 故 immediate-live 在那条路径不会被关掉（可用性 carve-out 自动满足）。
@@ -5550,10 +5640,7 @@ class MainWindow(qw.QWidget):
         self.sim_preview_active = False
         self.sim_preview_stop_in_progress = bool(controller_busy)
         self.sim_last_preview_sequence = -1
-        auto_contrast_state = getattr(self, "sim_auto_contrast_state", None)
-        if auto_contrast_state is not None:
-            auto_contrast_state.reset()
-        self.ui.lb_sCMOS_FPSshow.setText("0")
+        MainWindow._set_sim_live_status(self, "Preview stopped" if clear_display else "Preview paused")
         if clear_display:
             self._clear_sim_preview_display()
         self.update_sim_camera_action_buttons()
@@ -5572,13 +5659,18 @@ class MainWindow(qw.QWidget):
 
     def btn_sCMOS_live_function(self):
         if not self.sim_camera_connected:
-            qw.QMessageBox.information(self, "SIM Camera", "Please connect the SIM camera before starting Live.")
+            if self.ui.btn_sCMOS_live.isEnabled():
+                MainWindow._set_sim_live_status(self, "Camera disconnected")
+                self._show_sim_live_view()
+                window = self.sim_preview_window
+                if window.isMinimized():
+                    window.showNormal()
+                window.raise_()
+                window.activateWindow()
             return
         live_requested = bool(getattr(self, "sim_preview_requested", False))
         if live_requested or self.sim_preview_active or self.sim_preview_stop_in_progress:
-            self.sim_preview_requested = False
-            self.sim_preview_restart_requested = False
-            self.stop_sim_preview(wait=False, clear_restart=True, clear_display=True)
+            MainWindow._abort_sim_live_view(self)
         else:
             self.start_sim_preview()
 
@@ -5599,13 +5691,19 @@ class MainWindow(qw.QWidget):
         if preview_poll_timer is not None:
             preview_poll_timer.stop()
         self.sim_last_preview_sequence = -1
-        self.ui.lb_sCMOS_FPSshow.setText("0")
+        MainWindow._set_sim_live_status(self, "Restarting preview…")
         self.update_sim_camera_action_buttons()
         if self.sim_preview_controller is not None:
             self.sim_preview_controller.stop(wait=False)
 
     def slot_handle_sim_preview_status(self, status, payload):
         if status == "preview_started":
+            if (
+                not getattr(self, "sim_preview_requested", False)
+                or self.sim_preview_stop_in_progress
+                or getattr(self, "_sim_stage_position_closing", False)
+            ):
+                return
             self.sim_preview_active = True
             # 真正出帧后才置 confirmed：它是点亮找样品激光的唯一前置凭据。
             self.sim_preview_started_confirmed = True
@@ -5622,6 +5720,7 @@ class MainWindow(qw.QWidget):
             preview_poll_timer = getattr(self, "sim_preview_poll_timer", None)
             if preview_poll_timer is not None:
                 preview_poll_timer.start(max(1, poll_interval_ms))
+            MainWindow._set_sim_live_status(self, "Live")
             self.update_sim_camera_action_buttons()
             MainWindow._complete_immediate_preview_pending(self)
             MainWindow._update_single_capture_button(self)
@@ -5638,7 +5737,8 @@ class MainWindow(qw.QWidget):
             if preview_poll_timer is not None:
                 preview_poll_timer.stop()
             self.sim_last_preview_sequence = -1
-            self.ui.lb_sCMOS_FPSshow.setText("0")
+            if live_requested:
+                MainWindow._set_sim_live_status(self, "Preview paused")
             self.update_sim_camera_action_buttons()
             if getattr(self, "_widefield_preparing", None) == "preview":
                 MainWindow._launch_widefield_worker(self)
@@ -5669,7 +5769,9 @@ class MainWindow(qw.QWidget):
         self.sim_preview_restart_requested = False
         self.stop_sim_preview(wait=False)
         print(f"SIM preview error: {message}")
-        qw.QMessageBox.warning(self, "SIM Preview Error", message.splitlines()[0])
+        MainWindow._set_sim_live_status(self, "Preview error")
+        if not getattr(self, "_sim_stage_position_closing", False):
+            qw.QMessageBox.warning(self, "SIM Preview Error", message.splitlines()[0])
 
     def _single_capture_camera_busy(self):
         job = getattr(self, "_single_capture_job", None)
@@ -6358,7 +6460,9 @@ class MainWindow(qw.QWidget):
             self.refresh_sim_settings_summary()
 
     def apply_connected_sim_camera_config(self, camera_config=None):
-        if MainWindow._manual_capture_owns_hardware(self) or not getattr(self, "sim_camera_connected", False):
+        if (MainWindow._manual_capture_owns_hardware(self)
+                or not getattr(self, "sim_camera_connected", False)
+                or getattr(self, "_sim_camera_disconnecting", False)):
             return {}
         controller = getattr(self, "sim_acquisition_controller", None)
         if controller is None:
@@ -6383,7 +6487,9 @@ class MainWindow(qw.QWidget):
         return dict(result)
 
     def _start_sim_camera_config_apply(self, camera_config, on_finished=None, on_error=None):
-        if MainWindow._manual_capture_owns_hardware(self) or getattr(self, "_sim_camera_apply_thread", None) is not None:
+        if (MainWindow._manual_capture_owns_hardware(self)
+                or getattr(self, "_sim_camera_disconnecting", False)
+                or getattr(self, "_sim_camera_apply_thread", None) is not None):
             return False
         config_snapshot = copy.copy(camera_config)
         controller = self.sim_acquisition_controller
@@ -6451,6 +6557,7 @@ class MainWindow(qw.QWidget):
         self._sim_camera_apply_worker = None
         self._sim_camera_apply_bridge = None
         thread.deleteLater()
+        self.update_sim_camera_action_buttons()
         MainWindow._update_widefield_button(self)
         MainWindow._complete_immediate_preview_pending(self)
         MainWindow._update_single_capture_button(self)
@@ -7781,17 +7888,18 @@ class MainWindow(qw.QWidget):
 
     def btn_sCMOS_connection_function(self):
         if (getattr(self, "_sim_stage_position_closing", False) or MainWindow._widefield_owns_hardware(self)
+                or getattr(self, "_sim_camera_disconnecting", False)
                 or MainWindow._single_capture_camera_busy(self)
                 or MainWindow._block_during_sim_alignment(self)):
             return
-        if getattr(self, "_zscan_move_in_progress", False):
+        if (getattr(self, "_zscan_move_in_progress", False)
+                or getattr(self, "_cam_connect_thread", None) is not None
+                or getattr(self, "_sim_camera_apply_thread", None) is not None):
             return
         if not MainWindow._sim_runtime_ready(self, lambda: MainWindow.btn_sCMOS_connection_function(self)):
             return
         if self.sim_camera_connected:
-            self.sim_preview_restart_timer.stop()
-            self.sim_preview_requested = False
-            self.sim_preview_restart_requested = False
+            MainWindow._cancel_sim_live_request(self)
             if self.sim_preview_active or self.sim_preview_stop_in_progress:
                 if not self.stop_sim_preview(wait=True):
                     qw.QMessageBox.warning(
@@ -7812,43 +7920,37 @@ class MainWindow(qw.QWidget):
                 and not bool(getattr(backend, "simulation_mode", True))
             ):
                 controller = self.sim_acquisition_controller
-                self.ui.btn_sCMOS_connection.setEnabled(False)
-
-                def _disconnected(_result):
-                    self.sim_runtime_timing_snapshot = {}
-                    self.sim_camera_connected = False
-                    MainWindow._clear_single_capture_camera_fault(self)
-                    MainWindow.refresh_immediate_ro_dropdown(self)
-                    MainWindow.refresh_sim_camera_bit_depth_choices(self, [SIM_BIT_DEPTH_DEFAULT])
-                    self.set_sim_camera_controls_enabled(False)
-                    self.update_sim_camera_action_buttons()
+                self._sim_camera_disconnecting = True
+                self.set_sim_camera_controls_enabled(False)
+                self.update_sim_camera_action_buttons()
 
                 def _disconnect_error(message):
+                    self._sim_camera_disconnecting = False
                     print(f"SIM camera disconnect failed: {message}")
-                    qw.QMessageBox.warning(self, "SIM Camera", message)
+                    if not getattr(self, "_sim_stage_position_closing", False):
+                        self.set_sim_camera_controls_enabled(True)
+                        qw.QMessageBox.warning(self, "SIM Camera", message)
                     self.update_sim_camera_action_buttons()
 
-                return MainWindow._start_sim_hardware_command(
+                submitted = MainWindow._start_sim_hardware_command(
                     self,
                     controller.disconnect_camera,
-                    _disconnected,
+                    lambda _result: MainWindow._finish_sim_camera_disconnection(self),
                     _disconnect_error,
                     "camera disconnect",
                 )
+                if not submitted:
+                    self._sim_camera_disconnecting = False
+                    self.set_sim_camera_controls_enabled(True)
+                    self.update_sim_camera_action_buttons()
+                return submitted
             try:
                 self.sim_acquisition_controller.disconnect_camera()
             except Exception as e:
                 print(f"SIM camera disconnect failed: {str(e)}")
                 qw.QMessageBox.warning(self, "SIM Camera", str(e))
                 return
-            self.sim_runtime_timing_snapshot = {}
-            self.sim_camera_connected = False
-            MainWindow._clear_single_capture_camera_fault(self)
-            MainWindow.refresh_immediate_ro_dropdown(self)
-            MainWindow.update_sim_slm_controls(self)
-            MainWindow.refresh_sim_camera_bit_depth_choices(self, [SIM_BIT_DEPTH_DEFAULT])
-            self.set_sim_camera_controls_enabled(False)
-            self.update_sim_camera_action_buttons()
+            MainWindow._finish_sim_camera_disconnection(self)
             return
 
         if not self.sim_available_cameras:
@@ -7891,17 +7993,19 @@ class MainWindow(qw.QWidget):
                 runtime_payload["supported_bit_depths"] = supported_bit_depths
             return runtime_payload
 
-        if getattr(self, "_cam_connect_thread", None) is not None:
-            return
-        self.ui.btn_sCMOS_connection.setEnabled(False)
         _cam_thread = QThread()
         _cam_worker = _ConnectWorker(_cam_connect_fn, cleanup_fn=controller.disconnect_camera)
         _cam_worker.moveToThread(_cam_thread)
         # Keep strong references so the GC cannot collect live QThread/QObject.
         self._cam_connect_thread = _cam_thread
         self._cam_connect_worker = _cam_worker
+        self.update_sim_camera_action_buttons()
+        MainWindow._set_sim_live_status(self, "Connecting…")
 
         def _on_cam_success(runtime_payload):
+            self.sim_camera_connected = True
+            if getattr(self, "_sim_stage_position_closing", False):
+                return
             MainWindow.update_sim_runtime_timing_from_payload(self, runtime_payload)
             if {
                 "applied_roi",
@@ -7911,17 +8015,17 @@ class MainWindow(qw.QWidget):
                 "roi_size_presets",
             }.intersection(runtime_payload):
                 save_app_config(self.sim_app_config, config_path)
-            self.sim_camera_connected = True
             MainWindow.refresh_immediate_ro_dropdown(self)
-            self.set_sim_camera_controls_enabled(True)
             MainWindow.start_sim_stage_position_polling(self)
 
         def _on_cam_error(msg):
             print(f"SIM camera connection failed: {msg}")
-            qw.QMessageBox.warning(self, "SIM Camera", msg)
             self.sim_camera_connected = False
             self.sim_preview_requested = False
             self.set_sim_camera_controls_enabled(False)
+            MainWindow._set_sim_live_status(self, "Camera connection failed")
+            if not getattr(self, "_sim_stage_position_closing", False):
+                qw.QMessageBox.warning(self, "SIM Camera", msg)
 
         def _on_cam_finished():
             _cam_thread.quit()
@@ -7929,8 +8033,6 @@ class MainWindow(qw.QWidget):
                 0,
                 lambda thread=_cam_thread: MainWindow._poll_cam_connect_thread_finished(self, thread),
             )
-            self.ui.btn_sCMOS_connection.setEnabled(True)
-            self.update_sim_camera_action_buttons()
 
         bridge_parent = self if isinstance(self, QObject) else None
         _cam_bridge = _GuiCallbackBridge(
@@ -7947,6 +8049,17 @@ class MainWindow(qw.QWidget):
         _cam_thread.finished.connect(_cam_worker.deleteLater)
         _cam_thread.started.connect(_cam_worker.run)
         _cam_thread.start()
+
+    def _finish_sim_camera_disconnection(self):
+        self._sim_camera_disconnecting = False
+        self.sim_runtime_timing_snapshot = {}
+        self.sim_camera_connected = False
+        MainWindow._hide_sim_live_view(self)
+        MainWindow._clear_single_capture_camera_fault(self)
+        MainWindow.refresh_immediate_ro_dropdown(self)
+        MainWindow.refresh_sim_camera_bit_depth_choices(self, [SIM_BIT_DEPTH_DEFAULT])
+        self.set_sim_camera_controls_enabled(False)
+        self.update_sim_camera_action_buttons()
 
     def connection_camera_function(self):
         """连接选中的相机"""
@@ -8355,6 +8468,9 @@ class MainWindow(qw.QWidget):
         frame_8bit = np.clip(frame_16bit* scale, 0, 255).astype(np.uint8)
         return frame_8bit
 
+    def sCMOS_dynamic_16bit_to_8bit(self, frame_16bit, gray_max):
+        return np.clip(frame_16bit * (255.0 / gray_max), 0, 255).astype(np.uint8)
+
     # 视频显示模块
     @pyqtSlot(object, int)
     def slot_queue_fast_camera_snapshot(self, frame, fps):
@@ -8479,62 +8595,6 @@ class MainWindow(qw.QWidget):
                 self.display_ROI_image(opened,self.ui.lb_cameraView_BgDiff_Bi)
         except Exception as e:
             print(f"显示错误: {str(e)}")
-    @pyqtSlot(object) #处理后的ROI显示
-
-    #动态调整灰度范围显示图像
-    def sCMOS_dynamic_16bit_to_8bit(self,frame_16bit, gray_max):
-        """将16位图像动态映射到指定范围(input_min-input_max)的8位图像"""
-        # 方法1：手动线性缩放（最快）
-        scale = 255.0 / gray_max
-        return np.clip(frame_16bit * scale, 0, 255).astype(np.uint8)
-
-     # 视频显示模块 sCMOS
-    @pyqtSlot(int,int)
-    def slot_updata_display_sCMOSCameraFrameIndex_FPS(self,index,fps):   
-        "根据发送来的ringbuffer index显示图像"
-        self.ui.lb_sCMOS_FPSshow.setText("FPS:"+ str(fps))
-        try:
-            # 获取16位灰度图像
-            frame = self.sCMOSCameraThread.sCMOS_ring_buffer.get_frame(index)
-            if frame is None:
-                return
-                    # 步骤1：将16位数据转换为8位（关键修改）
-            # 使用OpenCV的归一化函数将16位数据线性缩放到0-255范围
-            #frame_8bit = cv2.normalize(frame, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
-
-            self.ui.lbl_sCMOS_maxRawValue.setText(str(int(np.max(frame))))
-            frame_8bit = self.sCMOS_dynamic_16bit_to_8bit(frame, 65535)
-
-            # 获取原始图像的宽度和高度
-            original_height, original_width = frame_8bit.shape[:2]
-             # 步骤1：将16位数据转换为8位（关键修改）
-             # 判断ROI的宽和高谁大决定设为固定值
-            if int(self.ui.spb_sCMOS_pixelHeight.value()*2) < int(self.ui.spb_sCMOS_pixelWidth.value()):
-                # 固定显示宽度为，计算等比例的高度
-                display_width = 600
-                aspect_ratio = original_height / original_width
-                display_height = int(display_width * aspect_ratio)
-            else:
-                # 固定显示高度，计算等比例的宽度
-                display_height = 300
-                aspect_ratio = original_width / original_height 
-                display_width = int(display_height * aspect_ratio)
-            # 调整图像大小为 
-            display_frame = cv2.resize(cv2.cvtColor(frame_8bit, cv2.COLOR_GRAY2BGR), (display_width, display_height))
-            # 将 numpy 格式的图像转换为 QImage
-            h, w, ch = display_frame.shape
-            bytes_per_line = ch * w
-            q_img = QImage(display_frame.data, w, h, bytes_per_line, QImage.Format_BGR888)
-            # 将 QImage 转换为 QPixmap
-            pixmap = QPixmap.fromImage(q_img)
-            # 设置 QLabel 显示图像
-            self.ui.lb_sCMOS_cameraView.setPixmap(pixmap)
-            # 确保图像在 QLabel 中居中显示
-            self.ui.lb_sCMOS_cameraView.setAlignment(Qt.AlignCenter)
-            cv2.rectangle
-            self.index_sCMOS_number += 1
-        except Exception as e:
-            print(f"sCMOS显示错误: {str(e)}")
     @pyqtSlot(object) #处理后的ROI显示
 
     def slot_display_processed_ROI_image(self,ROI_para):
@@ -8992,90 +9052,33 @@ class MainWindow(qw.QWidget):
             self.ui.btn_rinseChannelCapture.setEnabled(True)
             self.ui.btn_rinseChannelRelease.setEnabled(True)
 
-    def _render_sim_preview_frame(self, frame, cache_frame=True, copy_cached_frame=True):
-        if frame is None:
-            return
-        frame = np.asarray(frame)
-        if frame.size == 0:
-            return
-        raw_max = int(np.max(frame))
-        original_height, original_width = frame.shape[:2]
-        bounds = self.ui.lb_sCMOS_cameraView.contentsRect()
-        display_width, display_height = fit_image_size_to_bounds(
-            original_width,
-            original_height,
-            bounds.width(),
-            bounds.height(),
-        )
-        display_frame = fast_preview_uint16_to_uint8(
-            frame,
-            (display_width, display_height),
-            gray_max=65535,
-            auto_contrast=self.ui.chb_sCMOS_autoContrast.isChecked(),
-            auto_state=self.sim_auto_contrast_state,
-        )
-        h, w = display_frame.shape[:2]
-        bytes_per_line = int(display_frame.strides[0])
-        q_img = QImage(display_frame.data, w, h, bytes_per_line, QImage.Format_Grayscale8)
-        self.ui.lb_sCMOS_cameraView.setPixmap(QPixmap.fromImage(q_img.copy()))
-        self.ui.lb_sCMOS_cameraView.setAlignment(Qt.AlignCenter)
-        self.ui.lbl_sCMOS_maxRawValue.setText(str(raw_max))
-        if cache_frame:
-            # resize 重绘缓存：SIM 轮询路径的快照帧每帧独立分配（latest-frame-wins
-            # 取走即清空），存引用即可；王波相机线程路径缓冲生命周期未确认，维持 copy 防御。
-            self.sim_last_preview_frame = frame.copy() if copy_cached_frame else frame
-
     def _clear_sim_preview_display(self):
-        label = self.ui.lb_sCMOS_cameraView
-        bounds = label.contentsRect()
-        width = max(1, bounds.width())
-        height = max(1, bounds.height())
-        pixmap = QPixmap(width, height)
-        pixmap.fill(Qt.black)
-        label.setPixmap(pixmap)
-        label.setAlignment(Qt.AlignCenter)
-        self.ui.lbl_sCMOS_maxRawValue.setText("--")
-        self.sim_last_preview_frame = None
         self.sim_last_preview_sequence = -1
-        auto_contrast_state = getattr(self, "sim_auto_contrast_state", None)
-        if auto_contrast_state is not None:
-            auto_contrast_state.reset()
+        window = getattr(self, "sim_preview_window", None)
+        if window is not None:
+            window.clear_frame()
 
-    # GUI 定时器只取最新预览帧，旧帧被覆盖丢弃以保持低延迟显示。
     def poll_latest_sim_preview_frame(self):
-        if self.sim_preview_controller is None:
+        """Deliver one latest-frame-wins snapshot to the visible Live window."""
+        window = getattr(self, "sim_preview_window", None)
+        controller = self.sim_preview_controller
+        if controller is None or window is None or not window.isVisible() or window.isMinimized():
             return
-        snapshot = self.sim_preview_controller.take_latest_frame()
-        if snapshot is None:
-            return
-        if int(snapshot.sequence) <= int(getattr(self, "sim_last_preview_sequence", -1)):
+        snapshot = controller.take_latest_frame()
+        if snapshot is None or snapshot.sequence <= self.sim_last_preview_sequence:
             return
         try:
-            self._render_sim_preview_frame(snapshot.frame, copy_cached_frame=False)
-        except Exception as e:
-            print(f"SIM preview display error: {str(e)}")
+            window.set_frame(snapshot.frame, snapshot.fps)
+        except Exception as exc:
+            print(f"SIM preview display error: {exc}")
             return
-        self.sim_last_preview_sequence = int(snapshot.sequence)
-        self.ui.lb_sCMOS_FPSshow.setText(str(snapshot.fps))
-
-    @pyqtSlot(object, int)
-    def slot_updata_display_sCMOSCameraFrameIndex_FPS(self, frame, fps):
-        self.ui.lb_sCMOS_FPSshow.setText(str(fps))
-        try:
-            self._render_sim_preview_frame(frame)
-        except Exception as e:
-            print(f"SIM preview display error: {str(e)}")
+        self.sim_last_preview_sequence = snapshot.sequence
 
     def eventFilter(self, watched, event):
         if watched is getattr(self.ui, "lbl_main_savePath_preview", None) and event.type() in (
             QEvent.Resize, QEvent.FontChange, QEvent.ApplicationFontChange,
         ):
             self._refresh_sim_save_path_preview()
-        if watched is self.ui.lb_sCMOS_cameraView and event.type() == QEvent.Resize and self.sim_last_preview_frame is not None:
-            try:
-                self._render_sim_preview_frame(self.sim_last_preview_frame, cache_frame=False)
-            except Exception as e:
-                print(f"SIM preview resize error: {str(e)}")
         return super().eventFilter(watched, event)
 
     def btn_sCMOS_enterSaveModel_function(self):

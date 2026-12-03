@@ -22,10 +22,9 @@
     - ``packed_port_values``：实际写到 NI port0 的 ``uint32`` 波形（位 N=1 表示
       line N 在该采样点为高）。
     - 一次 SIM9 采集波形结构：
-        ``guard | (exposure + gap) × 9 | guard``
-      在曝光窗口内同时拉高 ``camera_trigger`` 与当前激光线；曝光起点拉高
-      ``slm_trigger``（持续 ``edge_pulse_us``），曝光终点拉高 ``slm_finish``
-      （持续 ``edge_pulse_us``）。
+        ``guard | (settle + exposure + gap) × 9 | guard``
+      每帧先拉高 ``slm_trigger``，等待图案稳定后同步拉高 ``camera_trigger`` 与
+      当前激光线。曝光终点同步拉低两路并拉高 ``slm_finish``。
 
 维护要点：
     - 校验函数中的所有异常都用 ``ValueError`` 抛出，调用方在 GUI 里把它转成可读的对话框。
@@ -52,6 +51,14 @@ from .models import (
 
 # 正则解析 ``Dev1/port0/line5`` 形式的 NI 线名；命名组让调用方按名取值。
 LINE_PATTERN = re.compile(r"^(?P<device>[^/]+)/port(?P<port>\d+)/line(?P<line>\d+)$")
+
+# FDD Lit Pair 时序报告的 illumStart 约为 270 µs，预留图案稳定余量。
+SLM_TRIGGER_TO_EXPOSURE_DELAY_US = 300
+
+
+def slm_trigger_to_exposure_delay_samples(sample_rate_hz: int) -> int:
+    """将图案稳定等待时间向上取整到 DAQ 采样点。"""
+    return math.ceil(SLM_TRIGGER_TO_EXPOSURE_DELAY_US * sample_rate_hz / 1_000_000)
 
 
 @dataclass
@@ -132,7 +139,7 @@ class NIDaqWaveformBuilder:
     职责：
         - 校验输入（线位/波长/采样率/曝光）。
         - 把微秒级时序参数折算成采样点数。
-        - 在每个曝光窗口拉高对应 line，并在曝光起/止瞬间拉 SLM trigger/finish。
+        - SLM trigger 后等待图案稳定，再同步打开相机和激光，曝光结束时发 SLM finish。
         - 返回 ``WaveformPlan`` 给真实/仿真 DAQ adapter 播放。
 
     协作：
@@ -175,11 +182,12 @@ class NIDaqWaveformBuilder:
         if timing.sample_rate_hz <= 0:
             raise ValueError("sample_rate_hz must be positive.")
 
-        # 2) 把四类时长（边沿脉冲 / 帧间隔 / 曝光 / SLM enable guard）一起折算成样本数。
+        # 2) 将波形时长折算成采样点数。
         edge_pulse_samples = self._us_to_samples(timing.edge_pulse_us, timing.sample_rate_hz)
         gap_samples = self._us_to_samples(timing.inter_frame_gap_us, timing.sample_rate_hz)
         exposure_samples = self._us_to_samples(exposure_us, timing.sample_rate_hz)
         guard_samples = self._us_to_samples(timing.slm_enable_guard_us, timing.sample_rate_hz)
+        delay_samples = slm_trigger_to_exposure_delay_samples(timing.sample_rate_hz)
         warnings: list[str] = []
 
         # 3) 曝光折算后必须 >0；过短样本（<10）发警告但仍继续，让真机给出最终判断。
@@ -203,8 +211,8 @@ class NIDaqWaveformBuilder:
                 "trigger may be lost before the running order becomes active."
             )
 
-        # 5) 总样本数 = 两端 guard + 9 × (曝光 + 帧间隔)；提前一次性算出便于分配数组。
-        per_frame_span = exposure_samples + gap_samples
+        # 保留 FINISH 到下一 SLM trigger 的完整 gap，额外等待图案稳定后再曝光。
+        per_frame_span = delay_samples + exposure_samples + gap_samples
         sample_count = (guard_samples * 2) + (frame_count * per_frame_span)
         # 6) ``role_matrix`` 仅在诊断模式下分配；生产路径直接累加到 packed 数组。
         matrix = (
@@ -228,14 +236,17 @@ class NIDaqWaveformBuilder:
         else:
             packed[:] |= line_bits["slm_enable_line"]
 
-        # 10) 记录每帧 start/end sample index，便于元数据与时序分析。
+        # 10) 记录 SLM trigger 与相机曝光的采样点，便于对照硬件时序。
+        slm_trigger_starts = []
         frame_starts = []
         frame_ends = []
 
         # 11) 主循环：对每一帧分别填充曝光段（cam+laser）与 trigger/finish 单脉冲。
         for frame_index in range(frame_count):
-            frame_start = guard_samples + (frame_index * per_frame_span)
+            trigger_start = guard_samples + (frame_index * per_frame_span)
+            frame_start = trigger_start + delay_samples
             frame_end = frame_start + exposure_samples
+            slm_trigger_starts.append(trigger_start)
             frame_starts.append(frame_start)
             frame_ends.append(frame_end)
 
@@ -249,7 +260,7 @@ class NIDaqWaveformBuilder:
                 )
 
             # 11b) SLM trigger / finish 单脉冲；``min`` 防止脉冲超过 sample_count 边界。
-            trigger_end = min(frame_start + edge_pulse_samples, sample_count)
+            trigger_end = min(trigger_start + edge_pulse_samples, sample_count)
             finish_end = min(frame_end + edge_pulse_samples, sample_count)
             # 11c) 当 finish 脉冲长度超过帧间间隔，下一帧的 trigger 会和上一帧 finish 重叠 → 警告。
             if frame_index < frame_count - 1 and edge_pulse_samples > gap_samples:
@@ -261,10 +272,10 @@ class NIDaqWaveformBuilder:
                 warnings.append("slm_finish pulse is clipped at the end of the waveform.")
             # 11e) 把 trigger / finish 高电平写入对应数组（诊断或生产路径分别处理）。
             if include_role_matrix:
-                matrix["slm_trigger_line"][frame_start:trigger_end] = 1
+                matrix["slm_trigger_line"][trigger_start:trigger_end] = 1
                 matrix["slm_finish_line"][frame_end:finish_end] = 1
             else:
-                packed[frame_start:trigger_end] |= line_bits["slm_trigger_line"]
+                packed[trigger_start:trigger_end] |= line_bits["slm_trigger_line"]
                 packed[frame_end:finish_end] |= line_bits["slm_finish_line"]
 
         # 12) 诊断模式下用 role_matrix 重新打包 packed 数组，保证两路语义一致。
@@ -279,6 +290,8 @@ class NIDaqWaveformBuilder:
             "edge_pulse_samples": edge_pulse_samples,
             "inter_frame_gap_samples": gap_samples,
             "slm_enable_guard_samples": guard_samples,
+            "slm_trigger_start_samples": slm_trigger_starts,
+            "slm_trigger_to_exposure_delay_samples": delay_samples,
             "frame_start_samples": frame_starts,
             "frame_end_samples": frame_ends,
             "active_laser_role": active_laser_role,
@@ -305,10 +318,9 @@ class NIDaqWaveformBuilder:
     ) -> WaveformPlan:
         """Generate the single-frame z-scan TTL waveform.
 
-        ``slm_enable`` is asserted at sample 0, then after
-        ``timing.slm_enable_guard_us`` the SLM trigger edge, camera trigger and
-        requested laser window start together. The z-scan RO is not FINISH-looped,
-        so this waveform deliberately leaves ``slm_finish`` low.
+        ``slm_enable`` leads the SLM trigger by the activation guard. The camera
+        and laser share a full exposure window after the pattern settling delay.
+        The fixed three-phase RO runs once with ``slm_finish`` low.
         """
         validate_daq_line_config(daq_config)
         if exposure_us <= 0:
@@ -322,10 +334,12 @@ class NIDaqWaveformBuilder:
         edge_pulse_samples = self._us_to_samples(timing.edge_pulse_us, timing.sample_rate_hz)
         exposure_samples = self._us_to_samples(exposure_us, timing.sample_rate_hz)
         guard_samples = self._us_to_samples(timing.slm_enable_guard_us, timing.sample_rate_hz)
-        sample_count = (guard_samples * 2) + exposure_samples
-        frame_start = guard_samples
+        delay_samples = slm_trigger_to_exposure_delay_samples(timing.sample_rate_hz)
+        trigger_start = guard_samples
+        frame_start = trigger_start + delay_samples
         frame_end = frame_start + exposure_samples
-        trigger_end = min(frame_start + edge_pulse_samples, sample_count)
+        sample_count = frame_end + guard_samples
+        trigger_end = min(trigger_start + edge_pulse_samples, sample_count)
         warnings: list[str] = []
         if exposure_samples < edge_pulse_samples:
             warnings.append("z-scan exposure is shorter than the trigger pulse width.")
@@ -352,13 +366,13 @@ class NIDaqWaveformBuilder:
 
         if include_role_matrix:
             matrix["slm_enable_line"][:frame_end] = 1
-            matrix["slm_trigger_line"][frame_start:trigger_end] = 1
+            matrix["slm_trigger_line"][trigger_start:trigger_end] = 1
             matrix["camera_trigger_line"][frame_start:frame_end] = 1
             matrix[active_laser_role][frame_start:frame_end] = 1
             packed = self._pack_port_values(daq_config, matrix, sample_count)
         else:
             packed[:frame_end] |= line_bits["slm_enable_line"]
-            packed[frame_start:trigger_end] |= line_bits["slm_trigger_line"]
+            packed[trigger_start:trigger_end] |= line_bits["slm_trigger_line"]
             packed[frame_start:frame_end] |= line_bits["camera_trigger_line"] | line_bits[active_laser_role]
 
         duration_s = sample_count / float(timing.sample_rate_hz)
@@ -369,6 +383,8 @@ class NIDaqWaveformBuilder:
             "sample_rate_hz": timing.sample_rate_hz,
             "edge_pulse_samples": edge_pulse_samples,
             "slm_enable_guard_samples": guard_samples,
+            "slm_trigger_start_samples": [trigger_start],
+            "slm_trigger_to_exposure_delay_samples": delay_samples,
             "frame_start_samples": [frame_start],
             "frame_end_samples": [frame_end],
             "laser_wavelength_nm": laser_wavelength_nm,

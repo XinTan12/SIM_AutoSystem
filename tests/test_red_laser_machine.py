@@ -106,8 +106,9 @@ class RedLaserWaveformTests(unittest.TestCase):
         )
         # 647 与 638 一样落到中性红光角色，拉同一条 line 12。
         self.assertEqual(plan.metadata["active_laser_role"], "laser_red_line")
-        # bit0(SLM enable)+bit1(SLM trigger)+bit8(camera)+bit12(red) = 1+2+256+4096 = 4355。
-        self.assertEqual(int(plan.packed_port_values[1]), 4355)
+        # 相机和红光在 SLM trigger 后的一个采样点一起拉高。
+        self.assertEqual(int(plan.packed_port_values[1]), 1 + 2)
+        self.assertEqual(int(plan.packed_port_values[2]), 1 + 256 + 4096)
 
 
 class _RedLaserHost(QtWidgets.QWidget):
@@ -116,10 +117,13 @@ class _RedLaserHost(QtWidgets.QWidget):
     def __init__(self, legacy_main, red_laser_nm=638, selected_laser_nm=488):
         super().__init__()
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
+        from sim_control.live_view import SimLiveViewWindow
 
         self._legacy_main = legacy_main
         self.ui = Ui_Single_Cell_Sorting()
         self.ui.setupUi(self)
+        self.live_view = SimLiveViewWindow(self)
+        self.ui.cmb_sCMOS_laser = self.live_view.ui.cmb_sCMOS_laser
         self.sim_app_config = types.SimpleNamespace(
             red_laser_nm=red_laser_nm,
             selected_laser_nm=selected_laser_nm,

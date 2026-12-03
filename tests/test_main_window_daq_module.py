@@ -1,10 +1,10 @@
-"""主 GUI DAQ 模块（位于 Z-Scan 与 Recon 之间）的回归测试。
+"""主 GUI DAQ 页的回归测试。
 
 复用 ``test_main_window_zscan_module`` 的 stub/host 模式：持有真实 Ui 的 QWidget 宿主，把待测
 ``MainWindow`` 方法以 ``legacy_main.MainWindow.<m>(host)`` 直接调用，外部依赖打桩。
 
 覆盖：控件存在、8 路线位下拉从配置初始化、测试目标下拉（5 脉冲 + SIM采集 + SLM激活时序）、
-插入顺序（Save Path < SLM < Z-Scan < DAQ < Recon）、幂等、配置改值往返（写回 + 落盘 + 同步
+页签位置、幂等、配置改值往返（写回 + 落盘 + 同步
 controller + 刷新摘要）、DAQ 测试按钮的 B1 安全互锁（关 immediate-live + 暂停 preview + 结束恢复）、
 与 SIM9 采集互斥。注意：用 ``_PulseTestWorker`` / ``QThread`` 的 fake 替身，断言状态转换而不真正跑硬件。
 """
@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONTROL_ROOT = PROJECT_ROOT / "control_wangbo"
@@ -30,6 +30,7 @@ sys.modules.setdefault("mvsdk", types.ModuleType("mvsdk"))
 sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
 
 from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting  # noqa: E402
+from tests.test_ui_regressions import _combo_text_width, _wait_for_qt_condition, load_windows_gui_fonts  # noqa: E402
 from sim_control.models import AppConfig  # noqa: E402
 
 legacy_main = importlib.import_module("control_wangbo.main")
@@ -172,6 +173,7 @@ class MainWindowDaqModuleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        load_windows_gui_fonts()
 
     # ---- UI 结构 ----
     def test_module_controls_exist(self):
@@ -242,28 +244,18 @@ class MainWindowDaqModuleTests(unittest.TestCase):
         finally:
             host.close()
 
-    def test_layout_widths_fonts_columnstretch_and_geometry(self):
-        """布局微调：DAQ 8 通道改 label-on-top（标签在上/下拉在下、2 列）+ 删 Device 标签 + SIM 列收窄。"""
+    def test_daq_labels_and_line_names_fit_in_two_columns(self):
         host = _DaqHost()
         try:
             host.setup_sim_daq_module()
             ui = host.ui
-            # 8 线位下拉 minWidth 120（容纳完整 "Dev1/port0/line12"）
-            for name in (
-                "cmb_main_daq_slm_enable", "cmb_main_daq_slm_trigger", "cmb_main_daq_slm_finish",
-                "cmb_main_daq_camera_trigger", "cmb_main_daq_laser_405", "cmb_main_daq_laser_488",
-                "cmb_main_daq_laser_561", "cmb_main_daq_laser_red",
-            ):
-                self.assertEqual(getattr(ui, name).minimumWidth(), 120, name)
-            # 字体：标签 10pt / 控件 12pt / 按钮 10pt（与 SIM Camera Settings 一致）
-            self.assertEqual(ui.lbl_main_daq_slm_enable.font().pointSize(), 10)
-            self.assertEqual(ui.cmb_main_daq_slm_enable.font().pointSize(), 12)
-            self.assertEqual(ui.btn_main_daq_refresh.font().pointSize(), 10)
-            # 2 列 label-on-top：两通道列（左 SLM/Cam-Trig、右 Laser）等分余量、宽度一致
+            ui.tabWidget_simConfiguration.setCurrentWidget(ui.tab_sim_daq)
+            host.show()
+            self.app.processEvents()
+
             grid = ui.gridLayout_daq
             self.assertEqual(grid.columnCount(), 2)
             self.assertEqual([grid.columnStretch(i) for i in range(2)], [1, 1])
-            # label-on-top（用 itemAtPosition 锁布局）：每个通道下拉正上方一格(row-1, 同列)是其文字标签且 10pt
             for cmb_name, lbl_name in (
                 ("cmb_main_daq_slm_enable", "lbl_main_daq_slm_enable"),
                 ("cmb_main_daq_laser_405", "lbl_main_daq_laser_405"),
@@ -279,7 +271,12 @@ class MainWindowDaqModuleTests(unittest.TestCase):
                 item_above = grid.itemAtPosition(row - 1, col)
                 self.assertIsNotNone(item_above, cmb_name)
                 self.assertIs(item_above.widget(), getattr(ui, lbl_name), cmb_name)
-                self.assertEqual(item_above.widget().font().pointSize(), 10)
+                self.assertTrue(combo.isVisible(), cmb_name)
+                self.assertGreaterEqual(
+                    _combo_text_width(combo),
+                    combo.fontMetrics().horizontalAdvance(combo.currentText()),
+                    cmb_name,
+                )
             # 第一行 "Device" 标签已删除（Device 下拉 + Refresh 仍在跨 2 列的 HBox 内）
             self.assertFalse(hasattr(ui, "lbl_main_daq_device"))
             # Device 行是跨 2 列的嵌套 HBox（设备下拉+Refresh+红光标签/下拉+spacer），防回退为平铺
@@ -289,40 +286,68 @@ class MainWindowDaqModuleTests(unittest.TestCase):
             self.assertGreaterEqual(ui.hbox_daq_device.indexOf(ui.lbl_main_red_laser), 0)
             self.assertIs(grid.itemAtPosition(9, 0).layout(), ui.hbox_daq_test)
             self.assertIs(grid.itemAtPosition(10, 0).widget(), ui.lbl_main_daq_status)
-            # DAQ Test 行：删 "Test" 标签；下拉固定 235、按钮 "Test" 固定 52（同一行完整显示）。
+            self.assertEqual(grid.rowStretch(10), 1)
+            self.assertTrue(ui.lbl_main_daq_status.alignment() & QtCore.Qt.AlignTop)
             self.assertFalse(hasattr(ui, "lbl_main_daq_test"))
-            self.assertEqual(ui.cmb_main_daq_test_target.maximumWidth(), 235)
-            self.assertEqual(ui.btn_main_daq_test.maximumWidth(), 52)
-            # 设备行使用文字按钮，设备和红光下拉均限宽 60。
+            self.assertEqual(ui.cmb_main_daq_test_target.sizePolicy().horizontalPolicy(), QtWidgets.QSizePolicy.Expanding)
             self.assertEqual(ui.btn_main_daq_refresh.text(), "Refresh")
-            self.assertEqual(ui.btn_main_daq_refresh.minimumWidth(), 36)
-            self.assertEqual(ui.btn_main_daq_refresh.maximumWidth(), 60)
             self.assertEqual(ui.lbl_main_red_laser.text(), "Laser Red:")
-            self.assertEqual(ui.lbl_main_red_laser.maximumWidth(), 60)
-            self.assertEqual(ui.cmb_main_daq_device.minimumWidth(), 40)
-            self.assertEqual(ui.cmb_main_daq_device.maximumWidth(), 60)
-            self.assertEqual(ui.cmb_main_red_laser.maximumWidth(), 60)
-            # SIM Configuration 及相邻摘要列的静态几何。
-            self.assertEqual(ui.grp_simConfiguration.geometry().width(), 330)
-            self.assertEqual(ui.layoutWidget_simConfiguration.geometry().width(), 355)
-            self.assertEqual(ui.grp_simSummary.geometry().x(), 809)
+            self.assertAlmostEqual(
+                ui.cmb_main_daq_slm_enable.width(), ui.cmb_main_daq_laser_405.width(), delta=1,
+            )
+            self.assertLess(ui.cmb_main_daq_test_target.geometry().right(), ui.btn_main_daq_test.x())
         finally:
             host.close()
 
-    def test_module_inserted_between_zscan_and_recon(self):
+    def test_daq_module_is_in_the_fourth_tab(self):
         host = _DaqHost()
         try:
             host.setup_sim_daq_module()
-            layout = host.ui.verticalLayout_simConfiguration
-            idx_zscan = layout.indexOf(host.ui.grp_zscan)
-            idx_daq = layout.indexOf(host.ui.grp_daq)
-            idx_recon = layout.indexOf(host.ui.grp_recon)
-            idx_save_path = layout.indexOf(host.ui.grp_savePath)
-            self.assertFalse(hasattr(host.ui, "grp_simRuntime"))
-            self.assertEqual(idx_save_path, 0)
-            self.assertLess(idx_zscan, idx_daq)
-            self.assertLess(idx_daq, idx_recon)
-            self.assertEqual(idx_daq, 3)
+            ui = host.ui
+            self.assertIs(ui.tab_sim_daq.widget(), ui.grp_daq)
+            self.assertIs(ui.tabWidget_simConfiguration.widget(3), ui.tab_sim_daq)
+        finally:
+            host.close()
+
+    def test_long_daq_status_is_fully_readable_by_scrolling_the_tab(self):
+        host = _DaqHost()
+        try:
+            host.setup_sim_daq_module()
+            ui = host.ui
+            scroll_area = ui.tab_sim_daq
+            ui.tabWidget_simConfiguration.setCurrentWidget(scroll_area)
+            host.show()
+            self.app.processEvents()
+            status = ui.lbl_main_daq_status
+            status.setText(
+                "DAQ test failed: The requested operation could not be completed.\n"
+                "Possible reason(s): The specified resource is reserved by another task.\n"
+                "Device: Dev1\n"
+                "Task Name: SIM9 Waveform Output\n"
+                "Requested physical channels:\n"
+                + "".join(
+                    f"Dev1/port0/line{line}: The line is reserved by another digital output task.\n"
+                    "  Device: Dev1, physical port: port0\n"
+                    "  Task Name: SIM9 Waveform Output\n"
+                    "  Status Code: -50103\n"
+                    for line in (0, 1, 2, 8, 9, 10, 11, 12)
+                )
+                + "Physical port: Dev1/port0\n"
+                "Action: check the task associated with these channels.\n"
+                "Status Code: -50103"
+            )
+            vertical = scroll_area.verticalScrollBar()
+            horizontal = scroll_area.horizontalScrollBar()
+            self.assertTrue(
+                _wait_for_qt_condition(lambda: status.height() >= status.heightForWidth(status.width())),
+                "The DAQ status label did not grow to fit its text",
+            )
+            self.assertGreater(vertical.maximum(), 0)
+            vertical.setValue(vertical.maximum())
+            horizontal.setValue(horizontal.maximum())
+            self.app.processEvents()
+            viewport = scroll_area.viewport()
+            self.assertTrue(viewport.rect().contains(status.mapTo(viewport, status.rect().bottomRight())))
         finally:
             host.close()
 

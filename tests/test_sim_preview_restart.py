@@ -47,9 +47,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
-from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
+from PyQt5 import QtCore, QtTest, QtWidgets
 
-from tests.test_ui_regressions import load_windows_gui_fonts
+from tests.test_ui_regressions import _combo_text_width, load_windows_gui_fonts
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -390,7 +390,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         )
         window._loading_configure_settings = False
         window._sim_raw_pending_save_specs = {}
-        window.sim_last_preview_frame = None
         window.save_current_settings_to_default = mock.Mock()
         window.stop_immediate_live_mode = mock.Mock()
         window._immediate_live_active_or_pending = mock.Mock(return_value=False)
@@ -545,7 +544,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             host.show()
             self.app.processEvents()
             ui = window.ui
-            self.assertEqual(QtGui.QFontInfo(ui.lbl_main_savePath_preview.font()).family(), "Arial")
+            self.assertEqual(ui.lbl_main_savePath_preview.font().family(), "Segoe UI")
             for suffix in ("cell", "mito-3.5-cos7-night-experiment-field-05-zstack", "W" * 240):
                 with self.subTest(suffix_length=len(suffix)):
                     window._set_sim_save_path_controls(
@@ -556,12 +555,7 @@ class SimPreviewRestartTests(unittest.TestCase):
                     folder = ui.edit_main_savePath_folder
                     browse = ui.btn_main_savePath_browse
                     objective = ui.cmb_main_savePath_objective
-                    option = QtWidgets.QStyleOptionComboBox()
-                    objective.initStyleOption(option)
-                    objective_text = objective.style().subControlRect(
-                        QtWidgets.QStyle.CC_ComboBox, option,
-                        QtWidgets.QStyle.SC_ComboBoxEditField, objective,
-                    )
+                    objective_text_width = _combo_text_width(objective)
                     self.assertEqual(
                         [objective.itemText(index) for index in range(objective.count())],
                         ["100X NA1.49 Oil", "100X NA1.35 Sil", "60X NA1.2 WI"],
@@ -569,7 +563,7 @@ class SimPreviewRestartTests(unittest.TestCase):
                     for index in range(objective.count()):
                         self.assertLessEqual(
                             objective.fontMetrics().horizontalAdvance(objective.itemText(index)),
-                            objective_text.width(),
+                            objective_text_width,
                         )
                     start_edit = ui.spb_main_savePath_startNumber.lineEdit()
                     self.assertLessEqual(
@@ -578,7 +572,6 @@ class SimPreviewRestartTests(unittest.TestCase):
                     )
                     self.assertFalse(folder.geometry().intersects(browse.geometry()))
                     self.assertLess(folder.geometry().right(), browse.geometry().left())
-                    self.assertEqual(browse.width(), 32)
                     self.assertTrue(ui.grp_savePath.rect().contains(browse.geometry()))
                     self.assertLessEqual(ui.gridLayout_savePath.minimumSize().width(),
                                          ui.grp_savePath.contentsRect().width())
@@ -597,11 +590,12 @@ class SimPreviewRestartTests(unittest.TestCase):
                     if len(suffix) == 240:
                         self.assertIn("\u2026", ui.lbl_main_savePath_preview.text())
                         self.assertIn(suffix, ui.lbl_main_savePath_preview.toolTip())
-                    zscan_container = ui.cmb_main_zscan_direction.parentWidget()
-                    self.assertLessEqual(zscan_container.geometry().bottom(), ui.grp_zscan.height() - 1)
-                    self.assertLessEqual(ui.grp_savePath.geometry().bottom(),
-                                         ui.grp_hardvareConnection_SLM.geometry().top() - 1)
+                    self.assertTrue(ui.tab_sim_savePath.rect().contains(ui.grp_savePath.geometry()))
                     self.assertEqual(window.sim_save_next_number, 42)
+            ui.tabWidget_simConfiguration.setCurrentWidget(ui.tab_sim_zscan)
+            self.app.processEvents()
+            zscan_container = ui.cmb_main_zscan_direction.parentWidget()
+            self.assertTrue(ui.grp_zscan.rect().contains(zscan_container.geometry()))
             window.save_current_settings_to_default.assert_not_called()
         finally:
             host.close()
@@ -615,34 +609,30 @@ class SimPreviewRestartTests(unittest.TestCase):
             self.app.processEvents()
             label = window.ui.lbl_main_savePath_preview
             original = label.text()
+            original_width = label.width()
             full_path = label.toolTip()
-            window.ui.grp_savePath.setFixedWidth(275)
+            host.resize(1120, host.height())
             self.app.processEvents()
             objective = window.ui.cmb_main_savePath_objective
-            option = QtWidgets.QStyleOptionComboBox()
-            objective.initStyleOption(option)
-            objective_text = objective.style().subControlRect(
-                QtWidgets.QStyle.CC_ComboBox, option,
-                QtWidgets.QStyle.SC_ComboBoxEditField, objective,
-            )
             self.assertLessEqual(
                 max(objective.fontMetrics().horizontalAdvance(objective.itemText(i))
                     for i in range(objective.count())),
-                objective_text.width(),
+                _combo_text_width(objective),
             )
+            self.assertLess(label.width(), original_width)
             self.assertNotEqual(label.text(), original)
             self._assert_save_path_preview_fits_two_lines(window)
             self.assertEqual(label.toolTip(), full_path)
 
             old_height = label.height()
-            label.setFont(QtGui.QFont("Arial", 12))
+            original_style = label.styleSheet()
+            label.setStyleSheet("font-size: 17px;")
             self.app.processEvents()
             self.assertGreater(label.height(), old_height)
             self._assert_save_path_preview_fits_two_lines(window)
             self.assertEqual(label.toolTip(), full_path)
 
-            label.setFont(QtGui.QFont("Arial", 10))
-            window.ui.grp_savePath.setFixedWidth(310)
+            label.setStyleSheet(original_style)
             window.ui.edit_main_savePath_prefix.setText("cell")
             self.app.processEvents()
             self.assertEqual(label.text(), "Next: 42_488_2D-SIM_1.31_10ms_512_100X-NA1.49-Oil_cell.tif")
@@ -1017,6 +1007,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_preview_controller=preview_controller,
             sim_runtime_timing_snapshot={},
             sync_sim_camera_config_from_ui=lambda save_to_disk=True: events.append("sync"),
+            _show_sim_live_view=mock.Mock(),
             ensure_sim_runtime=lambda: None,
             update_sim_camera_action_buttons=lambda: None,
             refresh_sim_settings_summary=lambda: events.append("summary"),
@@ -1034,6 +1025,130 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(camera.exposure_us, 500_000)
         preview_controller.start.assert_called_once_with(applied_camera, timeout_ms=200)
         self.assertEqual(window.sim_runtime_timing_snapshot["recommended_inter_frame_gap_us"], 4800)
+
+    def test_successful_camera_connection_starts_preview_after_releasing_the_connect_worker(self):
+        legacy_main = load_legacy_main_module()
+        for connected, closing in ((True, False), (False, False), (True, True)):
+            with self.subTest(connected=connected, closing=closing):
+                thread = mock.Mock()
+                window = SimpleNamespace(
+                    _cam_connect_thread=thread,
+                    _cam_connect_worker=object(),
+                    _cam_connect_bridge=object(),
+                    _sim_stage_position_closing=closing,
+                    sim_camera_connected=connected,
+                    update_sim_camera_action_buttons=mock.Mock(),
+                    set_sim_camera_controls_enabled=mock.Mock(),
+                    ui=SimpleNamespace(),
+                )
+                window.start_sim_preview = mock.Mock(side_effect=lambda: self.assertIsNone(window._cam_connect_thread))
+
+                legacy_main.MainWindow._on_cam_connect_thread_finished(window, thread)
+                legacy_main.MainWindow._on_cam_connect_thread_finished(window, thread)
+
+                self.assertEqual(window.start_sim_preview.call_count, int(connected and not closing))
+                self.assertEqual(window.set_sim_camera_controls_enabled.call_count, int(connected and not closing))
+                thread.deleteLater.assert_called_once_with()
+
+    def test_closing_live_view_during_configuration_ignores_delayed_start(self):
+        legacy_main = load_legacy_main_module()
+        callbacks = []
+        preview_controller = SimpleNamespace(start=mock.Mock())
+        window = SimpleNamespace(
+            sim_acquisition_in_progress=False,
+            sim_camera_connected=True,
+            sim_preview_active=False,
+            sim_preview_requested=False,
+            sim_preview_stop_in_progress=False,
+            sim_app_config=SimpleNamespace(
+                camera=SimpleNamespace(exposure_us=5000),
+                backend=SimpleNamespace(simulation_mode=False),
+            ),
+            sim_preview_controller=preview_controller,
+            sync_sim_camera_config_from_ui=mock.Mock(),
+            ensure_sim_runtime=lambda: None,
+            update_sim_camera_action_buttons=mock.Mock(),
+            _show_sim_live_view=mock.Mock(),
+            _start_sim_camera_config_apply=lambda config, start, error: callbacks.append((config, start)) or True,
+            stop_sim_preview=mock.Mock(),
+        )
+
+        with mock.patch.object(legacy_main.MainWindow, "_async_sim_hardware_available", return_value=True):
+            self.assertTrue(legacy_main.MainWindow.start_sim_preview(window))
+        legacy_main.MainWindow._abort_sim_live_view(window)
+        config, start = callbacks.pop()
+        start(config)
+
+        self.assertTrue(window.sim_camera_connected)
+        self.assertFalse(window.sim_preview_requested)
+        preview_controller.start.assert_not_called()
+        window.stop_sim_preview.assert_called_once_with(wait=False, clear_restart=True, clear_display=True)
+
+    def test_closing_live_view_during_an_acquisition_cancels_only_preview_resume(self):
+        legacy_main = load_legacy_main_module()
+        window = SimpleNamespace(
+            sim_camera_connected=True,
+            sim_acquisition_in_progress=True,
+            sim_preview_requested=True,
+            sim_preview_restart_requested=True,
+            sim_resume_preview_after_acquisition=True,
+            _daq_test_resume_preview=True,
+            sim_preview_window=mock.Mock(),
+            stop_sim_preview=mock.Mock(),
+            update_sim_camera_action_buttons=mock.Mock(),
+        )
+
+        legacy_main.MainWindow._abort_sim_live_view(window)
+
+        self.assertTrue(window.sim_camera_connected)
+        self.assertTrue(window.sim_acquisition_in_progress)
+        self.assertFalse(window.sim_preview_requested)
+        self.assertFalse(window.sim_preview_restart_requested)
+        self.assertFalse(window.sim_resume_preview_after_acquisition)
+        self.assertFalse(window._daq_test_resume_preview)
+        window.stop_sim_preview.assert_not_called()
+
+    def test_camera_disconnect_blocks_preview_and_camera_settings_while_in_flight(self):
+        legacy_main = load_legacy_main_module()
+        jobs = []
+        window = SimpleNamespace(
+            sim_camera_connected=True,
+            sim_preview_active=False,
+            sim_preview_stop_in_progress=False,
+            sim_acquisition_in_progress=False,
+            sim_app_config=SimpleNamespace(backend=SimpleNamespace(simulation_mode=False)),
+            sim_acquisition_controller=SimpleNamespace(disconnect_camera=mock.Mock()),
+            ensure_sim_runtime=mock.Mock(),
+            set_sim_camera_controls_enabled=mock.Mock(),
+            update_sim_camera_action_buttons=mock.Mock(),
+            _show_sim_live_view=mock.Mock(),
+            sync_sim_camera_config_from_ui=mock.Mock(),
+        )
+
+        def enqueue(_owner, _operation, _success, error, _title):
+            jobs.append(error)
+            return True
+
+        with (
+            mock.patch.object(legacy_main.MainWindow, "_async_sim_hardware_available", return_value=True),
+            mock.patch.object(legacy_main.MainWindow, "_start_sim_hardware_command", side_effect=enqueue),
+            mock.patch.object(legacy_main.qw.QMessageBox, "warning"),
+        ):
+            self.assertTrue(legacy_main.MainWindow.btn_sCMOS_connection_function(window))
+            self.assertTrue(window._sim_camera_disconnecting)
+            legacy_main.MainWindow.btn_sCMOS_connection_function(window)
+            self.assertFalse(legacy_main.MainWindow.start_sim_preview(window))
+            legacy_main.MainWindow.on_sim_camera_setting_changed(window)
+            self.assertFalse(legacy_main.MainWindow._start_sim_camera_config_apply(window, object()))
+            self.assertEqual(legacy_main.MainWindow.apply_connected_sim_camera_config(window), {})
+            self.assertEqual(len(jobs), 1)
+            jobs[0]("disconnect failed")
+
+        window._show_sim_live_view.assert_not_called()
+        window.sync_sim_camera_config_from_ui.assert_not_called()
+        self.assertFalse(window._sim_camera_disconnecting)
+        self.assertTrue(window.sim_camera_connected)
+        self.assertEqual(window.set_sim_camera_controls_enabled.call_args_list, [mock.call(False), mock.call(True)])
 
     def test_size_dropdown_activation_centers_1024_roi_on_2048_sensor(self):
         legacy_main = load_legacy_main_module()
@@ -1128,7 +1243,6 @@ class SimPreviewRestartTests(unittest.TestCase):
             stop_sim_preview=lambda: blocking_stop_calls.append("stop"),
             start_sim_preview=lambda: starts.append("start"),
             update_sim_camera_action_buttons=lambda: None,
-            ui=SimpleNamespace(lb_sCMOS_FPSshow=LabelSpy()),
         )
 
         legacy_main.MainWindow.restart_sim_preview_with_current_settings(window)
@@ -1142,7 +1256,7 @@ class SimPreviewRestartTests(unittest.TestCase):
     def test_preview_stopped_status_restarts_once_when_restart_is_pending(self):
         legacy_main = load_legacy_main_module()
         starts = []
-        fps_label = LabelSpy()
+        live_view = mock.Mock()
         window = SimpleNamespace(
             sim_preview_active=False,
             sim_camera_connected=True,
@@ -1151,20 +1265,19 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_preview_stop_in_progress=True,
             start_sim_preview=lambda: starts.append("start"),
             update_sim_camera_action_buttons=lambda: None,
-            ui=SimpleNamespace(lb_sCMOS_FPSshow=fps_label),
+            sim_preview_window=live_view,
         )
 
         legacy_main.MainWindow.slot_handle_sim_preview_status(window, "preview_stopped", {})
 
         self.assertFalse(window.sim_preview_restart_requested)
         self.assertFalse(window.sim_preview_stop_in_progress)
-        self.assertEqual(fps_label.text, "0")
+        live_view.set_status.assert_called_once_with("Preview paused")
         self.assertEqual(starts, ["start"])
 
     def test_preview_stopped_status_does_not_restart_when_live_request_was_cancelled(self):
         legacy_main = load_legacy_main_module()
         starts = []
-        fps_label = LabelSpy()
         window = SimpleNamespace(
             sim_preview_active=False,
             sim_preview_requested=False,
@@ -1174,14 +1287,12 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_preview_stop_in_progress=True,
             start_sim_preview=lambda: starts.append("start"),
             update_sim_camera_action_buttons=lambda: None,
-            ui=SimpleNamespace(lb_sCMOS_FPSshow=fps_label),
         )
 
         legacy_main.MainWindow.slot_handle_sim_preview_status(window, "preview_stopped", {})
 
         self.assertFalse(window.sim_preview_restart_requested)
         self.assertFalse(window.sim_preview_stop_in_progress)
-        self.assertEqual(fps_label.text, "0")
         self.assertEqual(starts, [])
 
     def test_preview_started_status_starts_poll_timer_and_resets_last_sequence(self):
@@ -1190,8 +1301,9 @@ class SimPreviewRestartTests(unittest.TestCase):
         controller = SimpleNamespace(frame_poll_interval_ms=40)
         window = SimpleNamespace(
             sim_preview_active=False,
+            sim_preview_requested=True,
             sim_preview_restart_requested=True,
-            sim_preview_stop_in_progress=True,
+            sim_preview_stop_in_progress=False,
             sim_preview_controller=controller,
             sim_preview_poll_timer=timer,
             sim_last_preview_sequence=17,
@@ -1205,6 +1317,23 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertFalse(window.sim_preview_stop_in_progress)
         self.assertEqual(window.sim_last_preview_sequence, -1)
         self.assertEqual(timer.start_calls, [40])
+
+    def test_late_preview_started_status_does_not_reactivate_cancelled_view(self):
+        legacy_main = load_legacy_main_module()
+        timer = TimerSpy()
+        window = SimpleNamespace(
+            sim_preview_requested=False,
+            sim_preview_active=False,
+            sim_preview_started_confirmed=False,
+            sim_preview_stop_in_progress=True,
+            sim_preview_poll_timer=timer,
+        )
+
+        legacy_main.MainWindow.slot_handle_sim_preview_status(window, "preview_started", {})
+
+        self.assertFalse(window.sim_preview_active)
+        self.assertFalse(window.sim_preview_started_confirmed)
+        self.assertEqual(timer.start_calls, [])
 
     def test_update_sim_camera_action_buttons_keeps_abort_label_while_live_restart_is_pending(self):
         legacy_main = load_legacy_main_module()
@@ -1267,7 +1396,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_last_preview_sequence=9,
             _clear_sim_preview_display=mock.Mock(),
             update_sim_camera_action_buttons=lambda: None,
-            ui=SimpleNamespace(lb_sCMOS_FPSshow=LabelSpy()),
+            sim_preview_window=mock.Mock(),
         )
 
         legacy_main.MainWindow.stop_sim_preview(window, wait=False, clear_restart=True)
@@ -1275,7 +1404,7 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(timer.stop_calls, 1)
         self.assertEqual(window.sim_last_preview_sequence, -1)
         self.assertEqual(controller.stop_calls, [False])
-        self.assertEqual(window.ui.lb_sCMOS_FPSshow.text, "0")
+        window.sim_preview_window.set_status.assert_called_once_with("Preview paused")
         window._clear_sim_preview_display.assert_not_called()
 
     def test_stop_sim_preview_clears_display_only_when_requested(self):
@@ -1292,7 +1421,6 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_last_preview_sequence=9,
             _clear_sim_preview_display=clear_display,
             update_sim_camera_action_buttons=lambda: None,
-            ui=SimpleNamespace(lb_sCMOS_FPSshow=LabelSpy()),
         )
 
         legacy_main.MainWindow.stop_sim_preview(
@@ -2300,6 +2428,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             ensure_sim_runtime=lambda: None,
             set_sim_camera_controls_enabled=lambda enabled: None,
             update_sim_camera_action_buttons=lambda: None,
+            start_sim_preview=mock.Mock(),
             refresh_sim_settings_summary=lambda: None,
             sim_runtime_timing_snapshot={},
             ui=SimpleNamespace(
@@ -2595,6 +2724,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             ensure_sim_runtime=lambda: None,
             set_sim_camera_controls_enabled=lambda enabled: None,
             update_sim_camera_action_buttons=lambda: None,
+            start_sim_preview=mock.Mock(),
             refresh_sim_settings_summary=lambda: None,
             ui=SimpleNamespace(
                 btn_sCMOS_connection=mock.MagicMock(),
@@ -2789,7 +2919,7 @@ class SimPreviewControllerTests(unittest.TestCase):
 
             def read_preview_frame(self, timeout_ms=100):
                 time.sleep(0.02)
-                return [[0]]
+                return np.array([[0]], dtype=np.uint16)
 
             def stop_preview(self):
                 self.preview_active = False
@@ -2802,7 +2932,7 @@ class SimPreviewControllerTests(unittest.TestCase):
 
         try:
             controller.start(CameraConfig(), timeout_ms=10)
-            QtTest.QTest.qWait(100)
+            self.assertTrue(_wait_for_condition(lambda: "preview_started" in statuses))
 
             controller.stop(wait=False)
 
@@ -2840,7 +2970,7 @@ class SimPreviewControllerTests(unittest.TestCase):
 
             def read_preview_frame(self, timeout_ms=100):
                 time.sleep(0.01)
-                return [[self.start_calls]]
+                return np.array([[self.start_calls]], dtype=np.uint16)
 
             def stop_preview(self):
                 self.preview_active = False
@@ -2892,150 +3022,61 @@ class SimPreviewPollingTests(unittest.TestCase):
         if cls.app is None:
             cls.app = QtWidgets.QApplication([])
 
-    def test_poll_latest_sim_preview_frame_renders_only_latest_snapshot(self):
+    def test_poll_latest_sim_preview_frame_sends_only_the_latest_raw_snapshot(self):
         legacy_main = load_legacy_main_module()
         from sim_control.preview import SimPreviewController
 
-        class FakeCamera:
-            preview_active = False
-
-        controller = SimPreviewController(FakeCamera())
-        rendered_frames = []
-        fps_label = LabelSpy()
+        controller = SimPreviewController(SimpleNamespace(preview_active=False))
+        live_view = mock.Mock()
+        live_view.isVisible.return_value = True
+        live_view.isMinimized.return_value = False
         window = SimpleNamespace(
             sim_preview_controller=controller,
             sim_last_preview_sequence=-1,
-            _render_sim_preview_frame=lambda frame, copy_cached_frame=True: rendered_frames.append(frame.copy()),
-            ui=SimpleNamespace(lb_sCMOS_FPSshow=fps_label),
+            sim_preview_window=live_view,
         )
-
+        latest_frame = np.array([[56535]], dtype=np.uint16)
         try:
-            with mock.patch("sim_control.preview.time.perf_counter", side_effect=[3.0, 3.1, 3.2]):
-                controller._worker.publish_preview_frame(np.array([[1]], dtype=np.uint16), fps=1)
-                controller._worker.publish_preview_frame(np.array([[2]], dtype=np.uint16), fps=2)
-                controller._worker.publish_preview_frame(np.array([[3]], dtype=np.uint16), fps=3)
+            controller._worker.publish_preview_frame(np.array([[1]], dtype=np.uint16), fps=1)
+            controller._worker.publish_preview_frame(np.array([[2]], dtype=np.uint16), fps=2)
+            controller._worker.publish_preview_frame(latest_frame, fps=3)
 
             legacy_main.MainWindow.poll_latest_sim_preview_frame(window)
             legacy_main.MainWindow.poll_latest_sim_preview_frame(window)
 
             self.assertEqual(window.sim_last_preview_sequence, 3)
-            self.assertEqual(fps_label.text, "3")
-            self.assertEqual(len(rendered_frames), 1)
-            np.testing.assert_array_equal(rendered_frames[0], np.array([[3]], dtype=np.uint16))
+            live_view.set_frame.assert_called_once()
+            frame, fps = live_view.set_frame.call_args.args
+            self.assertIs(frame, latest_frame)
+            self.assertEqual(fps, 3)
         finally:
-            controller._thread.quit()
-            controller._thread.wait(2000)
+            self.assertTrue(controller.shutdown(wait=True))
 
-    def test_render_sim_preview_frame_uses_uint16_full_range_when_auto_is_unchecked(self):
+    def test_minimized_preview_leaves_the_latest_frame_available(self):
         legacy_main = load_legacy_main_module()
-        label = QtWidgets.QLabel()
-        label.resize(16, 16)
-        frame = np.array([[0, 1000], [2000, 3000]], dtype=np.uint16)
-        manual_result = np.array([[0, 85], [170, 255]], dtype=np.uint8)
-        calls = []
+        live_view = mock.Mock()
+        live_view.isVisible.return_value = True
+        live_view.isMinimized.return_value = True
+        controller = mock.Mock()
         window = SimpleNamespace(
-            ui=SimpleNamespace(
-                lb_sCMOS_cameraView=label,
-                lbl_sCMOS_maxRawValue=LabelSpy(),
-                chb_sCMOS_autoContrast=SimpleNamespace(isChecked=lambda: False),
-            ),
-            sim_auto_contrast_state=object(),
-            sim_last_preview_frame=None,
+            sim_preview_controller=controller,
+            sim_preview_window=live_view,
         )
 
-        with mock.patch.object(
-            legacy_main,
-            "fast_preview_uint16_to_uint8",
-            side_effect=lambda input_frame, output_size, **kwargs: calls.append(
-                ("fast", input_frame.copy(), output_size, kwargs)
-            )
-            or manual_result,
-        ) as fast:
-            legacy_main.MainWindow._render_sim_preview_frame(window, frame)
+        legacy_main.MainWindow.poll_latest_sim_preview_frame(window)
 
-        fast.assert_called_once()
-        self.assertEqual(calls[0][2], (16, 16))
-        self.assertEqual(calls[0][3]["gray_max"], 65535)
-        self.assertFalse(calls[0][3]["auto_contrast"])
-        self.assertEqual(window.ui.lbl_sCMOS_maxRawValue.text, "3000")
-        np.testing.assert_array_equal(window.sim_last_preview_frame, frame)
+        controller.take_latest_frame.assert_not_called()
+        live_view.set_frame.assert_not_called()
 
-    def test_render_sim_preview_frame_uses_auto_contrast_when_checked(self):
+    def test_clear_sim_preview_releases_the_display_frame(self):
         legacy_main = load_legacy_main_module()
-        label = QtWidgets.QLabel()
-        label.resize(16, 16)
-        frame = np.array([[0, 1000], [2000, 3000]], dtype=np.uint16)
-        auto_result = np.array([[0, 10], [200, 255]], dtype=np.uint8)
-        state = object()
-        window = SimpleNamespace(
-            ui=SimpleNamespace(
-                lb_sCMOS_cameraView=label,
-                lbl_sCMOS_maxRawValue=LabelSpy(),
-                chb_sCMOS_autoContrast=SimpleNamespace(isChecked=lambda: True),
-            ),
-            sim_auto_contrast_state=state,
-            sim_last_preview_frame=None,
-        )
-
-        with mock.patch.object(
-            legacy_main,
-            "fast_preview_uint16_to_uint8",
-            side_effect=lambda input_frame, output_size, **kwargs: auto_result,
-        ) as fast:
-            legacy_main.MainWindow._render_sim_preview_frame(window, frame)
-
-        fast.assert_called_once()
-        self.assertEqual(fast.call_args.args[1], (16, 16))
-        self.assertIs(fast.call_args.kwargs["auto_state"], state)
-        self.assertTrue(fast.call_args.kwargs["auto_contrast"])
-        self.assertEqual(fast.call_args.kwargs["gray_max"], 65535)
-        self.assertEqual(window.ui.lbl_sCMOS_maxRawValue.text, "3000")
-        np.testing.assert_array_equal(window.sim_last_preview_frame, frame)
-
-    def test_render_sim_preview_frame_reports_raw_uint16_maximum(self):
-        legacy_main = load_legacy_main_module()
-        for maximum in (0, 12345, 65535):
-            with self.subTest(maximum=maximum):
-                camera_view = QtWidgets.QLabel()
-                camera_view.resize(16, 16)
-                maximum_label = LabelSpy()
-                window = SimpleNamespace(
-                    ui=SimpleNamespace(
-                        lb_sCMOS_cameraView=camera_view,
-                        lbl_sCMOS_maxRawValue=maximum_label,
-                        chb_sCMOS_autoContrast=SimpleNamespace(isChecked=lambda: True),
-                    ),
-                    sim_auto_contrast_state=object(),
-                    sim_last_preview_frame=None,
-                )
-                frame = np.array([[0, maximum]], dtype=np.uint16)
-                with mock.patch.object(
-                    legacy_main,
-                    "fast_preview_uint16_to_uint8",
-                    return_value=np.zeros((16, 16), dtype=np.uint8),
-                ):
-                    legacy_main.MainWindow._render_sim_preview_frame(window, frame)
-                self.assertEqual(maximum_label.text, str(maximum))
-
-    def test_clear_sim_preview_resets_raw_maximum_label(self):
-        legacy_main = load_legacy_main_module()
-        maximum_label = LabelSpy()
-        maximum_label.setText("12345")
-        window = SimpleNamespace(
-            ui=SimpleNamespace(
-                lb_sCMOS_cameraView=QtWidgets.QLabel(),
-                lbl_sCMOS_maxRawValue=maximum_label,
-            ),
-            sim_last_preview_frame=np.array([[12345]], dtype=np.uint16),
-            sim_last_preview_sequence=8,
-            sim_auto_contrast_state=SimpleNamespace(reset=mock.Mock()),
-        )
+        live_view = mock.Mock()
+        window = SimpleNamespace(sim_preview_window=live_view, sim_last_preview_sequence=8)
 
         legacy_main.MainWindow._clear_sim_preview_display(window)
 
-        self.assertEqual(maximum_label.text, "--")
-        self.assertIsNone(window.sim_last_preview_frame)
-        window.sim_auto_contrast_state.reset.assert_called_once()
+        self.assertEqual(window.sim_last_preview_sequence, -1)
+        live_view.clear_frame.assert_called_once_with()
 
     def test_sim_camera_gray_max_is_absent_from_settings_and_worker_payload(self):
         legacy_main = load_legacy_main_module()
@@ -3075,8 +3116,9 @@ class SimCameraSpinBoxCommitTests(unittest.TestCase):
             cls.app = QtWidgets.QApplication([])
 
     def test_snapping_exposure_spinbox_uses_bucketed_step_sequence(self):
-        legacy_main = load_legacy_main_module()
-        spinbox = legacy_main.SnappingExposureSpinBox()
+        from sim_control.exposure_spinbox import SnappingExposureSpinBox
+
+        spinbox = SnappingExposureSpinBox()
         spinbox.setRange(1, 10_000)
 
         cases = [

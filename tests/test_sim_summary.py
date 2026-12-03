@@ -167,13 +167,14 @@ class SimSettingsSummaryTests(unittest.TestCase):
         self.assertIn("TIMING_THEORETICAL_MIN_INTER_FRAME_GAP: 5.501 ms", summary)
         self.assertIn("TIMING_INTER_FRAME_GAP_SAFETY_MARGIN: 0.500 ms", summary)
         self.assertIn("TIMING_EFFECTIVE_INTER_FRAME_GAP: 6.001 ms", summary)
+        self.assertIn("DAQ_CAMERA_TRIGGER_LOW_TIME: 6.301 ms", summary)
         self.assertIn("TIMING_FALLBACK_USED: no", summary)
         self.assertIn("TIMING_FALLBACK_REASON: -", summary)
-        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 244.109 ms", summary)
+        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 246.809 ms", summary)
         # 4) 全部 timing 明细后才紧接 ``SIM9_ESTIMATED_TOTAL_TIME``。
         lines = summary.splitlines()
         effective_index = lines.index("TIMING_EFFECTIVE_INTER_FRAME_GAP: 6.001 ms")
-        self.assertEqual(lines[effective_index + 3], "SIM9_ESTIMATED_TOTAL_TIME: 244.109 ms")
+        self.assertEqual(lines[effective_index + 4], "SIM9_ESTIMATED_TOTAL_TIME: 246.809 ms")
         # 5) 末尾固定是只读 Timing 区块，``inter_frame_gap_us`` 使用最终有效值。
         self.assertTrue(
             summary.endswith(
@@ -210,10 +211,11 @@ class SimSettingsSummaryTests(unittest.TestCase):
         self.assertIn("TIMING_THEORETICAL_MIN_INTER_FRAME_GAP: -", summary)
         self.assertIn("TIMING_INTER_FRAME_GAP_SAFETY_MARGIN: -", summary)
         self.assertIn("TIMING_EFFECTIVE_INTER_FRAME_GAP: 50.000 ms", summary)
+        self.assertIn("DAQ_CAMERA_TRIGGER_LOW_TIME: 50.300 ms", summary)
         self.assertIn("TIMING_FALLBACK_USED: yes", summary)
         self.assertIn("TIMING_FALLBACK_REASON: runtime_timing_unavailable", summary)
-        # 2) 总时长 = 2 × 1000 µs 默认 guard + 9 × (10 ms exposure + 50 ms gap) + 10 ms 整理 = 552.000 ms。
-        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 552.000 ms", summary)
+        # 2) 总时长含每帧 0.3 ms SLM 等待和固定 10 ms 整理。
+        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 554.700 ms", summary)
         # 3) 默认间隔显示为 50000 µs；用户在 timing 字段填的 15000 不生效。
         self.assertIn("  inter_frame_gap_us: 50000", summary)
 
@@ -235,9 +237,8 @@ class SimSettingsSummaryTests(unittest.TestCase):
         ten_ms_summary = build_sim_settings_summary(ten_ms_config)
         twenty_ms_summary = build_sim_settings_summary(twenty_ms_config)
 
-        # 2) 数字严格相等：10ms → 550.100 ms；20ms → 640.100 ms。
-        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 550.100 ms", ten_ms_summary)
-        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 640.100 ms", twenty_ms_summary)
+        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 552.800 ms", ten_ms_summary)
+        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 642.800 ms", twenty_ms_summary)
 
     def test_build_sim_settings_summary_uses_valid_calculated_gap_at_or_above_default(self):
         """签名匹配的合法推荐值即使 ≥50 ms 也不得被截短。"""
@@ -250,7 +251,7 @@ class SimSettingsSummaryTests(unittest.TestCase):
         )
 
         # 50_000 与 65_000 都属于合法计算结果；摘要必须保留原值。
-        for recommended_gap_us, expected_total_ms in ((50_000, 552.0), (65_000, 687.0)):
+        for recommended_gap_us, expected_total_ms in ((50_000, 554.7), (65_000, 689.7)):
             with self.subTest(recommended_gap_us=recommended_gap_us):
                 summary = build_sim_settings_summary(
                     config,
@@ -322,7 +323,7 @@ class SimSettingsSummaryTests(unittest.TestCase):
         self.assertIn("TIMING_EFFECTIVE_INTER_FRAME_GAP: 50.000 ms", summary)
         self.assertIn("TIMING_FALLBACK_USED: yes", summary)
         self.assertIn("TIMING_FALLBACK_REASON: camera_config_mismatch", summary)
-        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 552.000 ms", summary)
+        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 554.700 ms", summary)
         self.assertIn("  inter_frame_gap_us: 50000", summary)
 
     def test_build_sim_settings_summary_requires_every_camera_signature_field_to_match(self):
@@ -413,8 +414,8 @@ class SimSettingsSummaryTests(unittest.TestCase):
         self.assertIn("  image_layers: 13", summary)
         self.assertIn("  total_distance_um: 4.800", summary)
         self.assertIn("  estimated_move_only_time_ms: 600.000", summary)
-        # 默认 capture 模型每层波形含 2×1000 µs guard；guard 默认值改动会同步影响该值。
-        self.assertIn("  estimated_move_capture_time_ms: 806.492", summary)
+        # 无采图历史时，每层波形估时包含两个 1000 µs guard 和 300 µs 等待。
+        self.assertIn("  estimated_move_capture_time_ms: 810.392", summary)
         self.assertNotIn("  estimated_scan_time_ms:", summary)
         self.assertNotIn("  exposure_preset_ms:", summary)
         self.assertIn("  actual_exposure_us: 13884", summary)

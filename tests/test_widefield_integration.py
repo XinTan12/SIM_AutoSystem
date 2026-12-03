@@ -13,6 +13,8 @@ import pytest
 import tifffile
 from PyQt5 import QtCore, QtTest, QtWidgets
 
+from tests.test_ui_regressions import load_windows_gui_fonts
+
 from sim_control.adapters import HardwareError
 from sim_control.controller import SimAcquisitionController
 from sim_control.models import AppConfig, BackendConfig, CameraConfig, SimTaskConfig, ZScanConfig
@@ -283,6 +285,7 @@ def test_controller_publishes_cleanup_fault_before_widefield_only_retry(app, con
 
 
 def test_widefield_button_layout_wiring_and_interlock(app, monkeypatch):
+    load_windows_gui_fonts()
     control_root = Path(__file__).resolve().parents[1] / "control_wangbo"
     monkeypatch.syspath_prepend(str(control_root))
     for name in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):
@@ -307,11 +310,8 @@ def test_widefield_button_layout_wiring_and_interlock(app, monkeypatch):
         main.MainWindow._build_sim_immediate_and_acquire_controls(host)
         main.MainWindow._update_widefield_button(host)
         button = host.ui.btn_widefield_acquire
-        led = host.ui.btn_led_connect
-        assert button.geometry() == QtCore.QRect(1370, 66, 100, 36)
-        assert button.parentWidget() is led.parentWidget()
-        assert led.y() - (button.y() + button.height()) == 10
-        assert not button.geometry().intersects(host.ui.grp_simConfiguration.geometry())
+        assert host.ui.panel_sim.isAncestorOf(button)
+        assert button.parentWidget() is host.ui.btn_sim9_acquire.parentWidget()
         assert button.isEnabled()
         button.click()
         trigger.assert_called_once_with(host)
@@ -325,10 +325,15 @@ def test_widefield_button_layout_wiring_and_interlock(app, monkeypatch):
         assert button.isEnabled() and button.text() == "重试关光"
         assert main.MainWindow._sim_runtime_busy(host)
 
-        host.resize(800, 600)
+        host.resize(900, 600)
         host.show()
         app.processEvents()
-        assert host.cellsorting_scroll_area.horizontalScrollBar().maximum() > 0
+        panel = host.ui.panel_sim
+        configuration = host.ui.grp_simConfiguration
+        assert QtCore.QRect(button.mapTo(panel, QtCore.QPoint()), button.size()).bottom() < (
+            configuration.mapTo(panel, QtCore.QPoint()).y()
+        )
+        assert host.cellsorting_scroll_area.horizontalScrollBar().maximum() == 0
         host.cellsorting_scroll_area.ensureWidgetVisible(button)
         assert button.visibleRegion().boundingRect() == button.rect()
     finally:

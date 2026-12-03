@@ -1,4 +1,4 @@
-# SIM_AutoSystem 项目记忆
+﻿# SIM_AutoSystem 项目记忆
 
 ## 使用说明
 - 新对话开始时，必须优先读取本文件、`AGENTS.md` 和 `docs/project_memory/decision_log.md`，作为项目上下文的固定启动步骤。
@@ -33,8 +33,8 @@
 - Pattern 按 mask 六孔中心圆半径命名。1.75 mm 基准之外，支持 1.1–1.8 mm（步长0.1）及 2.0、2.2、2.4、2.6、2.7 mm 的十三套 `2d_<半径>.repz11` 与同名目录，每档36张RepzPro图案、32个sequence、80个RO。SLM 区采用原两行布局，连接/Refresh 在后台实时读取板载 repertoire 名称及 RO 列表，识别唯一受支持半径；通用包名采用 RO 唯一半径，冲突、混合、旧直径或读取失败清空缓存并阻止依赖 SLM 的操作。正式、Z-Scan、找样品和诊断按同一运行快照匹配，任务前复核板载内容，变化后提示刷新。当前全部十四档按f1=180 mm重新生成，内部图片名为F180。全部半径含1.75使用任务级实时估计和按板载半径和 OBJ 计算的怀柔一楼照明 NA，任务快照及启动预热关闭旧saved-params，原配置与标定文件保留。1.75主包80 RO、ZIP及其解包目录38 RO、old包及其目录28 RO。MetroCon核对激活类型并编译烧录后再连接/刷新，实际 mask 由操作者确认。
 - 主 GUI 在 SIM/sCMOS 相机连接成功后自动后台连接共享 Nikon Z 轴并显示两位小数位置；正常每 500 ms 异步刷新，一次只允许一个在途请求。Z 失败保留相机连接，显示未知及 tooltip 原因，每 5 秒重试；相机断开后继续刷新。正式采集/Test/独占 session 使用位置缓存，退出或更换后端时先停止新查询、取消采集并等待在途调用结束后释放设备。
 - 主 GUI 位于“SIM9帧采集”右侧的 LED 区域使用上下两个静态按钮：上方 `LED连接`/`断开LED`，下方输出开关；独立 Qt 串口 worker 支持 KA3005PS，点击连接时匹配唯一 USB `0416:5011`。启动不连接，输出默认 OFF 且禁用，tooltip 明确实际输出尚未回读。schema v20 的本机工作预设仍为默认 2.70 V、0.300 A、OVP/OCP 开启，下次 GUI 启动加载，旧实验 Load 保留本机预设。点击连接及每次 ON 前先确认 OFF，再设置和回读预设/保护；连接成功保持 OFF，点击开关才开启。手动断开确认 OFF 并释放串口后允许重连；未使用或已成功断开的窗口退出不重连，其余情况保留必要补关。启动和退出均无 LED 弹窗，用户点击失败弹错并显示未知、禁用输出、允许重连；关闭期间迟到错误只记日志。预设错误不阻断底层连接/关灯，关闭立即取消准备，不保存或恢复 ON。仿真不连接硬件。
-- 「LED连接」正上方为手动「宽场采集」。相机和 SLM 连接后，按 `SIM Camera Settings` 的波长、曝光和 ROI，在当前位置拍一帧或按 Z-Scan 逐层拍每层一帧。采集用 R11 原生全白，曝光窗内同步触发相机和激光，图像按现有 Save Path 写入独立的宽场 TIFF。
-- 相机方案：Hamamatsu ORCA-Fusion BT，通过 `DCAM-API` / `DCAM-SDK4` 控制。
+- 主 GUI 的「宽场采集」与单帧「采集」和「SIM9帧采集」同组，紧邻 LED 控制。相机和 SLM 连接后，按 `SIM Camera Settings` 的波长、曝光和 ROI，在当前位置拍一帧或按 Z-Scan 逐层拍每层一帧。采集用 R11 原生全白，曝光窗内同步触发相机和激光，图像按现有 Save Path 写入独立的宽场 TIFF。
+- 相机方案：Hamamatsu ORCA-Fusion BT，通过 `DCAM-API` / `DCAM-SDK4` 控制。 共用的真实外触发入口使用全局复位电平触发，核验 DCAM 触发组合后读取时序。Live 和内触发单拍使用 `INTERNAL` 和 `EDGE`。
 - SLM 方案：Kopin / Forth Dimension Displays `QXGA-R11-STR`，通过 `R11CommLib` over WinUSB 控制。
 - DAQ 方案：NI USB-6423，负责输出 `slm_enable_line`、`slm_trigger_line`、`slm_finish_line`、`camera_trigger_line` 和激光触发线的同步 TTL。
 - SIM9 采集只使用 USB-6423 波形输出路径；PXIe-7857R / NI-RIO 相关 Python Host、bitfile 诊断、LabVIEW rebuild 工具和配置入口已从当前主流程移除。
@@ -44,11 +44,14 @@
 - 当前 `.repz11` RO 的 1ms/10ms/50ms 循环能力由 repertoire 内 `[HWA h]` 与 FINISH-controlled loop 定义提供；不要启用占用 SPI_1/SPI_2 的 RO Selection 替代模式。
 - R11 官方时序事实（PD0011CA Table 7-1 p.26 / AN0027AD §3.26 p.33 / sequence timing report PDF）：`[HWA h]` RO 只在 EXT_RUN（即 `slm_enable_line`，SPI_0）拉高后才真正激活，硬件激活时间 `tHWAT = 5~500 µs`；TRIGGER→sequence 开始 `tTSS ≈ 3.5 µs`；1-bit Lit Pair 序列 trigger 后 `illumStart ≈ 270.19 µs` 图案才点亮（48030/48037 timing report 值）；软件 `R11_RpcRoActivate` 后 EXT_RUN 未拉高时激活状态为 `0x54 MHW`（仍在 Maintenance，显示黑屏）。`R11_RpcRoGetActivationState` 已绑定为 `KopinSlmAdapter.get_running_order_activation_state()`；R11CommLib 没有逐帧时间戳/触发计数查询，逐帧真实时序只能靠 sequence timing report、READY/SPO_0 输出 + 示波器或相机 DCAM 时间戳。
 - `timing.slm_enable_guard_us` 默认与推荐值为 `1000 µs`（tHWAT 上限的 2 倍）；配置 schema v9 迁移会把 <1000 的旧值抬到 1000；guard ≤500 µs 时 waveform builder 在 `build()`/`build_z_scan()` 都会发 tHWAT 告警。2026-05-27 DAQ 页 SIM 采集测试第一帧黑帧 + 图案 3+3+2 错位的根因即旧 guard=50 µs 丢失首个 trigger。DAQ 页测试目标新增 `SLM激活时序`：DAQ 拉高 `slm_enable` 后轮询激活状态，实测 enable→ACT 延迟上界（USB 轮询毫秒级粒度）。
-- SIM9 相机帧间 gap 自 2026-08-25 起由当前 ROI/曝光/位深/触发配置下的 DCAM 原始 `TIMING_READOUTTIME`、`TIMING_CYCLICTRIGGERPERIOD`、`TIMING_MINTRIGGERBLANKING` 驱动：`READOUTTIME` 只诊断、不相加；理论整数微秒下界按 `Tb>=MinTB` 与 `Tx<Tc` 时严格 `Tb>Tc-Tx` 计算，再固定加 `500 µs`。三项任一缺失/非法回退 `50_000 µs` 并告警；合法推荐值即使超过 50 ms 也不得截短。runtime timing 必须与设备、ROI、曝光、位深、触发模式完整签名匹配，preview 的固定 1 ms timing 不得污染正式采集。
-- Z-Scan 正式采集采用三态合同：`Enable Z-Scan` 关闭时只在当前位置采一组普通 SIM9；开启且 `Select Focus Plane` 关闭时，仅手动 raw「SIM9帧采集」逐层采完整 SIM9 Z-stack，MCU/重建入口在任何硬件动作前明确阻止；两项都开启时，手动与 MCU 均逐层采三相位积分图、以 SML 离散最大值选焦，再在最佳层采一组普通 SIM9。Direction 对外显示 `Up / Down / Center(Up) / Center(Down)`，内部值为 `positive_z / negative_z / center / center_down`：Up/Down 的 `Layers` 仍为总层数 2–1001（`num_steps=Layers-1`）；两种 Center 的 `Layers=N` 均为焦面单侧层数 1–500（`num_steps=2N`，实际采 `2N+1` 层）。Center(Up) 从 `z0-N·step` 升序扫到 `z0+N·step`，Center(Down) 从 `z0+N·step` 降序扫到 `z0-N·step`；图像、TIFF、CSV 和坐标元数据均保留采集顺序，SML 同分选先扫描到的层。主 GUI 保留 legacy 四列、150 px 高度与 `312×121` 内部容器，Direction 固定 120 px、Times New Roman 12 pt，网格水平间距 4 px。
-- 主 GUI Save Path 使用标签/输入框/Browse 三列布局，Folder 只读输入框可水平伸缩且最小宽度为 0，Browse 固定 32 px。Start 数字框 50 px，右侧 OBJ 可选油镜、硅油镜或水镜，选项随配置保存。Next 以 Arial 10 pt 左对齐、水平 `QSizePolicy.Ignored` 排版为最多两行，超长时仅第二行中间省略并保留编号和 `.tif` 尾缀；完整路径在 tooltip，显示折行不改变实际文件名、编号或持久化。Save Path 高度上限 180 px，配置列、父组与滚动内容均增加 20 px 纵向空间，避免挤压其它模块。
+- SIM9 与三相位找焦在 `slm_trigger_line` 上升沿后增加 300 µs 图案稳定等待，按 DAQ 采样率向上取整。相机与当前波长的激光同时起落，保留设定曝光宽度。SIM9 在相机和激光关断时发 `slm_finish_line`，保留 FINISH 至下次 SLM trigger 的有效 gap。相邻曝光间的相机低电平含该 gap 和图案等待，由摘要的 `DAQ_CAMERA_TRIGGER_LOW_TIME` 显示。
+- SIM9 相机帧间 gap 自 2026-08-25 起由当前 ROI/曝光/位深/触发配置下的 DCAM 原始 `TIMING_READOUTTIME`、`TIMING_CYCLICTRIGGERPERIOD`、`TIMING_MINTRIGGERBLANKING` 驱动：`READOUTTIME` 只诊断、不相加；理论整数微秒下界按 `Tb>=MinTB` 与 `Tx<Tc` 时严格 `Tb>Tc-Tx` 计算，再固定加 `500 µs`。三项任一缺失/非法回退 `50_000 µs` 并告警；合法推荐值即使超过 50 ms 也不得截短。正式采集使用设备、ROI、曝光、位深、触发模式完整签名匹配的 runtime timing。
+- Z-Scan 正式采集采用三态合同：`Enable Z-Scan` 关闭时只在当前位置采一组普通 SIM9；开启且 `Select Focus Plane` 关闭时，仅手动 raw「SIM9帧采集」逐层采完整 SIM9 Z-stack，MCU/重建入口在任何硬件动作前明确阻止；两项都开启时，手动与 MCU 均逐层采三相位积分图、以 SML 离散最大值选焦，再在最佳层采一组普通 SIM9。Direction 对外显示 `Up / Down / Center(Up) / Center(Down)`，内部值为 `positive_z / negative_z / center / center_down`：Up/Down 的 `Layers` 仍为总层数 2–1001（`num_steps=Layers-1`）；两种 Center 的 `Layers=N` 均为焦面单侧层数 1–500（`num_steps=2N`，实际采 `2N+1` 层）。Center(Up) 从 `z0-N·step` 升序扫到 `z0+N·step`，Center(Down) 从 `z0+N·step` 降序扫到 `z0-N·step`；图像、TIFF、CSV 和坐标元数据均保留采集顺序，SML 同分选先扫描到的层。主 GUI 保留 Direction、Step、Layers、Exposure 的四列表单。字段宽度随表单伸缩，字体采用控制台主题。
+- 集成主界面默认目标尺寸 1440×900 逻辑像素，按屏幕可用区缩小。视口宽度足够时，Fast Camera 和微流控与 SIM 两栏以 3∶2 伸缩，窄窗沿用同一批控件纵向排列。快相机和 ROI 画面按现有显示结果等比例绘制。SIM 相机、采集和 LED 位于 SIM Configuration 上方，五页仍默认打开 Save Path。DAQ 诊断可滚动，Z-Scan 页显示当前 Z，SIM Summary 有独立的摘要滚动和 `Load Config.` / `Save Config.`。主窗与 SIM Camera Live 采用浅灰面板、深色画布及 Segoe UI 13 逻辑像素正文。
+- SIM Camera Live 的右栏依次显示 Navigator、SIM Camera Settings、Histogram。设置包含图像尺寸、位深、ROI X/Y、采集曝光及采集波长，集成 Live 使用 30 ms 专用预览曝光。短窗口可滚动右栏。相机断开时可通过 `Settings` 打开同一个窗口选择波长，窗口开关只处理显示，换波长遵从 SLM 调光互锁。连接在途锁定设置，失败后恢复离线波长入口，连接并应用参数后自动进入 Live。首次开窗按工作区与 DPI 为 1024×1024 原始 ROI 留出 1:1 视口，空间不足时以 Fit 完整显示。Histogram 最多每秒五次统计最新原始 uint16 全帧，默认显示 0.1%–99.9% 的灰度范围，提供 Full、Log、Min、Max、Mean 和 SD。工具栏提供 Fit、1:1 和 Auto Contrast，后者默认关闭。底栏显示 FPS、原始像素读数和 Z。已连接时关窗按 Abort 停止 Live 并关闭找样品照明，保留相机连接。独占任务期间关窗撤销预览恢复请求。
+- 主 GUI Save Path 使用标签、输入框、Browse 三列布局，Folder 只读输入框可水平伸缩。Start 与 OBJ 同行，OBJ 可选油镜、硅油镜或水镜，选项随配置保存。Next 随窗口宽度排版为最多两行，超长时仅第二行中间省略并保留编号和 `.tif` 尾缀。完整路径在 tooltip，折行仅影响显示。
 - Z-Scan 三相位 RO 已覆盖 405/488/561/红光：图案分别为 `0–2`、`9–11`、`18–20`、`27–29`，命名 `{wavelength}_{radius}_2d_zscan3p_{5,8,14,20}ms`；repertoire 保留现有 488 并新增 405、561、647，638 机器按 638↔647 exact-first/fallback 规则复用 647 RO。四档 sequence 固定复用 `A±/F±/G±/D±`，实际曝光为 `4884/7884/13884/19884 µs`；不新增 sequence alias、不引入 48088、每次只播放一遍三相位且不使用 FINISH。
-- Z-Scan TTL 波形沿用 USB-6423 同步路径：`slm_enable_line` 先拉高并等待 guard，`slm_trigger_line` 只发一次，`camera_trigger_line` 与当前波长对应激光线维持实际曝光窗，`slm_finish_line` 始终为低。波形在首次移动前构建；首次运动前只快照一次任务锚点 `z0` 并预检全部目标位置。成功、失败和取消均先执行 camera disarm、DAQ 全低及必要的正式曝光/RO 恢复，再按 `Return` 配置作不受 stop event 阻止的 best-effort 返程。
+- Z-Scan 三相位找焦由 USB-6423 在启用 guard 后发一次 `slm_trigger_line`。相机和当前激光延后约 0.3 ms 起落，`slm_enable_line` 保持到曝光结束，`slm_finish_line` 始终为低。首次移动前构建波形、快照一次任务锚点 `z0` 并预检全部目标位置。成功、失败和取消均先执行 camera disarm、DAQ 全低及必要的正式曝光/RO 恢复，再按 `Return` 配置作不受 stop event 阻止的 best-effort 返程。
 - Z-stack 保持单平面 `AcquisitionBatch(9,H,W)` 合同不变，另用轻量 `ZStackAcquisitionResult` 返回请求/实测 Z、完成层数、单层形状、状态、输出路径与 `ZReturnOutcome`。`ZStackAsyncWriter` 通过有界队列异步接收完整 9 帧层块，按 `Z0/F0…F8 → Z1/F0…F8` 合并单 TIFF，超过阈值自动 BigTIFF；取消/失败只合并已提交层并用 `.partial-zXofN.tif` 命名。返程失败只发 `z_scan_return_failed` 并记录 outcome，不降级完整数据的主状态，也不阻止 TIFF、正式 `AcquisitionBatch`、重建和发布继续流转。选焦诊断另存逐层 `zfocus` TIFF 与 SML CSV；诊断写盘失败只告警并保留可用 partial，不丢已经成功采得的最终 SIM9。
 - 本机已确认 Nikon Ti2 SDK DLL 默认路径 `C:\Program Files\Nikon\Ti2-SDK\bin\Ti2_Mic_Driver.dll` 可由 64-bit Python 加载；关闭卡住的 Nikon SDK helper 后，`MIC_GetDeviceList()` 返回 `[11]`，`MIC_Open(0)` 成功，ZDrive 物理/逻辑范围均为 `0..10000 μm`，当前读数约 `2674.74 μm`；围绕当前 Z 做 `±0.3 μm` 往返 12 次全部 `retcode=0`，移动调用耗时约 `21.3..23.6 ms`，读回误差为 `0.0 μm`。
 - SIM9 GPU Wiener 重建的稳定集成入口已由 `reconstruction.sim_wiener` **迁移到 `sim_control/sim_reconstruction.py`**（决策见 decision_log 2026-06-16）。该模块是项目内唯一依赖重建引擎私有方法的地方，只 `import` 引擎模块 `sim_wiener_gpu_emdapp_batchInGroup_batchBetGroup`，**绝不 import** `reconstruction/sim_wiener.py`（队友新版里它是 import 即执行整段重建、含硬编码 `F:\` 路径的计时 demo，不可当库）。`reconstruction/` 下 4 个 .py 是队友更新过的 GPU 重建算法（引擎已自带 `use_saved_params`/`estimated_params_path` 与 `_load_estimated_params_file`/`_wiener_reconstruct_with_saved_params`）；除 638 nm 默认 OTF 与红光参数兼容所需的最小更新外，引擎主逻辑仍由 `sim_control/` 集成层隔离。
@@ -96,10 +99,12 @@
 - 保持 SIM live 预览为低延迟 `latest-frame-wins` 模式。
 
 ## 已知风险与待确认事项
+- 实机验收图案稳定等待时，应同时核对 SLM、相机和激光 TTL 与样品面光窗。SIM9 需确认短 gap 下 FINISH 后 R11 能推进到下一相位并连续输出完整九帧。三相位找焦需确认四档首相位剂量和末段光输出，尤其是 5 ms 档的找焦结果。
 - LED 原厂 KA3005PS 自动枚举与 INI 权限两项现场验收于 2026-09-14 完成。限定重建电源实例并人工系统改回 COM4 后曾在 USB 插回复发；用户重启 Windows 后，PnP/DOS/SERIALCOMM/全新 32 位 VISA、NI MAX 和原厂自动下拉连接恢复，新一轮 USB 拔出/插回及再次连接均通过，其它 COM6/7/10 不变。该阶段 115200/8N1 无流控下身份为 KORAD KA3005PS V1.4，末次 STATUS=0x10、输出 OFF，未发送 OUT0/OUT1 或电压电流设置。两份现有 INI 只增加当前用户显式非继承 Modify，两轮普通用户完整启动/保存/退出无错误 8，原内容、精确权限和保护路径校验通过。重启前 DOS 别名曾残留，本轮拔线已正常移除；确切故障触发原因未证明。上述为原厂修复结论；随后主 GUI 已按 v20 预设流程完成一次开灯、退出与独立重连 OFF 验收，末次状态为 0xB0，详见最近更新。
 - **488 SIM 采集存在 dir0（≈87°）方向静态光栅**（贯穿 9 帧、off 帧相位锁定 coh_off≈0.998、幅值≈照明帧 24%，多个 512/2048 文件、多曝光系统复现）：会污染 dir0 方向 SIM 重建（固定伪影/分辨率不均）。来源待真机区分（SLM dir0 图案残留/未清屏 vs 固定光学条纹），排查步骤见 `data/sim_9frames/cross_dir_fft_check/report.md`（同光路采 SLM-blank 背景 / widefield 平场，FFT 看 r≈160 dir0 位是否仍有峰；检查 dir0 RO 清屏/FINISH-loop 时序）。复测前不要把该采集判为"健康/零串扰"。判别 SIM 静态跨方向串扰须用 off 帧载波相位 coherence，勿用残差谱对角（循环论证）。
 - 厂商 SDK 的真实 DLL 名称、导出函数和调用签名仍需结合本机安装内容最终核对。
 - NI 触发时序、相机触发、SLM 完成信号和激光线之间的同步细节仍需真实硬件联调验证。
+- 全局复位电平触发尚待按实机型号、ROI 和曝光验收。相机与激光 TTL 同沿拉低，需用光电信号确认首行读出前熄光，并确认帧间低电平覆盖读出、下一触发时 `Trigger Ready` 和连续 SIM9 帧数及顺序。
 - GPU Wiener 重建接口已接入并改为进程内常驻热重建（`sim_control/sim_reconstruction.py`）；`E:\Intelligent_SR\SIM_AutoSystem` 的 `.venv` 已验证 `torch 2.12.0+cu130`、`scipy 1.17.1`、`cuda.is_available()=True`、RTX A4000（当前 NanKai 开发工作区 .venv 未装 torch，本仓库改动仅以 fake-backend 单测验证，未做真机 GPU 验证）。真实运行仍需：配置各波长 OTF/background；若用 saved-params 快路径还需每波长标定 `.mat`；并在真机确认热/冷速度（~45ms saved / ~287ms estimate 为参考值）、全幅显存占用、saved-params 数值正确性、`save_queue_maxsize=4` 与 `_shutdown_timeout_s=5s`/`recon_thread.wait(8000)` 对全幅 TIFF 落盘是否足够。
 - README 和部分历史文档曾出现编码显示异常；若后续需要依赖 README 作为稳定文档源，应先统一编码。
 - 真机 Hamamatsu + R11 + NI USB-6423 的 Stop 响应、DAQ 全低和下一次采集可启动仍需硬件验收。
@@ -130,6 +135,22 @@
 - 在 `simulation_mode=True` 下手动跑「开始预览→停止预览」，确认 #5 后仿真 preview 停止不再产生非预期 `signal_error`、按钮状态切换正常（自动化测试未直接覆盖该 GUI 信号路径）。
 
 ## 最近更新
+
+- 2026-12-03（控制台样式细化）主窗与 SIM Camera Live 统一为中性灰平面样式，采用直角边框、常规 Segoe UI 标题、灰底按钮与下拉、白底输入、浅底深字页签和蓝色焦点。SLM 首行排列设备下拉、连接与刷新，次行图案下拉跨列。Z-Scan 顶行放 Enable 与 Z 读数，中部保留四列参数，底部集中 Return、Select Focus Plane、Test/Cancel 和可折行状态。保留控件标识、信号、选择语义及硬件互锁。两份 `.ui` 均用 pyuic5 5.15.11 再生并核对。隔离仿真 GUI 回归通过 306 项及 73 个子测试。Win Qt 的 1×、1.25×、1.5× 缩放通过 1440×900、1150×760 和 900×600 的两页布局验收，Live 同步截图验收。 独立审查无阻塞，实际工作站的混合 DPI 多屏切换留待现场观察。
+
+- 2026-12-03（控制台界面）集成主窗用 Qt Designer 布局将快相机、微流控、SIM 采集、设置与摘要按操作归组。宽窗并排，900×600 单栏可纵向滚动。快相机与 ROI 支持等比缩放现有画面，SIM Camera Live 改用同一浅灰主题并保留原有像素缩放和相机设置。两份 `.ui` 通过 pyuic5 5.15.11 再生。96、120、144 DPI 离屏布局和 Live 组合各通过 25 项及 14 个子测试。Win Qt 1×、1.25×、1.5× 虚拟缩放的合成预览、宽窄布局与关窗已核对。隔离仿真全量通过 1197 项及 1114 个子测试，1 项因缺少 BEFORE_MERGE 对照文件跳过。 独立审查无阻塞，补验 144 DPI 与 150% 同时设置也通过。持续真机预览和混合 DPI 多屏切换留待现场确认。
+
+- 2026-11-25（SLM 图案稳定等待）SIM9 与三相位找焦同步延后相机和激光，1 MHz 下延后 300 点。曝光门宽保留，SIM9 波形每组增加 2.7 ms，三相位找焦每层增加 0.3 ms。摘要更新相机低电平与总时长估算。定向仿真 pytest 通过 171 项及 89 个子测试。隔离仿真全量通过 1196 项及 1111 个子测试，1 项因缺少 BEFORE_MERGE 对照文件跳过。独立审查无阻塞。样品面光窗和真机相位顺序待现场验证。
+
+- 2026-11-25（SIM 相机触发）真实相机在外部 `LEVEL` 配置完成后写入 `TRIGGER_GLOBALEXPOSURE=GLOBALRESET`，在读时序前回读核验完整触发组合，失败沿用关闭相机的清理路径。沿用 `external_level` 配置值、DAQ 波形和 DCAM 帧间隔策略。适配器改动通过隔离副本 96 DPI 离屏全量 pytest（1195 项及 1109 个子测试通过，1 项因缺少 BEFORE_MERGE 对照文件跳过，与基线一致）。独立审查及复审无阻塞，补充属性写入顺序断言后聚焦 pytest 通过 159 项及 91 个子测试。编译与差异检查通过。真机待验证实际熄光与读出间隔。
+
+- 2026-11-25（SIM 主界面与 Live 设置）相机连接移至配置栏上方，左列重新排布 FastCamera 保存、触发与冲洗。Live 侧栏集成六项相机设置，未连接时可离线选择波长，连接完成复用同一窗口。两份 Qt Designer 界面由 pyuic5 5.15.11 重新生成并核对一致。仿真定向回归通过 299 项及 71 个子测试。隔离仿真全量回归通过 1190 项及 1098 个子测试，1 项因缺少 BEFORE_MERGE 对照文件跳过。原生 Windows 在 100%、125%、150% 缩放各通过 15 项 Live 检查。独立审查发现强制 144 DPI 字号下窄窗的图像尺寸文本截断，已将设置区字号固定为 13 个逻辑像素。最终 96、120、144 DPI 的 Live 和主窗滚动组合各通过 24 项及 11 个子测试，独立复审确认窄窗文字完整。真机待确认连接、首帧显示和关窗时的照明状态。
+
+- 2026-11-24（SIM Camera Live 显示调整）：移除 Tools 和手动 Black、White、Hi/Lo，将 Auto Contrast 移到工具栏。右侧 Navigator 缩至缩略图所需高度，Histogram 使用右栏剩余空间。修正低灰度和规则条纹在抽样与固定分桶下丢失分布的问题，改为全帧精确计数与自适应绘图区间。图像画布首次按 1024×1024 物理像素定尺寸，小屏自动 Fit，复用窗口保留已调整的大小。pyuic5 输出与生成文件逐字节一致。96、120、144 DPI 和 1×、1.25×、1.5×、2× 缩放的定向用例各通过 21 项。原生 Windows 四档缩放均验证完整 1024×1024 逐物理像素显示。独立审查两轮，缩短了极矮工作区的最小布局。隔离全量测试通过 1186 项及 1092 个子测试，1 项因缺少 BEFORE_MERGE 对照文件跳过。工作区若小于 Windows 最小外框，Fit 图像完整显示，底部控件可能超出工作区。真机持续预览与不同 DPI 的双屏切换待现场确认。
+
+- 2026-11-24 主 GUI 将 SIM 相机预览移至独立窗口，连接后自动显示 Live。配置栏迁至原预览位置，五个标签页和原有设置入口继续使用。预览 worker 发布首个有效 uint16 帧后确认本轮启动，用于现有找样品互锁。两份 Qt Designer 布局使用 pyuic5 5.15.11 生成。仿真和离屏用例覆盖自动出图、关窗关光、窗口复用、首帧互锁和像素观察。96、120、144 DPI 的窗口和布局检查通过。独立审查指出断连与 Live 并发、串行命令期间丢失关光请求和 Fast Camera 灰度调用三项，已修复并复核。隔离副本全量 pytest 通过 1171 项和 1092 个子测试，1 项因缺少 BEFORE_MERGE 对照文件跳过。真机待确认独立窗口出图、找样品关光、重开和相机断开顺序。
+
+- 2026-11-23 主界面的 SIM Configuration 将五个配置模块放入独立标签页。用 pyuic5 5.15.11 从 Qt Designer 源文件重新生成界面，核对其余界面零漂移。DAQ 页支持滚动阅读长诊断。96 DPI 离屏 GUI 回归通过 198 项及 49 个子测试。小窗口切页和 DAQ 滚动在 120 与 144 DPI 下通过。独立临时副本全量 pytest 通过 1154 项及 1085 个子测试，1 项因缺少 BEFORE_MERGE 对照文件跳过。独立审查通过，无新增人工或真机确认项。
 
 - 2026-11-23（Git 检出与测试）：Git 保持解包 SLM .rep 的原始字节，避免换行转换导致归档和解包目录不一致。找样品回归测试同步 11 月 18 日的波长筛选规则，继续验证 638/647 nm 兼容，并验证 561 nm 隐藏 647 nm 图案。
 

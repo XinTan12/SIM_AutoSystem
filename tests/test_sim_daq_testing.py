@@ -127,7 +127,7 @@ class DaqTestTargetTests(unittest.TestCase):
                 "selected_laser_nm": 640,
             }
         )
-        # 2) 取极低采样率 + 长脉冲，让单帧的 packed 值只有 2 个 sample，便于断言。
+        # 2) 取极低采样率，让 trigger、曝光与 finish 各占一个采样点。
         timing = TimingConfig(
             sample_rate_hz=10,
             edge_pulse_us=100_000,
@@ -145,9 +145,8 @@ class DaqTestTargetTests(unittest.TestCase):
 
         # 3) 元数据应反映迁移后的中性红光角色（638/647 都落到 laser_red_line）。
         self.assertEqual(plan.metadata["active_laser_role"], "laser_red_line")
-        # 4) packed value = bit0(SLM enable) + bit1(SLM trigger) + bit8(camera) + bit12(red laser)
-        #    = 1 + 2 + 256 + 4096 = 4355。该值证明位掩码按稀疏线位正确合成。
-        self.assertEqual(int(plan.packed_port_values[1]), 4355)
+        # 4) 三个采样点分别是 enable+trigger、enable+camera+red、enable+finish。
+        self.assertEqual(plan.packed_port_values[1:4].tolist(), [3, 4353, 5])
 
 
 class SimAcquisitionTimingFlowTests(unittest.TestCase):
