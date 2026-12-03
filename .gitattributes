@@ -1,0 +1,13 @@
+* text=auto
+
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.ui text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.cmd text eol=crlf
+*.repz11 binary
+
+# Keep extracted R11 repertoires byte-identical to the archives.
+patterns/**/*.rep -text

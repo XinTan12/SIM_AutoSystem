@@ -1,0 +1,705 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>SimLiveViewDialog</class>
+ <widget class="QDialog" name="SimLiveViewDialog">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>1080</width>
+    <height>720</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>SIM Camera Live</string>
+  </property>
+  <property name="styleSheet">
+   <string notr="true">QDialog#SimLiveViewDialog {
+    background: #eeeeee;
+}
+QWidget {
+    color: #202020;
+    font-family: "Segoe UI";
+    font-size: 13px;
+    font-weight: normal;
+}
+QFrame#toolbar, QFrame#readouts {
+    background: #f0f0f0;
+    border: 1px solid #cfcfcf;
+}
+QScrollArea#sidebar_scroll, QWidget#sidebar {
+    background: #eeeeee;
+}
+QPushButton {
+    background: #e1e1e1;
+    border: 1px solid #adadad;
+    min-height: 24px;
+    padding: 2px 8px;
+}
+QPushButton:hover, QGroupBox#group_camera_settings QComboBox:hover {
+    background: #e8e8e8;
+}
+QPushButton:pressed, QGroupBox#group_camera_settings QComboBox:on {
+    background: #d3d3d3;
+}
+QPushButton:focus {
+    border-color: #3167a3;
+}
+QWidget:disabled {
+    color: #6b6b6b;
+}
+QPushButton:disabled {
+    background: #eeeeee;
+    border-color: #cfcfcf;
+}
+QGroupBox {
+    background: #f0f0f0;
+    border: 1px solid #cfcfcf;
+    margin-top: 10px;
+    padding-top: 8px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 8px;
+    padding: 0 3px;
+    background: #f0f0f0;
+}
+QGroupBox#group_camera_settings QComboBox, QGroupBox#group_camera_settings QSpinBox {
+    background: #ffffff;
+    border: 1px solid #adadad;
+    min-height: 20px;
+    padding: 1px 4px;
+    selection-background-color: #3167a3;
+    selection-color: #ffffff;
+}
+QGroupBox#group_camera_settings QComboBox {
+    background: #e1e1e1;
+}
+QGroupBox#group_camera_settings QComboBox:focus, QGroupBox#group_camera_settings QSpinBox:focus {
+    border-color: #3167a3;
+}
+QGroupBox#group_camera_settings QComboBox:disabled, QGroupBox#group_camera_settings QSpinBox:disabled {
+    background: #eeeeee;
+}
+QGroupBox#group_camera_settings QComboBox QAbstractItemView {
+    background: #ffffff;
+    selection-background-color: #3167a3;
+    selection-color: #ffffff;
+}</string>
+  </property>
+  <layout class="QVBoxLayout" name="window_layout" stretch="0,1,0">
+   <property name="spacing">
+    <number>6</number>
+   </property>
+   <property name="topMargin">
+    <number>8</number>
+   </property>
+   <property name="bottomMargin">
+    <number>8</number>
+   </property>
+   <item>
+    <widget class="QFrame" name="toolbar">
+     <layout class="QHBoxLayout" name="toolbar_layout">
+      <property name="topMargin">
+       <number>5</number>
+      </property>
+      <property name="bottomMargin">
+       <number>5</number>
+      </property>
+      <item>
+       <widget class="QPushButton" name="button_fit">
+        <property name="toolTip">
+         <string>Fit the entire image to the viewport</string>
+        </property>
+        <property name="text">
+         <string>Fit</string>
+        </property>
+        <property name="autoDefault">
+         <bool>false</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="button_one_to_one">
+        <property name="toolTip">
+         <string>Show one camera pixel per screen pixel</string>
+        </property>
+        <property name="text">
+         <string>1:1</string>
+        </property>
+        <property name="autoDefault">
+         <bool>false</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="check_auto">
+        <property name="toolTip">
+         <string>Track the smoothed 0.5th and 99.5th gray-value percentiles</string>
+        </property>
+        <property name="text">
+         <string>Auto Contrast</string>
+        </property>
+        <property name="checked">
+         <bool>false</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <spacer name="toolbar_spacer">
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+        <property name="sizeHint" stdset="0">
+         <size>
+          <width>20</width>
+          <height>20</height>
+         </size>
+        </property>
+       </spacer>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" name="viewer_layout" stretch="1,0">
+     <property name="spacing">
+      <number>8</number>
+     </property>
+     <item>
+      <widget class="QWidget" name="image_view">
+       <property name="sizePolicy">
+        <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
+         <horstretch>0</horstretch>
+         <verstretch>0</verstretch>
+        </sizepolicy>
+       </property>
+       <property name="mouseTracking">
+        <bool>true</bool>
+       </property>
+       <property name="toolTip">
+        <string>Scroll to zoom. Drag with the left mouse button to pan.</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QScrollArea" name="sidebar_scroll">
+       <property name="minimumSize">
+        <size>
+         <width>244</width>
+         <height>0</height>
+        </size>
+       </property>
+       <property name="maximumSize">
+        <size>
+         <width>260</width>
+         <height>16777215</height>
+        </size>
+       </property>
+       <property name="frameShape">
+        <enum>QFrame::NoFrame</enum>
+       </property>
+       <property name="horizontalScrollBarPolicy">
+        <enum>Qt::ScrollBarAlwaysOff</enum>
+       </property>
+       <property name="widgetResizable">
+        <bool>true</bool>
+       </property>
+       <widget class="QWidget" name="sidebar">
+        <property name="sizePolicy">
+         <sizepolicy hsizetype="Ignored" vsizetype="Preferred">
+          <horstretch>0</horstretch>
+          <verstretch>0</verstretch>
+         </sizepolicy>
+        </property>
+        <!-- Favor the Navigator slightly so its aspect ratio fits with taller settings labels. -->
+        <layout class="QVBoxLayout" name="sidebar_layout" stretch="21,0,20">
+         <property name="spacing">
+          <number>6</number>
+         </property>
+         <property name="leftMargin">
+          <number>0</number>
+         </property>
+         <property name="topMargin">
+          <number>0</number>
+         </property>
+         <property name="rightMargin">
+          <number>0</number>
+         </property>
+         <property name="bottomMargin">
+          <number>0</number>
+         </property>
+         <item>
+          <widget class="QGroupBox" name="group_navigator">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
+             <horstretch>0</horstretch>
+             <verstretch>0</verstretch>
+            </sizepolicy>
+           </property>
+           <property name="title">
+            <string>Navigator</string>
+           </property>
+           <layout class="QVBoxLayout" name="navigator_layout">
+            <property name="topMargin">
+             <number>4</number>
+            </property>
+            <property name="bottomMargin">
+             <number>4</number>
+            </property>
+            <item>
+             <widget class="QWidget" name="navigator_view">
+              <property name="sizePolicy">
+               <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
+                <horstretch>0</horstretch>
+                <verstretch>0</verstretch>
+               </sizepolicy>
+              </property>
+              <property name="minimumSize">
+               <size>
+                <width>0</width>
+                <height>22</height>
+               </size>
+              </property>
+              <property name="toolTip">
+               <string>Click or drag to move the viewport</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
+          </widget>
+         </item>
+         <item>
+          <widget class="QGroupBox" name="group_camera_settings">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+             <horstretch>0</horstretch>
+             <verstretch>0</verstretch>
+            </sizepolicy>
+           </property>
+           <property name="title">
+            <string>SIM Camera Settings</string>
+           </property>
+           <layout class="QGridLayout" name="camera_settings_layout" columnstretch="1,1" columnminimumwidth="118,75">
+            <property name="leftMargin">
+             <number>8</number>
+            </property>
+            <property name="topMargin">
+             <number>4</number>
+            </property>
+            <property name="rightMargin">
+             <number>8</number>
+            </property>
+            <property name="bottomMargin">
+             <number>6</number>
+            </property>
+            <property name="horizontalSpacing">
+             <number>5</number>
+            </property>
+            <property name="verticalSpacing">
+             <number>3</number>
+            </property>
+            <item row="0" column="0">
+             <widget class="QLabel" name="label_camera_image_size">
+              <property name="text">
+               <string>Image Size</string>
+              </property>
+              <property name="buddy">
+               <cstring>cmb_sCMOS_imageSize</cstring>
+              </property>
+             </widget>
+            </item>
+            <item row="0" column="1">
+             <widget class="QLabel" name="label_camera_bit_depth">
+              <property name="text">
+               <string>Bit Depth</string>
+              </property>
+              <property name="buddy">
+               <cstring>cmb_sCMOS_bitDepth</cstring>
+              </property>
+             </widget>
+            </item>
+            <item row="1" column="0">
+             <widget class="QComboBox" name="cmb_sCMOS_imageSize">
+              <property name="sizeAdjustPolicy">
+               <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+              </property>
+              <item>
+               <property name="text">
+                <string>2304 x 2304</string>
+               </property>
+              </item>
+              <item>
+               <property name="text">
+                <string>1152 x 1152</string>
+               </property>
+              </item>
+              <item>
+               <property name="text">
+                <string>576 x 576</string>
+               </property>
+              </item>
+             </widget>
+            </item>
+            <item row="1" column="1">
+             <widget class="QComboBox" name="cmb_sCMOS_bitDepth">
+              <property name="sizeAdjustPolicy">
+               <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+              </property>
+              <item>
+               <property name="text">
+                <string>8-bit</string>
+               </property>
+              </item>
+              <item>
+               <property name="text">
+                <string>12-bit</string>
+               </property>
+              </item>
+              <item>
+               <property name="text">
+                <string>16-bit</string>
+               </property>
+              </item>
+             </widget>
+            </item>
+            <item row="2" column="0">
+             <widget class="QLabel" name="label_camera_roi_x">
+              <property name="text">
+               <string>ROI X</string>
+              </property>
+              <property name="buddy">
+               <cstring>spb_sCMOS_ROI_X</cstring>
+              </property>
+             </widget>
+            </item>
+            <item row="2" column="1">
+             <widget class="QLabel" name="label_camera_roi_y">
+              <property name="text">
+               <string>ROI Y</string>
+              </property>
+              <property name="buddy">
+               <cstring>spb_sCMOS_ROI_Y</cstring>
+              </property>
+             </widget>
+            </item>
+            <item row="3" column="0">
+             <widget class="QSpinBox" name="spb_sCMOS_ROI_X">
+              <property name="keyboardTracking">
+               <bool>false</bool>
+              </property>
+              <property name="maximum">
+               <number>2304</number>
+              </property>
+              <property name="value">
+               <number>999</number>
+              </property>
+             </widget>
+            </item>
+            <item row="3" column="1">
+             <widget class="QSpinBox" name="spb_sCMOS_ROI_Y">
+              <property name="keyboardTracking">
+               <bool>false</bool>
+              </property>
+              <property name="maximum">
+               <number>2304</number>
+              </property>
+             </widget>
+            </item>
+            <item row="4" column="0">
+             <widget class="QLabel" name="label_camera_exposure">
+              <property name="text">
+               <string>Exposure (ms)</string>
+              </property>
+              <property name="buddy">
+               <cstring>spb_sCMOS_exposureTime</cstring>
+              </property>
+             </widget>
+            </item>
+            <item row="4" column="1">
+             <widget class="QLabel" name="lb_sCMOS_laser">
+              <property name="text">
+               <string>Laser (nm)</string>
+              </property>
+              <property name="buddy">
+               <cstring>cmb_sCMOS_laser</cstring>
+              </property>
+             </widget>
+            </item>
+            <item row="5" column="0">
+             <widget class="SnappingExposureSpinBox" name="spb_sCMOS_exposureTime">
+              <property name="toolTip">
+               <string>Exposure used for SIM acquisition</string>
+              </property>
+              <property name="keyboardTracking">
+               <bool>false</bool>
+              </property>
+              <property name="minimum">
+               <number>1</number>
+              </property>
+              <property name="maximum">
+               <number>10000</number>
+              </property>
+              <property name="value">
+               <number>10</number>
+              </property>
+             </widget>
+            </item>
+            <item row="5" column="1">
+             <widget class="QComboBox" name="cmb_sCMOS_laser">
+              <property name="sizeAdjustPolicy">
+               <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+              </property>
+             </widget>
+            </item>
+           </layout>
+          </widget>
+         </item>
+         <item>
+          <widget class="QGroupBox" name="group_histogram">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Preferred" vsizetype="Expanding">
+             <horstretch>0</horstretch>
+             <verstretch>0</verstretch>
+            </sizepolicy>
+           </property>
+           <property name="title">
+            <string>Histogram</string>
+           </property>
+           <layout class="QVBoxLayout" name="histogram_layout" stretch="0,1,0,0,0">
+            <property name="spacing">
+             <number>2</number>
+            </property>
+            <property name="topMargin">
+             <number>4</number>
+            </property>
+            <property name="bottomMargin">
+             <number>4</number>
+            </property>
+            <item>
+             <layout class="QHBoxLayout" name="histogram_checks_layout">
+              <property name="spacing">
+               <number>8</number>
+              </property>
+              <item>
+               <widget class="QCheckBox" name="check_histogram_full_range">
+                <property name="toolTip">
+                 <string>Use the full 16-bit gray-value range from 0 to 65535</string>
+                </property>
+                <property name="text">
+                 <string>Full</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QCheckBox" name="check_histogram_log">
+                <property name="toolTip">
+                 <string>Show counts on a logarithmic scale</string>
+                </property>
+                <property name="text">
+                 <string>Log</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <spacer name="histogram_checks_spacer">
+                <property name="orientation">
+                 <enum>Qt::Horizontal</enum>
+                </property>
+                <property name="sizeHint" stdset="0">
+                 <size>
+                  <width>0</width>
+                  <height>0</height>
+                 </size>
+                </property>
+               </spacer>
+              </item>
+             </layout>
+            </item>
+            <item>
+             <widget class="QWidget" name="histogram_view">
+              <property name="sizePolicy">
+               <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
+                <horstretch>0</horstretch>
+                <verstretch>0</verstretch>
+               </sizepolicy>
+              </property>
+              <property name="minimumSize">
+               <size>
+                <width>0</width>
+                <height>50</height>
+               </size>
+              </property>
+              <property name="toolTip">
+               <string>Raw 16-bit gray values</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <layout class="QHBoxLayout" name="histogram_scale_layout">
+              <property name="leftMargin">
+               <number>42</number>
+              </property>
+              <property name="rightMargin">
+               <number>6</number>
+              </property>
+              <item>
+               <widget class="QLabel" name="label_histogram_min">
+                <property name="text">
+                 <string>—</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QLabel" name="label_histogram_max">
+                <property name="text">
+                 <string>—</string>
+                </property>
+                <property name="alignment">
+                 <set>Qt::AlignRight|Qt::AlignVCenter</set>
+                </property>
+               </widget>
+              </item>
+             </layout>
+            </item>
+            <item>
+             <widget class="QLabel" name="label_histogram_range">
+              <property name="sizePolicy">
+               <sizepolicy hsizetype="Ignored" vsizetype="Preferred">
+                <horstretch>0</horstretch>
+                <verstretch>0</verstretch>
+               </sizepolicy>
+              </property>
+              <property name="text">
+               <string>Min —   Max —</string>
+              </property>
+              <property name="wordWrap">
+               <bool>true</bool>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QLabel" name="label_histogram_stats">
+              <property name="sizePolicy">
+               <sizepolicy hsizetype="Ignored" vsizetype="Preferred">
+                <horstretch>0</horstretch>
+                <verstretch>0</verstretch>
+               </sizepolicy>
+              </property>
+              <property name="text">
+               <string>Mean —   SD —</string>
+              </property>
+              <property name="wordWrap">
+               <bool>true</bool>
+              </property>
+             </widget>
+            </item>
+           </layout>
+          </widget>
+         </item>
+        </layout>
+       </widget>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QFrame" name="readouts">
+     <layout class="QHBoxLayout" name="readouts_layout" stretch="1,0,2,0,0,0">
+      <property name="spacing">
+       <number>6</number>
+      </property>
+      <property name="topMargin">
+       <number>5</number>
+      </property>
+      <property name="bottomMargin">
+       <number>5</number>
+      </property>
+      <item>
+       <widget class="QLabel" name="label_status">
+        <property name="sizePolicy">
+         <sizepolicy hsizetype="Ignored" vsizetype="Preferred">
+          <horstretch>0</horstretch>
+          <verstretch>0</verstretch>
+         </sizepolicy>
+        </property>
+        <property name="textFormat">
+         <enum>Qt::PlainText</enum>
+        </property>
+        <property name="text">
+         <string>Waiting for Live</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="label_fps">
+        <property name="text">
+         <string>FPS —</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="label_cursor">
+        <property name="sizePolicy">
+         <sizepolicy hsizetype="Ignored" vsizetype="Preferred">
+          <horstretch>0</horstretch>
+          <verstretch>0</verstretch>
+         </sizepolicy>
+        </property>
+        <property name="text">
+         <string>X —   Y —   Raw —</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="label_max_raw">
+        <!-- Prefer the label's text width while allowing the dialog to fit a very small screen. -->
+        <property name="minimumSize">
+         <size>
+          <width>1</width>
+          <height>0</height>
+         </size>
+        </property>
+        <property name="text">
+         <string>Max Raw —</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="label_zoom">
+        <property name="text">
+         <string>Zoom —</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="label_stage">
+        <property name="minimumSize">
+         <size>
+          <width>1</width>
+          <height>0</height>
+         </size>
+        </property>
+        <property name="textFormat">
+         <enum>Qt::PlainText</enum>
+        </property>
+        <property name="text">
+         <string>Z —</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+ <customwidgets>
+  <customwidget>
+   <class>SnappingExposureSpinBox</class>
+   <extends>QSpinBox</extends>
+   <header>sim_control.exposure_spinbox</header>
+  </customwidget>
+ </customwidgets>
+ <resources/>
+ <connections/>
+</ui>

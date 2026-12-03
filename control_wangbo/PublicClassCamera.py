@@ -99,8 +99,8 @@ class VideoSaver(QObject):
         self.cap              = None
         self.release          =None
         self.sort             =None
-        self.elasticity       =None
-        self.speed            =None
+        self.releaseSort      =None
+        self.function       =None
         self.pre_fast         =None
         self.pre_sCMOS        =None
     @pyqtSlot(dict)   
@@ -108,23 +108,23 @@ class VideoSaver(QObject):
         #图像命名规则："time"_"fps"_"triggerTime_(c_r_s)"_"presure_(b1_c_b2_t_v)"
         self.cap              = experiment_imfo["spb_triggerCapture_time"]
         self.release          = experiment_imfo["spb_triggerRelease_time"]
-        self.sort             = experiment_imfo["spb_triggerSort_time"]
-        self.elasticity       = experiment_imfo["spb_triggerElasticityMeasurement_time"]
-        self.speed            = experiment_imfo["spb_cellSpeedValue"]
+        self.releaseSort      = experiment_imfo["spb_triggerReleaseSort_time"]
+        self.function       = experiment_imfo["spb_triggerFunction_time"]
         self.pre_fast         = experiment_imfo["spb_preTriggerBuffer"]
         self.pre_sCMOS        = experiment_imfo["spb_sCMOS_preTriggerBuffer"]
         self.fastCameraMaxGrayscale = experiment_imfo["fastCameraMaxGrayscale"]
 
     @pyqtSlot(list,int,str)
     def slot_start_save_video(self, indices, average_fps,save_type = "tiff"):
+        frames = []
+        folder_name = str(time.strftime("%Y%m%d")) + "_video"
+        timestamp = datetime.now().strftime("%H%M%S")
         with self.lock:
             try:
                 frames = self.ring_buffer.get_frames(indices)
                 if not frames:
                     return
                 # 创建保存路径
-                timestamp = datetime.now().strftime("%H%M%S")
-                folder_name = str(time.strftime("%Y%m%d")) + "_video"
                 os.makedirs(folder_name, exist_ok=True)
                 self.signal_finished_triggerSaveVideo.emit(0)
                 if save_type.lower() == "tiff":
@@ -132,8 +132,8 @@ class VideoSaver(QObject):
                     filename = f"{folder_name}/{timestamp}_[({self.pre_sCMOS})pre] [{average_fps}fps].tiff"
                     self._save_as_tiff(frames, filename)
                 elif save_type.lower() == "avi":
-                    #图像命名规则："time"_"fps"_"triggerTime_(c_r_s)"_"pressure_(b1_c_b2_trig_cap_Drug)"_speed_um/ms
-                    filename = f"{folder_name}/{timestamp}_[({self.pre_fast})pre] [Trig.({self.cap}_{self.elasticity}_{self.release}_{self.sort})ms] [({self.speed})μm_ms] [{average_fps}fps].avi"
+                    #图像命名规则："time"_"fps"_"triggerTime_(c_r_s)"_"pressure_(b1_c_b2_trig_cap_Drug)"
+                    filename = f"{folder_name}/{timestamp}_[({self.pre_fast})pre] [Trig.({self.cap}_{self.function}_{self.release}_{self.sort})ms] [{average_fps}fps].avi"
                     frames_8bit = self.compress_16bit_to_8bit_fast(frames,self.fastCameraMaxGrayscale)
                     self._save_as_avi(frames_8bit, filename)
                 self.signal_finished_triggerSaveVideo.emit(1)
@@ -141,6 +141,22 @@ class VideoSaver(QObject):
                 print(f"保存失败: {str(e)}")
                 self._emergency_save(frames, folder_name, timestamp)
                 self.signal_finished_triggerSaveVideo.emit(1)
+
+    @pyqtSlot(object, int)
+    def slot_save_camera_snapshot(self, frame, average_fps):
+        """异步保存单帧快照，避免采集线程执行文件系统和 JPEG 编码。"""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        folder_name = str(time.strftime("%Y%m%d")) + "_image"
+        try:
+            if frame is None:
+                return
+            frame = np.array(frame, copy=True)
+            os.makedirs(folder_name, exist_ok=True)
+            filename = f"{folder_name}/{timestamp}_FastCamera_({int(average_fps)}fps).jpg"
+            cv2.imwrite(filename, frame)
+            print("图像已成功保存到")
+        except Exception as exc:
+            print(f"单帧图像保存失败: {exc}")
 
     def _save_as_tiff(self, frames, filename):
         import tifffile
@@ -223,8 +239,8 @@ class VideoSaver(QObject):
                     # 创建日期文件夹
                     if not os.path.exists(folder_name):
                         os.makedirs(folder_name)
-                    #图像命名规则："time"_"fps"_"triggerTime_(c_r_s)"_"pressure_(b1_c_b2_trig_cap_Drug)"_speed_um/ms
-                    filename = f"{folder_name}/{timestamp}_[{self.average_fps}fps] [Trigger ({self.cap}_{self.release}_{self.sort})ms] [speed ({self.speed})μm_ms][preBuffer ({missEventSavePreFrames})].avi"    
+                    #图像命名规则："time"_"fps"_"triggerTime_(c_r_s)"_"pressure_(b1_c_b2_trig_cap_Drug)"
+                    filename = f"{folder_name}/{timestamp}_[{self.average_fps}fps] [Trigger ({self.cap}_{self.release}_{self.sort})ms][preBuffer ({missEventSavePreFrames})].avi"
                     # 初始化视频写入器
                     writer = cv2.VideoWriter(
                         filename,
@@ -242,4 +258,4 @@ class VideoSaver(QObject):
             finally:
                 if 'writer' in locals():
                     writer.release()
-                    print("视频写入器已释放") 
+                    print("视频写入器已释放")

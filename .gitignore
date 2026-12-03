@@ -9,6 +9,7 @@ __pycache__/
 htmlcov/
 
 .superpowers/
+.omc/
 .codex_tmp_pyc/
 .playwright-mcp/
 .history/
@@ -29,6 +30,9 @@ test_captures/
 **/*_image/
 crash_frames/
 **/crash_frames/
+data/z_scan_timing_history.jsonl
+patterns/*.repz11.bak
+wiener_reconstruction_fast/
 
 SDK/*
 !SDK/README.md

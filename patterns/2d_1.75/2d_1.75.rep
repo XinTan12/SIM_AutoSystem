@@ -1,0 +1,449 @@
+ID
+"V1.0 ${date(\"yyyy-MMM-dd HH:mm:ss\")}"
+ID_END
+
+PLATFORM
+"R11"
+PLATFORM_END
+
+DISPLAY
+"QXGA"
+DISPLAY_END
+
+FORMATVERSION
+"FV4"
+FORMATVERSION_END
+
+SEQUENCES
+A+ "48030 500us 1-bit Lit Pair +.seq11"
+A- "48030 500us 1-bit Lit Pair -.seq11"
+B+ "48090 5ms 1-bit Lit Pair +.seq11"
+B- "48090 5ms 1-bit Lit Pair -.seq11"
+C+ "48093 25ms 1-bit Lit Pair +.seq11"
+C- "48093 25ms 1-bit Lit Pair -.seq11"
+F+ "48037 1ms 1-bit Lit Pair +.seq11"
+F- "48037 1ms 1-bit Lit Pair -.seq11"
+G+ "48038 2ms 1-bit Lit Pair +.seq11"
+G- "48038 2ms 1-bit Lit Pair -.seq11"
+D+ "48039 3ms 1-bit Lit Pair +.seq11"
+D- "48039 3ms 1-bit Lit Pair -.seq11"
+SEQUENCES_END
+
+IMAGES
+1 "R1.75L405Ang94DT50F180M0_001.png"
+1 "R1.75L405Ang94DT50F180M0_002.png"
+1 "R1.75L405Ang94DT50F180M0_003.png"
+1 "R1.75L405Ang94DT50F180M0_004.png"
+1 "R1.75L405Ang94DT50F180M0_005.png"
+1 "R1.75L405Ang94DT50F180M0_006.png"
+1 "R1.75L405Ang94DT50F180M0_007.png"
+1 "R1.75L405Ang94DT50F180M0_008.png"
+1 "R1.75L405Ang94DT50F180M0_009.png"
+1 "R1.75L488Ang94DT50F180M0_001.png"
+1 "R1.75L488Ang94DT50F180M0_002.png"
+1 "R1.75L488Ang94DT50F180M0_003.png"
+1 "R1.75L488Ang94DT50F180M0_004.png"
+1 "R1.75L488Ang94DT50F180M0_005.png"
+1 "R1.75L488Ang94DT50F180M0_006.png"
+1 "R1.75L488Ang94DT50F180M0_007.png"
+1 "R1.75L488Ang94DT50F180M0_008.png"
+1 "R1.75L488Ang94DT50F180M0_009.png"
+1 "R1.75L561Ang94DT50F180M0_001.png"
+1 "R1.75L561Ang94DT50F180M0_002.png"
+1 "R1.75L561Ang94DT50F180M0_003.png"
+1 "R1.75L561Ang94DT50F180M0_004.png"
+1 "R1.75L561Ang94DT50F180M0_005.png"
+1 "R1.75L561Ang94DT50F180M0_006.png"
+1 "R1.75L561Ang94DT50F180M0_007.png"
+1 "R1.75L561Ang94DT50F180M0_008.png"
+1 "R1.75L561Ang94DT50F180M0_009.png"
+1 "R1.75L647Ang94DT50F180M0_001.png"
+1 "R1.75L647Ang94DT50F180M0_002.png"
+1 "R1.75L647Ang94DT50F180M0_003.png"
+1 "R1.75L647Ang94DT50F180M0_004.png"
+1 "R1.75L647Ang94DT50F180M0_005.png"
+1 "R1.75L647Ang94DT50F180M0_006.png"
+1 "R1.75L647Ang94DT50F180M0_007.png"
+1 "R1.75L647Ang94DT50F180M0_008.png"
+1 "R1.75L647Ang94DT50F180M0_009.png"
+IMAGES_END
+
+DEFAULT "405_1.75_2d_50ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (C+,0) (C-,0) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,1) (C-,1) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,2) (C-,2) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,3) (C-,3) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,4) (C-,4) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,5) (C-,5) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,6) (C-,6) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,7) (C-,7) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,8) (C-,8) }  >
+
+]
+
+ "405_1.75_2d_50ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (C+,0) (C-,0) }  >
+
+]
+
+ "405_1.75_2d_10ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (B+,0) (B-,0) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,1) (B-,1) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,2) (B-,2) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,3) (B-,3) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,4) (B-,4) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,5) (B-,5) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,6) (B-,6) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,7) (B-,7) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,8) (B-,8) }  >
+
+]
+
+ "405_1.75_2d_10ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (B+,0) (B-,0) }  >
+
+]
+
+ "405_1.75_2d_1ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (A+,0) (A-,0) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,1) (A-,1) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,2) (A-,2) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,3) (A-,3) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,4) (A-,4) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,5) (A-,5) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,6) (A-,6) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,7) (A-,7) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,8) (A-,8) }  >
+
+]
+
+ "405_1.75_2d_1ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (A+,0) (A-,0) }  >
+
+]
+
+ "488_1.75_2d_50ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (C+,9) (C-,9) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,10) (C-,10) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,11) (C-,11) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,12) (C-,12) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,13) (C-,13) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,14) (C-,14) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,15) (C-,15) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,16) (C-,16) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,17) (C-,17) }  >
+
+]
+
+ "488_1.75_2d_50ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (C+,9) (C-,9) }  >
+
+]
+
+ "488_1.75_2d_10ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (B+,9) (B-,9) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,10) (B-,10) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,11) (B-,11) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,12) (B-,12) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,13) (B-,13) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,14) (B-,14) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,15) (B-,15) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,16) (B-,16) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,17) (B-,17) }  >
+
+]
+
+ "488_1.75_2d_10ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (B+,9) (B-,9) }  >
+
+]
+
+ "488_1.75_2d_1ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (A+,9) (A-,9) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,10) (A-,10) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,11) (A-,11) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,12) (A-,12) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,13) (A-,13) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,14) (A-,14) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,15) (A-,15) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,16) (A-,16) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,17) (A-,17) }  >
+
+]
+
+ "488_1.75_2d_1ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (A+,9) (A-,9) }  >
+
+]
+
+ "561_1.75_2d_50ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (C+,18) (C-,18) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,19) (C-,19) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,20) (C-,20) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,21) (C-,21) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,22) (C-,22) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,23) (C-,23) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,24) (C-,24) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,25) (C-,25) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,26) (C-,26) }  >
+
+]
+
+ "561_1.75_2d_50ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (C+,18) (C-,18) }  >
+
+]
+
+ "561_1.75_2d_10ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (B+,18) (B-,18) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,19) (B-,19) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,20) (B-,20) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,21) (B-,21) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,22) (B-,22) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,23) (B-,23) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,24) (B-,24) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,25) (B-,25) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,26) (B-,26) }  >
+
+]
+
+ "561_1.75_2d_10ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (B+,18) (B-,18) }  >
+
+]
+
+ "561_1.75_2d_1ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (A+,18) (A-,18) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,19) (A-,19) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,20) (A-,20) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,21) (A-,21) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,22) (A-,22) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,23) (A-,23) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,24) (A-,24) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,25) (A-,25) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,26) (A-,26) }  >
+
+]
+
+ "561_1.75_2d_1ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (A+,18) (A-,18) }  >
+
+]
+
+ "647_1.75_2d_50ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (C+,27) (C-,27) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,28) (C-,28) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,29) (C-,29) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,30) (C-,30) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,31) (C-,31) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,32) (C-,32) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,33) (C-,33) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,34) (C-,34) }  >
+<GPO=0 t.wait(20) GPO=2 {f (C+,35) (C-,35) }  >
+
+]
+
+ "647_1.75_2d_50ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (C+,27) (C-,27) }  >
+
+]
+
+ "647_1.75_2d_10ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (B+,27) (B-,27) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,28) (B-,28) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,29) (B-,29) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,30) (B-,30) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,31) (B-,31) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,32) (B-,32) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,33) (B-,33) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,34) (B-,34) }  >
+<GPO=0 t.wait(20) GPO=2 {f (B+,35) (B-,35) }  >
+
+]
+
+ "647_1.75_2d_10ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (B+,27) (B-,27) }  >
+
+]
+
+ "647_1.75_2d_1ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (A+,27) (A-,27) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,28) (A-,28) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,29) (A-,29) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,30) (A-,30) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,31) (A-,31) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,32) (A-,32) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,33) (A-,33) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,34) (A-,34) }  >
+<GPO=0 t.wait(20) GPO=2 {f (A+,35) (A-,35) }  >
+
+]
+
+ "647_1.75_2d_1ms_ang0"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 {f (A+,27) (A-,27) }  >
+
+]
+
+ "488_1.75_2d_zscan3p_5ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 (A+,9) (A-,9) (A+,10) (A-,10) (A+,11) (A-,11)  >
+
+]
+
+ "488_1.75_2d_zscan3p_8ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 (F+,9) (F-,9) (F+,10) (F-,10) (F+,11) (F-,11)  >
+
+]
+
+ "488_1.75_2d_zscan3p_14ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 (G+,9) (G-,9) (G+,10) (G-,10) (G+,11) (G-,11)  >
+
+]
+
+ "488_1.75_2d_zscan3p_20ms"
+[HWA h
+
+GPO3 GPO2 GPO1
+<GPO=0 t.wait(20) GPO=2 (D+,9) (D-,9) (D+,10) (D-,10) (D+,11) (D-,11)  >
+
+]
+
+ "488_1.75_2d_imm_f1"
+[HWA 
+
+ <(A+,9) (A-,9) >
+]
+
+ "488_1.75_2d_imm_f2"
+[HWA 
+
+ <(A+,10) (A-,10) >
+]
+
+ "488_1.75_2d_imm_f3"
+[HWA 
+
+ <(A+,11) (A-,11) >
+]
+
+ "488_1.75_2d_imm_f4"
+[HWA 
+
+ <(A+,12) (A-,12) >
+]
+
+ "488_1.75_2d_imm_f5"
+[HWA 
+
+ <(A+,13) (A-,13) >
+]
+
+ "488_1.75_2d_imm_f6"
+[HWA 
+
+ <(A+,14) (A-,14) >
+]
+
+ "488_1.75_2d_imm_f7"
+[HWA 
+
+ <(A+,15) (A-,15) >
+]
+
+ "488_1.75_2d_imm_f8"
+[HWA 
+
+ <(A+,16) (A-,16) >
+]
+
+ "488_1.75_2d_imm_f9"
+[HWA 
+
+ <(A+,17) (A-,17) >
+]
+
+ "488_1.75_2d_imm_3dir"
+[HWA 
+
+ <(A+,9) (A-,9) (A+,12) (A-,12) (A+,15) (A-,15) >
+]
