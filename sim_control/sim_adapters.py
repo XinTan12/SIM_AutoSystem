@@ -56,7 +56,7 @@ from .waveform import WaveformPlan, parse_line_name
 # 顺序刻意先按波长聚类，再按曝光、再按 angle，便于在 GUI 下拉中分组浏览。
 #
 # 索引契约（务必遵守）：正式 SIM 段占 0..23、z-scan 段占 24..27、immediate 段从
-# index 28 起。``tests/test_immediate_live.py`` 与 ``tests/test_simulation_mode.py``
+# index 28 起。``tests/microfluidics/test_immediate_live.py`` 与 ``tests/test_simulation_mode.py``
 # 对 immediate 段起始 index 28 和各 RO 绝对位置有硬断言；647 红光机器的正式 RO 块
 # **必须追加到整个列表的最末尾（immediate 段之后）**，绝不能插在 immediate 段之前，
 # 否则会整体平移 immediate RO 的索引、破坏 0..27 与 28.. 的既有断言。

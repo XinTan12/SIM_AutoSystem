@@ -462,14 +462,16 @@ class ZScanConfigMigrationTests(unittest.TestCase):
         from dataclasses import asdict
         import json
 
-        from sim_control.config_store import app_config_from_dict
+        from sim_control.config_store import CURRENT_CONFIG_VERSION, app_config_from_dict
         from sim_control.z_stability import validate_z_stability_settings
 
         payload = json.loads(
             (PROJECT_ROOT / "systems" / "microfluidics" / "config" / "sim_control_config.json").read_text(encoding="utf-8")
         )
 
-        self.assertEqual(payload["config_version"], 23)
+        # 仓库里跟踪的是 v23；在工作区运行过主界面后，配置会按当前 schema 写回（v24 起），两种都正常。
+        self.assertGreaterEqual(payload["config_version"], 23)
+        self.assertLessEqual(payload["config_version"], CURRENT_CONFIG_VERSION)
         self.assertIsNone(payload["z_scan"]["start_um"])
         self.assertIsInstance(payload["z_scan"]["return_to_initial_z"], bool)
         self.assertEqual(

@@ -19,13 +19,16 @@
 关键概念：
     - 命令行参数 ``--config``：**必填**，显式指定本次使用的配置 JSON。两套系统各有配置，
       本入口属于共用核心、不经各系统入口的启动前检查，所以不再默认回落到某一套系统的配置。
+    - 配置文件必须已存在：``--config`` 指向的文件不存在时打印说明并以退出码 2 返回，不新建配置。
+      否则窗口会在该路径新建一份 ``system`` 为微流控的默认配置；落在 FLM 路径上时，之后
+      ``start_flm.cmd`` 会拒绝启动，也不再接管微流控路径上属于 FLM 的配置。
     - 旧位置 ``config/sim_control_config.json``：两套系统拆分后已不再使用。``--config``
-      指向它且文件不存在时，打印新位置并以退出码 2 返回，不在旧位置新建默认配置。
+      指向它且文件不存在时，说明里改为列出两套系统的新位置。
 
 维护要点：
     - 入口必须保持轻量：不要在 ``main()`` 中执行硬件 SDK 连接、文件 IO 或
       耗时初始化；这些应留给 ``SimControlWindow`` 或 ``SimAcquisitionController``。
-    - 旧位置检查必须放在创建 ``QApplication`` / 窗口之前（窗口加载配置时会在缺失路径新建默认配置）。
+    - 配置存在性检查必须放在创建 ``QApplication`` / 窗口之前（窗口加载配置时会在缺失路径新建默认配置）。
     - 与集成主界面入口一致，High-DPI 属性必须在 ``QApplication`` 实例化之前设置，
       否则会被 Qt 忽略。
 """
@@ -49,6 +52,11 @@ RETIRED_CONFIG_PATH = APP_ROOT / "config" / "sim_control_config.json"
 RETIRED_CONFIG_MESSAGE = (
     "该路径已不再使用：微流控用 systems\\microfluidics\\config\\sim_control_config.json，"
     "FLM 用 systems\\flm\\config\\sim_control_config.json"
+)
+# ``--config`` 指向旧位置以外、不存在的文件时打印的说明。
+MISSING_CONFIG_MESSAGE = (
+    "独立 SIM 采集窗口不新建配置。请检查路径；这台机器还没有本系统的配置时，先用本系统的入口"
+    "（微流控 start_mf.cmd，FLM start_flm.cmd）启动一次集成主界面，由启动前检查生成或接管配置。"
 )
 
 
@@ -93,7 +101,7 @@ def main() -> int:
 
     返回：
         Qt 事件循环的退出码，由 ``raise SystemExit(main())`` 转给操作系统；
-        ``--config`` 指向已停用的旧位置且文件不存在时返回 2（不创建任何文件和窗口）。
+        ``--config`` 指向的文件不存在时返回 2（不创建任何文件和窗口）。
 
     副作用：
         - 设置进程级 Qt High-DPI 属性。
@@ -102,13 +110,11 @@ def main() -> int:
     """
     # 1) 先解析参数，拿到本次要用的配置路径；任何后续步骤都依赖它。
     args = parse_args()
-    # 2) 旧位置检查：指向已停用的 ``config/sim_control_config.json`` 且文件不存在时，
-    #    说明新位置并返回 2。必须在创建 QApplication / 窗口之前，免得在旧位置新建默认配置。
-    if _is_retired_config_path(args.config) and not RETIRED_CONFIG_PATH.exists():
-        print(
-            f"--config 指向的配置文件不存在：{args.config}\n{RETIRED_CONFIG_MESSAGE}",
-            file=sys.stderr,
-        )
+    # 2) 配置文件必须已存在：不存在就说明并返回 2（指向已停用的旧位置时列出两套系统的新位置）。
+    #    必须在创建 QApplication / 窗口之前，免得窗口在缺失路径新建一份微流控身份的默认配置。
+    if not Path(args.config).is_file():
+        hint = RETIRED_CONFIG_MESSAGE if _is_retired_config_path(args.config) else MISSING_CONFIG_MESSAGE
+        print(f"--config 指向的配置文件不存在：{args.config}\n{hint}", file=sys.stderr)
         return 2
     # 3) 与集成主界面入口一致：High-DPI 属性必须先于 QApplication 创建。
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
