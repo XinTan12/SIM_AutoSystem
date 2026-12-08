@@ -15,7 +15,8 @@
 
 维护要点：
     - 不在这里 import 任何系统专用代码；主窗口由入口以工厂函数传入。
-    - 弹窗经 ``StartupUi`` 注入，测试里换成假对象，避免 offscreen 下卡在模态框上。
+    - 弹窗经 ``StartupUi`` 注入，测试里换成假对象：真实模态框会阻塞测试，而且在 Windows 上，
+      offscreen 平台一显示 ``QMessageBox`` 进程就会崩溃。
 """
 
 from __future__ import annotations
@@ -50,23 +51,36 @@ class StartupUi(Protocol):
 
 
 class MessageBoxStartupUi:
-    """用 ``QMessageBox`` 实现的弹窗；确认框默认按钮是“否”。"""
+    """用 ``QMessageBox`` 实现的弹窗；确认框默认按钮是“否”。
+
+    正文一律按纯文本显示，并且可以用鼠标选中复制：拒绝弹窗里有要照抄进文件的那一行和文件路径，
+    提示里有可以直接执行的 git 命令。``QMessageBox`` 的静态方法做不到这一点，所以自己构造。
+    """
 
     def refuse(self, title: str, message: str) -> None:
-        QMessageBox.critical(None, title, message)
+        self._show(self._box(QMessageBox.Critical, title, message))
 
     def confirm(self, title: str, message: str) -> bool:
-        answer = QMessageBox.question(
-            None,
-            title,
-            message,
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        return answer == QMessageBox.Yes
+        box = self._box(QMessageBox.Question, title, message)
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        box.setEscapeButton(QMessageBox.No)  # Esc 和关闭窗口都按“否”处理
+        return self._show(box) == QMessageBox.Yes
 
     def inform(self, title: str, message: str) -> None:
-        QMessageBox.information(None, title, message)
+        self._show(self._box(QMessageBox.Information, title, message))
+
+    @staticmethod
+    def _box(icon: QMessageBox.Icon, title: str, message: str) -> QMessageBox:
+        box = QMessageBox(icon, title, message)
+        box.setTextFormat(Qt.PlainText)
+        # 只开鼠标选中：不让正文抢键盘焦点，回车仍落在默认按钮上（确认框是“否”）。
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        return box
+
+    @staticmethod
+    def _show(box: QMessageBox) -> int:
+        return box.exec_()
 
 
 def run(

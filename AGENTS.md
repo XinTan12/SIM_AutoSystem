@@ -134,7 +134,7 @@
 ## 目录边界
 
 - `sim_control/`：SIM 侧主开发区、两套系统共用的核心，包含 GUI、采集控制、波形生成、预览、适配器、配置读写、数据模型和占位 pipeline。`reconstruction/`、`patterns/`、`z-scan/`、`tools/` 与 `config/repzpro_*.ini` 也是两套共用。
-- `systems/`：按系统划分的入口与专用代码。顶层三个文件两套共用：`systems/__init__.py` 是系统登记表（每套系统的 key、显示名、配置路径、启动脚本、红光波长），`systems/startup.py` 是启动前检查（纯函数、不依赖 Qt），`systems/launcher.py` 是 Qt 启动流程；只属于某套系统的放 `systems/<key>/`。
+- `systems/`：按系统划分的入口与专用代码。顶层三个文件两套共用：`systems/__init__.py` 是系统登记表（每套系统的 key、显示名、配置路径及是否受 git 跟踪、启动脚本、红光波长），`systems/startup.py` 是启动前检查（纯函数、不依赖 Qt），`systems/launcher.py` 是 Qt 启动流程；只属于某套系统的放 `systems/<key>/`。
 - `systems/microfluidics/`：SIM-Microfluidics 专用。`app.py` 是微流控入口；`config/` 放微流控配置 `sim_control_config.json`（承载设备、时序、后端、SDK 路径和 DAQ 线位配置，受 git 跟踪）及 production 示例；`control_wangbo/` 是队友历史微流控控制代码与集成主界面（FLM 暂时也用它），默认只读，除非用户明确要求，否则不要修改。
 - `systems/flm/`：SIM-FLM 专用。`app.py` 是 FLM 入口，暂时沿用微流控的主界面；`config/` 放本机生成、不入库的 FLM 配置；FLM 专用代码以后放这里。
 - `sim_control/sim_acquisition_app.py`：独立 SIM 采集 GUI 启动入口，用于单独调试 SIM 采集链路；`--config` 必填。

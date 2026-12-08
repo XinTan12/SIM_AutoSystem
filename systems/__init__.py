@@ -4,8 +4,8 @@
     本仓库同时服务两套 SIM 显微系统，按 ``systems/<key>/`` 目录管理各自的入口、配置和专用代码：
         - ``microfluidics``：SIM-Microfluidics，第四路红光 638 nm，带微流控分选；
         - ``flm``：SIM-FLM，第四路红光 647 nm。
-    两套共用的核心在 ``sim_control/``。这里登记每套系统的 key、显示名、配置文件位置、
-    启动脚本、红光波长，以及它的主界面使用的 ``lastConfiguration.json`` 位置。
+    两套共用的核心在 ``sim_control/``。这里登记每套系统的 key、显示名、配置文件位置（及它是否受 git
+    跟踪）、启动脚本、红光波长，以及它的主界面使用的 ``lastConfiguration.json`` 位置。
 
     配置里的 ``system`` 字段决定“这份配置属于哪套系统”；``red_laser_nm`` 仍只表示第四路
     红光波长（2026-06-27 决策）。没有 ``system`` 的旧配置按红光推断：647 → flm，其余 → microfluidics。
@@ -43,6 +43,8 @@ class SystemInfo:
     last_configuration_relpath: PurePosixPath
     start_script: str
     red_laser_nm: int
+    # 配置文件受 git 跟踪（仓库里有这份文件）；启动前检查接管它之后，据此提示能不能用 git checkout 还原。
+    config_tracked: bool = False
 
     @property
     def config_path(self) -> Path:
@@ -63,6 +65,7 @@ MICROFLUIDICS = SystemInfo(
     last_configuration_relpath=_MICROFLUIDICS_LAST_CONFIGURATION,
     start_script="start_mf.cmd",
     red_laser_nm=638,
+    config_tracked=True,
 )
 
 FLM = SystemInfo(
@@ -73,6 +76,8 @@ FLM = SystemInfo(
     last_configuration_relpath=_MICROFLUIDICS_LAST_CONFIGURATION,
     start_script="start_flm.cmd",
     red_laser_nm=647,
+    # 本机首次启动时生成，不入库（.gitignore 忽略）。
+    config_tracked=False,
 )
 
 SYSTEMS: dict[str, SystemInfo] = {info.key: info for info in (MICROFLUIDICS, FLM)}

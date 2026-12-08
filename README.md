@@ -177,7 +177,7 @@ start_flm.cmd
 两个入口在创建主窗口、枚举硬件之前，先检查配置文件：
 
 - 旧位置的 `config/sim_control_config.json` 或 `control_wangbo/lastConfiguration.json` 还在时：只有旧位置有，就迁移到新位置；新旧内容相同，就把旧文件改名为 `.pre-split.bak` 备份；新旧内容不一致，就拒绝启动，并在弹窗里说明处理办法。
-- 配置文件或 `lastConfiguration.json` 里 SIM 段的系统身份（`system`，没有时按红光推断）与入口不符，拒绝启动。弹窗先提示另一套系统的入口；身份是按红光推断的会注明，并写出要改哪个文件、加哪一行或改哪个值。
+- 配置文件或 `lastConfiguration.json` 里 SIM 段的系统身份（`system`，没有时按红光推断）与入口不符，拒绝启动。弹窗先提示另一套系统的入口；身份是按红光推断的会注明，并列出要一起改的文件（下次启动会用到、同样被推断错的；与清单里上一份内容相同、只是开头多了 BOM 的副本也列，并提醒去掉 BOM；其它当时读不了的不列，之后的启动读到它时会报出来），写明每个文件加哪一行或改哪个值。弹窗正文可以用鼠标选中复制。
 - 这些 JSON 文件读不了（格式错误、开头带 BOM）时，拒绝启动。主界面读不了开头带 BOM 的文件。
 - 需要新建默认配置时，或实际生效的红光（先看 `lastConfiguration.json` 的 SIM 段，没有再看配置文件）与本系统不符（微流控应为 638，FLM 应为 647）时，先弹“是/否”确认；选“否”不写任何文件，程序退出。
 
@@ -251,13 +251,13 @@ start_flm.cmd
 
      `systems/microfluidics/control_wangbo/lastConfiguration.json` 不要还原：FLM 目前用的是同一个主界面，它的 lastConfiguration 就存在这里。
    - FLM 那台如果是新克隆的、或仓库被重置过，仓库自带的 `systems/microfluidics/control_wangbo/lastConfiguration.json` 的 SIM 段是 638，FLM 入口第一次会拒绝启动。这是预期行为：按提示从备份把自己的 `lastConfiguration.json` 复制回 `systems/microfluidics/control_wangbo/`，或者删除这个文件。删除的代价是：它保存的是整个主界面上次的参数（阈值、ROI、保存路径与编号等，SIM 段只是其中一部分），删除后这些都回到默认值，启动后按当前配置重新生成；git 里显示为删除属正常。这种情况下 FLM 配置也可以先从备份复制到 `systems/flm/config/sim_control_config.json`，否则启动时会询问是否新建默认配置。
-   - 某台机器如果以前把红光下拉切到另一种波长并保存过（微流控那台存过 647，或 FLM 那台存过 638），旧文件没有 `system` 字段，会按红光被推断成另一套系统，本机的入口会拒绝启动，弹窗里写着“按第四路红光 … nm 推断”。不要换用另一套系统的入口：那样会把这台机器的配置当成另一套系统的接管过去，而且不再询问。处理方法是在两个文件里都写明身份，微流控写 `"microfluidics"`，FLM 写 `"flm"`：
+   - 某台机器如果以前把红光下拉切到另一种波长并保存过（微流控那台存过 647，或 FLM 那台存过 638），旧文件没有 `system` 字段，会按红光被推断成另一套系统，本机的入口会拒绝启动，弹窗里写着“按第四路红光 … nm 推断”。不要换用另一套系统的入口：那样会把这台机器的配置当成另一套系统的接管过去，而且不再询问。处理方法是在被推断错的文件里写明身份，微流控写 `"microfluidics"`，FLM 写 `"flm"`。弹窗会列出这次要改的文件（最多四份）和要加的那一行，以弹窗为准；一般是下面两个文件：
      - 配置 `systems/microfluidics/config/sim_control_config.json`（FLM 那台第一次启动前，它的配置也在这里）：紧跟开头的 `{` 加一行 `"system": "microfluidics",`（FLM 那台写 `"flm"`）。
      - `systems/microfluidics/control_wangbo/lastConfiguration.json`：紧跟 `"sim_control": {` 加同样的一行。
 
-     文件里已经有 `"system"` 这一行的，只改它的值，不要再加一行。第 3 步遇到过 modify/delete、旧位置（`config/`、`control_wangbo/`）还留着同名文件的，旧位置的文件也同样加上。启动时，启动前检查会把旧位置的配置迁到本系统的新位置（FLM 那台是直接移到 `systems/flm/config/`），与新位置内容相同的则改名为 `*.pre-split.bak` 留存。
+     文件里已经有 `"system"` 这一行的，只改它的值，不要再加一行。第 3 步遇到过 modify/delete、旧位置（`config/`、`control_wangbo/`）还留着同名文件的，旧位置的文件也同样加上（弹窗清单会列出要一起改的副本，后一份标着“与上一份内容相同”；FLM 那台旧位置的配置会直接移到 `systems/flm/config/`，这时清单里只列旧位置那份）；如果弹窗让你先把旧位置那份相同的 `lastConfiguration.json` 删除或改名，照弹窗做；按本节把旧位置那份也加上同一行，同样可行。启动时，启动前检查会把旧位置的配置迁到本系统的新位置（FLM 那台是直接移到 `systems/flm/config/`），与新位置内容相同的则改名为 `*.pre-split.bak` 留存。
 
-     用记事本保存时编码选“UTF-8”，不要选“带有 BOM 的 UTF-8”，否则启动前检查会拒绝。Windows 10 1809 及更早的记事本选“UTF-8”也会带 BOM，这时照常保存，再在仓库根目录的 PowerShell 里执行下面的命令去掉 BOM。列表里是最常见的两个文件，按启动前检查弹窗里报 BOM 的文件增减，例如 FLM 那台自己的 `systems\flm\config\sim_control_config.json`，或旧位置的文件。这条命令只用于 UTF-8 文件（带不带 BOM 都行，不带 BOM 的执行后不变）；不要用在其它编码（例如 ANSI）的文件上，否则中文会变成乱码。
+     用记事本改文件时，编码要保持“UTF-8”，不要变成“带有 BOM 的 UTF-8”，否则启动前检查会拒绝。记事本直接保存会沿用文件原来的编码，所以文件本来就带 BOM 的（弹窗会说），要用“另存为”，编码选“UTF-8”。Windows 10 1809 及更早的记事本选“UTF-8”也会带 BOM，这时照常保存，再在仓库根目录的 PowerShell 里执行下面的命令去掉 BOM。列表里是最常见的两个文件，按启动前检查弹窗里报 BOM 的文件增减，例如 FLM 那台自己的 `systems\flm\config\sim_control_config.json`，或旧位置的文件。这条命令只用于 UTF-8 文件（带不带 BOM 都行，不带 BOM 的执行后不变）；不要用在其它编码（例如 ANSI）的文件上，否则中文会变成乱码。
 
      ```powershell
      foreach ($p in "systems\microfluidics\config\sim_control_config.json", "systems\microfluidics\control_wangbo\lastConfiguration.json") {

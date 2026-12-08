@@ -25,6 +25,10 @@
 维护要点：
     - ``plan_startup`` 只读文件、不写盘，结果全部放在 ``StartupPlan`` 里；写盘只在 ``apply_startup_plan``。
     - 所有确认都在执行任何动作之前问完。
+    - 身份按红光推断、与本系统不符而拒绝时，弹窗用一张清单列出下次启动会用到、同样被推断错的文件
+      （``_inferred_identity_fixes``）。照清单改完，下一次启动不会再因为按红光推断的身份被拒绝。新旧位置
+      内容不同时新位置那份不列（lastConfiguration 两份都不列），之后的启动会请用户选定用哪一份，选的若是
+      没改过、同样被推断错的那份，会再被拒一次、再照清单改。
     - 不依赖 Qt，便于在测试里直接构造临时目录验证各分支。
 """
 
@@ -32,7 +36,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -48,10 +52,28 @@ LEGACY_LAST_CONFIGURATION_RELPATH = PurePosixPath("control_wangbo/lastConfigurat
 # 与新位置内容相同的旧文件改名为“原文件名 + 此后缀”保留备查。
 BACKUP_SUFFIX = ".pre-split.bak"
 
-# 教用户写明身份时说的位置：（改值时的范围，加一行时紧跟的那一行）。两种文件都是一个键一行，
-# 配置文件第一行是“{”，lastConfiguration.json 的 SIM 段从“"sim_control": {”那一行开始。
-_TOP_LEVEL = ("该文件顶层", "该文件开头的 {")
-_SIM_SECTION = ('该文件的 "sim_control" 段里', '该文件的 "sim_control": {')
+
+@dataclass(frozen=True)
+class _Place:
+    """教用户写明身份时，``system`` 所在的位置怎么说。
+
+    两种文件都是一个键一行：配置文件第一行是“{”，lastConfiguration.json 的 SIM 段从“"sim_control": {”
+    那一行开始。``in_list``、``anchor`` 以引号开头的，前面留一个空格，拼进句子后引号两边都有空格。
+    """
+
+    in_file: str  # 只说一个文件时改值的范围：“把{in_file}的 "system" 改成 …”
+    in_list: str  # 清单里（行首已写出文件名）改值的范围：“把{in_list}的 "system" 改成 …”
+    anchor: str  # 加一行时紧跟的那一行：“在{anchor} 后面加一行”
+
+
+_TOP_LEVEL = _Place(in_file="该文件顶层", in_list="顶层", anchor="开头的 {")
+_SIM_SECTION = _Place(
+    in_file='该文件的 "sim_control" 段里', in_list=' "sim_control" 段里', anchor=' "sim_control": {'
+)
+# 清单里与上一项内容相同的那份：两份同样改、改完仍相同，启动时才会把旧位置那份改名备查。
+_SAME_EDIT = "同样修改，两份改完后内容要一致"
+# 要加的那一行单独成行显示在这句话下面，前后不跟别的字，免得连着说明一起抄进 JSON。
+_ADD_LINE_HEADER = "要加的这一行（照抄整行，末尾的逗号也要）："
 
 ACTION_MOVE = "move"
 ACTION_RENAME = "rename"
@@ -89,6 +111,15 @@ class _Identity:
     inferred: bool = False
     # 文件里有没有 ``system`` 这个键（含空值）：有就提示“改值”，没有才提示“加上”，免得写出重复的键。
     field_present: bool = True
+
+
+@dataclass(frozen=True)
+class _Fix:
+    """身份清单里的一项：要改的文件（可带括注）和改法；``adds_line`` 表示要加那一行。"""
+
+    label: str
+    action: str
+    adds_line: bool = False
 
 
 class _Refusal(Exception):
@@ -167,41 +198,35 @@ def _plan(
     # 本次实际要用的配置的身份，以及它来自哪个文件（用于红光提示）。
     config_identity: _Identity | None = None
     config_source = config_path
-    # 第 1 步已核对过本系统配置的身份：旧位置那份属于本系统，要么迁过去，要么与新位置那份相同。
-    config_verified = False
 
     # 1) 旧位置的配置。
     if legacy_config.exists():
         legacy_identity = _config_identity(legacy_config, rel(legacy_config))
         if legacy_identity.system != system.key:
+            name = system.display_name
             if legacy_identity.inferred:
-                # 身份是按红光推断的：这份很可能就是本机的旧配置，写明 system 后照常迁移。新位置已有同一份
-                # 配置时（README 第 3 步遇到 modify/delete 后用备份覆盖过），两份都要改，否则改完内容不同，
-                # 下次会被“内容不同”拦下；新位置是另一份配置时，那一步本来就要用户选定用哪一份。
-                fix = _system_field_fix(legacy_identity, system.key, _TOP_LEVEL)
-                if not config_path.exists():
-                    steps = f"请{fix}，再启动"
-                elif _same_content(legacy_config, config_path):
-                    steps = f"请{fix}；新位置与它内容相同的 {rel(config_path)} 也同样修改，再启动"
-                else:
-                    steps = (
-                        f"请{fix}，再启动；新位置已有另一份不同的配置 {rel(config_path)}，"
-                        "启动时会请你选定用哪一份"
-                    )
+                # 身份是按红光推断的：这份很可能就是本机的旧配置（红光下拉切过后保存），写明 system 后照常迁移。
+                # 同一次保存往往让新位置相同的那份、lastConfiguration 也被推断错，清单一起列出，免得改完这份
+                # 又因为下一份被拒绝。新位置是另一份不同的配置时不列它：下次启动本来就要用户选定用哪一份。
+                config_fixes, last_fixes = _inferred_identity_fixes(
+                    system, registry, root, rel, include_last_duplicate=True
+                )
+                note = ""
+                if config_path.exists() and not _same_content(legacy_config, config_path):
+                    note = f"\n\n新位置已有另一份不同的配置 {rel(config_path)}，改完再启动时会请你选定用哪一份。"
                 own = (
-                    f"如果这台机器就是 {system.display_name}：这份配置要是本机自己的"
-                    f"（例如红光下拉曾切到另一种波长后保存），{steps}。"
-                    "不是的话，先把该文件移走或改名，再启动。"
+                    f"如果这台机器就是 {name}、这份配置却不是本机的：先把该文件移走或改名，再启动。\n"
+                    f"如果这台机器就是 {name}、这份配置也是本机自己的（例如红光下拉曾切到另一种波长后保存），"
+                    f"按下面的清单逐个改好，再启动：\n{_render_fixes(config_fixes + last_fixes, system.key)}{note}"
                 )
             else:
-                own = f"如果这台机器就是 {system.display_name}，请先把该文件移走或改名，再启动。"
+                own = f"如果这台机器就是 {name}，请先把该文件移走或改名，再启动。"
             raise _Refusal(
                 f"旧位置的配置文件 {rel(legacy_config)} 属于 "
-                f"{_describe_with_basis(legacy_identity, registry)}，不是 {system.display_name}。\n\n"
+                f"{_describe_with_basis(legacy_identity, registry)}，不是 {name}。\n\n"
                 f"{_use_other_entry_hint(legacy_identity, registry, system)}"
                 f"{own}"
             )
-        config_verified = True
         if not config_path.exists():
             actions.append(
                 StartupAction(
@@ -269,47 +294,55 @@ def _plan(
         last_identity = _last_configuration_identity(effective_last, rel(effective_last))
         if last_identity is not None and last_identity.system != system.key:
             name = system.display_name
-            # 旧位置还有一份相同的：只动新位置那份的话，下次两份不同，会在第 2 步被拦下。
+            # 旧位置还有一份相同的：不先处理掉它，下次启动会在第 2 步被拦下（两份不同），或者被迁回新位置再次拒绝。
             duplicate = (
                 f"先把旧位置那份内容相同的 {rel(legacy_last)} 删除或改名"
-                "（否则改完两份不同，下次启动会再被拒绝），再"
+                "（否则下次启动会再被拒绝），再"
                 if legacy_last_duplicate
                 else ""
             )
-            example = ""
-            config_too = ""
+            # 新位置那份受 git 跟踪；旧位置那份这一版已不入库，删除它 git 里不会显示，也不会是仓库自带的。
+            # 这里按路径判断，因为两套系统现在都用受跟踪的那一份；FLM 有了自己的 lastConfiguration 后，
+            # 要像 config_tracked 那样在登记表里标明它是否入库。
+            tracked = effective_last == last_configuration
+            # FLM 暂时借用微流控目录下的 lastConfiguration.json。仓库新克隆或重置过时，那是仓库自带的微流控设置，
+            # 照第三种做法改成本系统，会把微流控的参数（连同清单里要接管的微流控默认配置）当成本机的用。
+            # 只在它可能就是仓库自带的那份时提醒：被跟踪，身份也是目录所属的那套系统（写明别的系统或未登记的
+            # 系统，就不是仓库自带的）。检查看不出文件的来历：重置后又用本机备份覆盖过的，也可能是这个样子，
+            # 所以提醒里写明前提。
+            owner = _last_configuration_owner(system, registry)
+            caution = (
+                "仓库要是新克隆或重置过、之后也没有用本机备份覆盖过这份文件，它就是仓库自带的 "
+                f"{owner.display_name} 设置（这时 git status 里它不显示为已修改），不属于这台机器，请用前两种做法。"
+                if tracked
+                and owner is not None
+                and owner.key != system.key
+                and last_identity.system == owner.key
+                else ""
+            )
             if last_identity.inferred:
-                # “红光下拉切过”这个例子只在身份按红光推断时成立。这时配置文件多半也没写 system：只改这里的话，
-                # FLM 那台会因为微流控路径上的配置仍被推断成微流控而不被接管，所以点名要一起改的那份配置。
-                example = "（例如红光下拉曾切到另一种波长后保存）"
-                takeover_note = ""
-                if config_verified:
-                    config_files: list[Path] = []  # 第 1 步已核对过身份，配置不用改。
-                elif config_path.exists():
-                    config_files = [config_path]
-                else:
-                    config_files = [
-                        other_path
-                        for other_path in (other.config_path_in(root) for other in registry.values())
-                        if other_path != config_path and other_path.exists()
-                    ]
-                    takeover_note = f"（{name} 第一次启动时从这里接管）"
-                if config_files:
-                    config_too = (
-                        f"配置文件 {'、'.join(rel(path) for path in config_files)}{takeover_note or ' '}"
-                        "如果也没写 \"system\"，同样要写明，做法见 README「真机更新到这一版的步骤」第 4 步。"
-                    )
+                # “红光下拉切过”这个例子只在身份按红光推断时成立。这时配置多半也被推断错了：只改这一份的话，
+                # 下次会因为配置再被拒绝（FLM 那台则是微流控路径上自己的配置不被接管），所以清单一起列出。
+                config_fixes, last_fixes = _inferred_identity_fixes(
+                    system, registry, root, rel, include_last_duplicate=False
+                )
+                third = (
+                    f"3. 这份设置确实属于 {name}（例如红光下拉曾切到另一种波长后保存）：按下面的清单逐个改好，"
+                    f"再启动。{caution}\n\n第三种做法要改的文件：\n"
+                    f"{_render_fixes(last_fixes + config_fixes, system.key)}"
+                )
+            else:
+                third = f"3. 这份设置确实属于 {name}：{_change_system_value(system.key, _SIM_SECTION)}。{caution}"
             raise _Refusal(
                 f"主界面参数文件 {rel(effective_last)} 里的 SIM 设置属于 "
                 f"{_describe_with_basis(last_identity, registry, show_red=True)}，不是 {name}。"
                 f"主界面启动时会用它覆盖 {name} 的配置，所以不能直接启动。\n\n"
                 f"{_use_other_entry_hint(last_identity, registry, system)}"
                 f"如果这台机器就是 {name}，{duplicate}任选一种做法：\n"
-                "- 从本机备份还原这台机器自己的 lastConfiguration.json；\n"
-                "- 删除它：主界面上次保存的参数（阈值、保存路径与编号等）会回到默认值，"
-                "启动后按当前配置重新生成，git 里显示为删除属正常；\n"
-                f"- 这份设置确实属于 {name}{example}："
-                f"{_system_field_fix(last_identity, system.key, _SIM_SECTION)}。{config_too}"
+                f"1. 用这台机器自己的 lastConfiguration.json 备份覆盖 {rel(effective_last)}；\n"
+                f"2. 删除 {rel(effective_last)}：主界面上次保存的参数（阈值、保存路径与编号等）会回到默认值，"
+                f"启动后按当前配置重新生成{'，git 里显示为删除属正常' if tracked else ''}；\n"
+                f"{third}"
             )
 
     if config_identity is None and not config_path.exists():
@@ -321,6 +354,12 @@ def _plan(
                 continue
             other_identity = _config_identity(other_path, rel(other_path))
             if other_identity.system == system.key:
+                # 只有受 git 跟踪的配置才能用 git checkout 还原；不入库的（FLM 的）只能删除或改名。
+                restore = (
+                    f"确认无误后可以用 git checkout -- {rel(other_path)} 把它还原成仓库里的版本。"
+                    if other.config_tracked
+                    else "确认无误后可以把它删除或改名。"
+                )
                 actions.append(
                     StartupAction(
                         ACTION_COPY,
@@ -328,8 +367,7 @@ def _plan(
                         source=other_path,
                         notice=(
                             f"已把 {rel(other_path)} 里属于 {system.display_name} 的配置复制到 "
-                            f"{rel(config_path)}。{rel(other_path)} 是 {other.display_name} 的配置位置，"
-                            f"确认无误后可以用 git checkout -- {rel(other_path)} 把它还原成仓库里的版本。"
+                            f"{rel(config_path)}。{rel(other_path)} 是 {other.display_name} 的配置位置，{restore}"
                         ),
                     )
                 )
@@ -355,12 +393,18 @@ def _plan(
         # 5) 本系统配置已存在：它必须属于本系统。
         config_identity = _config_identity(config_path, rel(config_path))
         if config_identity.system != system.key:
+            if config_identity.inferred:
+                config_fixes, last_fixes = _inferred_identity_fixes(
+                    system, registry, root, rel, include_last_duplicate=True
+                )
+                how = f"按下面的清单逐个改好，再启动：\n{_render_fixes(config_fixes + last_fixes, system.key)}"
+            else:
+                how = f"请{_change_system_value(system.key, _TOP_LEVEL)}。"
             raise _Refusal(
                 f"配置文件 {rel(config_path)} 属于 {_describe_with_basis(config_identity, registry)}，"
                 f"与本入口 {system.display_name} 不符。\n\n"
                 f"{_use_other_entry_hint(config_identity, registry, system)}"
-                f"如果这台机器确实是 {system.display_name}，请"
-                f"{_system_field_fix(config_identity, system.key, _TOP_LEVEL)}。"
+                f"如果这台机器确实是 {system.display_name}，{how}"
             )
 
     # 6) 实际生效的红光：有 lastConfiguration 的 SIM 段就以它为准，否则看配置本身。
@@ -437,7 +481,10 @@ def _last_configuration_identity(path: Path, label: str) -> _Identity | None:
 
 
 def _same_content(first: Path, second: Path) -> bool:
-    """两份文件内容相同（逐字节相同，或解析成 JSON 后相等）。"""
+    """两份文件内容相同：逐字节相同，或解析成 JSON 后相同。
+
+    键的顺序、缩进和开头的 BOM 不算差别；值的类型要一致，``true``、``1``、``1.0`` 互不相同。
+    """
     try:
         first_bytes = first.read_bytes()
         second_bytes = second.read_bytes()
@@ -446,9 +493,18 @@ def _same_content(first: Path, second: Path) -> bool:
     if first_bytes == second_bytes:
         return True
     try:
-        return json.loads(first_bytes.decode("utf-8-sig")) == json.loads(second_bytes.decode("utf-8-sig"))
+        first_value = json.loads(first_bytes.decode("utf-8-sig"))
+        second_value = json.loads(second_bytes.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return False
+    # 不能直接用 ==：Python 里 True == 1 == 1.0，手改过值类型的一份（解析时可能不认）会被当成相同。
+    # 转成键排序的 JSON 文本再比，类型不同写出来就不同。
+    return _canonical_json(first_value) == _canonical_json(second_value)
+
+
+def _canonical_json(value: Any) -> str:
+    """用于比较内容的 JSON 文本：键排序，值的类型照原样（true、1、1.0 写出来各不相同）。"""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
 
 def _backup_path(path: Path) -> Path:
@@ -479,23 +535,152 @@ def _describe_with_basis(
     return f"{name}（{'，'.join(notes)}）" if notes else name
 
 
-def _system_field_fix(identity: _Identity, key: str, place: tuple[str, str]) -> str:
-    """教用户怎样在文件里写明身份。
+def _change_system_value(key: str, place: _Place) -> str:
+    """文件写明了另一套（或未登记的）系统：教用户改值。写明了就一定有 ``system`` 键，不会要加一行。"""
+    return f"把{place.in_file}的 \"system\" 改成 \"{key}\""
 
-    已有 ``system`` 键（含空值）就改值，没有才加一行，免得写出重复的键。加的那一行连同行末逗号整行写出，
-    紧跟在 ``{`` 那一行后面，照抄就是合法的 JSON。``place`` 见 ``_TOP_LEVEL`` / ``_SIM_SECTION``。
-    """
-    scope, anchor = place
+
+def _fix_for(label: str, identity: _Identity, key: str, place: _Place) -> _Fix:
+    """清单里的一项：已有 ``system`` 键（值为空）就改值，没有才加一行，免得写出重复的键。"""
     if identity.field_present:
-        return f"把{scope}的 \"system\" 改成 \"{key}\""
-    return f"在{anchor} 后面加一行 \"system\": \"{key}\",（行末带逗号）"
+        return _Fix(label, f"把{place.in_list}的 \"system\" 改成 \"{key}\"")
+    return _Fix(label, f"在{place.anchor} 后面加一行", adds_line=True)
+
+
+def _render_fixes(fixes: Sequence[_Fix], key: str) -> str:
+    """每个文件一行。要加的那一行单独放在最后、前后不跟别的字，照抄整行（连同逗号）就是合法的 JSON。"""
+    text = "\n".join(f"- {fix.label}：{fix.action}" for fix in fixes)
+    if any(fix.adds_line for fix in fixes):
+        text += f'\n\n{_ADD_LINE_HEADER}\n    "system": "{key}",'
+    return text
+
+
+def _inferred_as_other(identity: _Identity, key: str) -> bool:
+    return identity.inferred and identity.system != key
+
+
+def _inferred_identity_fixes(
+    system: SystemInfo,
+    registry: Mapping[str, SystemInfo],
+    root: Path,
+    rel: Callable[[Path], str],
+    *,
+    include_last_duplicate: bool,
+) -> tuple[list[_Fix], list[_Fix]]:
+    """身份按红光推断、与本系统不符而拒绝时，列出要一起写明身份的文件：（配置这边，lastConfiguration 这边）。
+
+    红光下拉切过再保存，配置和 lastConfiguration 往往一起被推断成另一套系统；只改被拒绝的那一份，下次启动
+    又会因为下一份被拒绝。所以把下次启动会用到、同样“按红光推断成别的系统”的文件都列出来，照清单改完，下一次
+    启动不会再因为按红光推断的身份被拒绝。不列的三种，由之后的启动读到它时在那一步处理：写明了别的系统的文件（是不是
+    本机的要用户判断）、读不了的文件、新旧位置内容不同时的新位置那份（lastConfiguration 新旧两份都不列）。新旧
+    两份不同，之后的启动会请用户选定用哪一份；选的若是没改过、同样被推断错的那份，会再被拒一次、再照清单改。
+
+    与上一项内容相同的那份（新旧位置各一份）同样修改；它只是开头多了 BOM 时也照样列出，并提醒另存为时去掉 BOM。
+    ``include_last_duplicate``：旧位置还有一份与新位置相同的 lastConfiguration.json 时，也把它列进来（同样
+    修改，启动时改名备查）。第 3 步不列：那里在几种做法之前，先请用户把它删除或改名。
+    """
+    key = system.key
+    legacy_config = Path(root, *LEGACY_CONFIG_RELPATH.parts)
+    legacy_last = Path(root, *LEGACY_LAST_CONFIGURATION_RELPATH.parts)
+    config_path = system.config_path_in(root)
+    last_configuration = system.last_configuration_path_in(root)
+
+    config_fixes: list[_Fix] = []
+    if legacy_config.exists():
+        # 旧位置的配置启动时迁到新位置，或在与新位置相同时改名备查；新位置那份与它不同时不列（见上）。
+        identity = _peek_identity(_config_identity, legacy_config)
+        if identity is not None and _inferred_as_other(identity, key):
+            first = _fix_for(rel(legacy_config), identity, key, _TOP_LEVEL)
+            config_fixes.append(first)
+            if config_path.exists() and _same_content_quietly(legacy_config, config_path):
+                config_fixes.append(_twin_fix(rel(config_path), config_path, _config_identity, first))
+    elif config_path.exists():
+        identity = _peek_identity(_config_identity, config_path)
+        if identity is not None and _inferred_as_other(identity, key):
+            config_fixes.append(_fix_for(rel(config_path), identity, key, _TOP_LEVEL))
+    else:
+        # 本系统还没有配置：第 4 步按登记顺序接管另一套系统路径上第一份属于本系统的配置。已经有这样一份就不用改；
+        # 否则列出第一份按红光推断成别的系统的（两套系统时最多一份）。微流控入口只在受跟踪的微流控配置被删除后
+        # 才走到这里，列出 FLM 路径上的配置也与第 4 步一致。
+        candidates: list[tuple[Path, _Identity | None]] = []
+        for other in registry.values():
+            other_path = other.config_path_in(root)
+            if other.key != key and other_path != config_path and other_path.exists():
+                candidates.append((other_path, _peek_identity(_config_identity, other_path)))
+        if not any(identity is not None and identity.system == key for _, identity in candidates):
+            for other_path, identity in candidates:
+                if identity is not None and _inferred_as_other(identity, key):
+                    label = f"{rel(other_path)}（{system.display_name} 第一次启动时从这里接管）"
+                    config_fixes.append(_fix_for(label, identity, key, _TOP_LEVEL))
+                    break
+
+    last_fixes: list[_Fix] = []
+    twin: Path | None = None  # 旧位置与新位置内容相同的那份 lastConfiguration.json
+    if last_configuration.exists():
+        effective = last_configuration
+        if legacy_last.exists():
+            if not _same_content_quietly(legacy_last, last_configuration):
+                return config_fixes, last_fixes  # 新旧两份不同：之后的启动会请用户选定用哪一份。
+            twin = legacy_last
+    elif legacy_last.exists():
+        effective = legacy_last  # 启动时迁到新位置。
+    else:
+        return config_fixes, last_fixes
+    identity = _peek_identity(_last_configuration_identity, effective)
+    if identity is not None and _inferred_as_other(identity, key):
+        first = _fix_for(rel(effective), identity, key, _SIM_SECTION)
+        last_fixes.append(first)
+        if include_last_duplicate and twin is not None:
+            last_fixes.append(_twin_fix(rel(twin), twin, _last_configuration_identity, first))
+    return config_fixes, last_fixes
+
+
+def _twin_fix(label: str, path: Path, read: Callable[[Path, str], _Identity | None], first: _Fix) -> _Fix:
+    """与上一项内容相同的那份：同样修改。
+
+    上一项读得了，这份内容又与它相同（逐字节相同，或去掉开头的 BOM 后 JSON 相同、值的类型也一致，见
+    ``_same_content``），却读不了，只可能是开头多了 BOM：一并提醒去掉，免得改完下次启动又因为 BOM 被拒绝。
+    记事本直接保存会沿用原来的编码，所以要“另存为”。
+    """
+    action = _SAME_EDIT
+    if _peek_identity(read, path) is None:
+        action += "；这份开头带 BOM，要用“另存为”保存，编码选“UTF-8”（不要选“带有 BOM 的 UTF-8”）"
+    return _Fix(f"{label}（与上一份内容相同）", action, first.adds_line)
+
+
+def _peek_identity(read: Callable[[Path, str], _Identity | None], path: Path) -> _Identity | None:
+    """为列清单先看一眼文件的身份；读不了、或 lastConfiguration 没有 SIM 段时返回 None。
+
+    读不了的一般不列（与上一项内容相同、只多 BOM 的副本例外，见 ``_twin_fix``），之后的启动读到它时在那一步
+    拒绝并说明。
+    """
+    try:
+        return read(path, str(path))
+    except _Refusal:
+        return None
+
+
+def _same_content_quietly(first: Path, second: Path) -> bool:
+    """同 ``_same_content``，读不了时当作不同（只用于列清单）。"""
+    try:
+        return _same_content(first, second)
+    except _Refusal:
+        return False
+
+
+def _last_configuration_owner(system: SystemInfo, registry: Mapping[str, SystemInfo]) -> SystemInfo | None:
+    """本系统主界面用的 lastConfiguration.json 放在哪套系统的目录下（FLM 暂时借用微流控的）。"""
+    for info in registry.values():
+        if PurePosixPath("systems", info.key) in system.last_configuration_relpath.parents:
+            return info
+    return None
 
 
 def _use_other_entry_hint(identity: _Identity, registry: Mapping[str, SystemInfo], system: SystemInfo) -> str:
     info = registry.get(identity.system)
     if info is None or info.key == system.key:
         return ""
-    return f"如果这台机器是 {info.display_name}，请改用 {info.start_script} 启动。"
+    return f"如果这台机器是 {info.display_name}，请改用 {info.start_script} 启动。\n"
 
 
 def _conflict_message(old: str, new: str, what: str) -> str:

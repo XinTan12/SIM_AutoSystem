@@ -7,6 +7,7 @@
         - 通过：先整理文件、再把默认配置路径设成本系统配置、有提示才弹一次，
           最后创建主窗口并在标题末尾加系统名；
         - 文件整理出错：按拒绝处理。
+    ``MessageBoxStartupUiTests`` 另测真实弹窗类：正文按纯文本显示、能用鼠标选中，确认框默认和 Esc 都是“否”。
 
 协作关系：
     上游：``unittest``、``tempfile``；需要一个已存在的 ``QApplication``（offscreen）。
@@ -15,6 +16,8 @@
 维护要点：
     - 先创建 ``QApplication``，避免启动流程在测试进程里设置 High-DPI 属性、影响其它 UI 测试。
     - 每个测试结束都复位进程级默认配置路径。
+    - 测真实弹窗时必须把 ``QMessageBox.exec_`` 换成假的：Windows 上 offscreen 平台一显示 ``QMessageBox``
+      进程就会崩溃。
 """
 
 from __future__ import annotations
@@ -28,7 +31,8 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtWidgets import QApplication  # noqa: E402
+from PyQt5.QtCore import Qt  # noqa: E402
+from PyQt5.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from sim_control.config_store import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
@@ -230,6 +234,55 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("locked", ui.calls[0][1])
         self.assertEqual(self.windows, [])
         self.assertEqual(default_config_path(), DEFAULT_CONFIG_PATH)
+
+
+class MessageBoxStartupUiTests(unittest.TestCase):
+    """真实弹窗：正文按纯文本显示、能用鼠标选中复制；确认框默认“否”。
+
+    ``exec_`` 换成假的，不弹出模态框：Windows 上 offscreen 平台一显示 ``QMessageBox`` 进程就会崩溃。
+    """
+
+    MESSAGE = '要加的这一行（照抄整行，末尾的逗号也要）：\n    "system": "flm",\n<不是 HTML>'
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def show_with(self, answer: int, call) -> tuple[QMessageBox, object]:
+        shown: list[QMessageBox] = []
+
+        def fake_exec(box: QMessageBox) -> int:
+            shown.append(box)
+            return answer
+
+        with mock.patch.object(QMessageBox, "exec_", fake_exec):
+            result = call(launcher.MessageBoxStartupUi())
+        self.assertEqual(len(shown), 1)
+        return shown[0], result
+
+    def assert_plain_selectable(self, box: QMessageBox, icon: QMessageBox.Icon) -> None:
+        self.assertEqual(box.icon(), icon)
+        self.assertEqual(box.text(), self.MESSAGE)
+        self.assertEqual(box.textFormat(), Qt.PlainText)
+        self.assertTrue(int(box.textInteractionFlags()) & int(Qt.TextSelectableByMouse))
+
+    def test_refusal_text_can_be_selected_and_copied(self):
+        box, _ = self.show_with(QMessageBox.Ok, lambda ui: ui.refuse("标题", self.MESSAGE))
+        self.assert_plain_selectable(box, QMessageBox.Critical)
+
+    def test_notice_text_can_be_selected_and_copied(self):
+        box, _ = self.show_with(QMessageBox.Ok, lambda ui: ui.inform("标题", self.MESSAGE))
+        self.assert_plain_selectable(box, QMessageBox.Information)
+
+    def test_confirmation_defaults_to_no_and_maps_the_answer(self):
+        box, answer = self.show_with(QMessageBox.No, lambda ui: ui.confirm("标题", self.MESSAGE))
+        self.assert_plain_selectable(box, QMessageBox.Question)
+        self.assertIs(box.defaultButton(), box.button(QMessageBox.No))
+        self.assertIs(box.escapeButton(), box.button(QMessageBox.No))
+        self.assertFalse(answer)
+
+        _, answer = self.show_with(QMessageBox.Yes, lambda ui: ui.confirm("标题", self.MESSAGE))
+        self.assertTrue(answer)
 
 
 if __name__ == "__main__":
