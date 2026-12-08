@@ -107,6 +107,43 @@ _TIMING_DEFINITIONS = {
 
 _TRAJECTORY_PHASES = frozenset(("pre_move", "command_pending", "post_return_guard", "post_return", "observation"))
 
+# Windows 上，文件刚写完、刚改名后常被后台程序（杀毒软件、资源管理器、索引或同步软件等）
+# 短暂打开，哪怕只是读属性的句柄，这时用 os.replace 覆盖 run.json 也会报 PermissionError：
+# 目标被打开是 WinError 5，源被打开是 WinError 32。2026-12 在开发机上实测（Defender 实时
+# 防护开着，没能抓到是哪个程序）：占用 0.35–18 ms，约 0.1%–0.4% 的替换会碰上，都是 5。
+# 只对这两种错误做有限次退避重试（最多试 11 次、合计约 1 s，只在写线程里等）；仍失败或其他
+# 错误照旧抛出，由写线程记为保存失败。代价是 Windows 上文件只读或没有写权限（也是 WinError 5）
+# 要多等约 1 s 才报失败。非 Windows 平台的异常没有 winerror，不重试。
+_TRANSIENT_REPLACE_WINERRORS = frozenset((5, 32))
+_REPLACE_RETRY_DELAYS_S = (0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.3)
+
+
+def _replace_with_retry(source: Path, target: Path) -> None:
+    """os.replace，容忍 Windows 上短暂的文件占用；只在写线程调用。"""
+    for delay_s in (*_REPLACE_RETRY_DELAYS_S, None):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in _TRANSIENT_REPLACE_WINERRORS:
+                raise
+            if delay_s is None:
+                # 重试用完仍失败：报错里注明重试过，真机排查时能和一次就失败区分开。WinError 32 是被占用；
+                # WinError 5 可能仍被占用，也可能是文件只读或没有写权限，不能一概说成被占用。
+                if exc.winerror == 32:
+                    reason = "仍被别的程序占用"
+                else:
+                    reason = "仍被拒绝访问：可能仍被别的程序占用，也可能是文件只读或没有写权限"
+                raise PermissionError(
+                    exc.errno,
+                    f"{exc.strerror}（已重试 {len(_REPLACE_RETRY_DELAYS_S)} 次、"
+                    f"等了约 {sum(_REPLACE_RETRY_DELAYS_S):.1f} s，{reason}）",
+                    exc.filename,
+                    exc.winerror,
+                    exc.filename2,
+                ) from exc
+        time.sleep(delay_s)
+
 
 def _snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
@@ -557,7 +594,7 @@ class ZStabilityTestWriter:
             json.dump(payload, stream, ensure_ascii=False, allow_nan=False, indent=2)
             stream.write("\n")
             stream.flush()
-        os.replace(temporary_path, final_path)
+        _replace_with_retry(temporary_path, final_path)
         self._add_file("run.json")
 
     def _initialize(self) -> None:
