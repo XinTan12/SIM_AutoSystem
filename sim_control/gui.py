@@ -5,8 +5,8 @@
       槽位、激光选择、采集控制、Pipeline 状态显示与滚动日志，供
       ``python -m sim_control.sim_acquisition_app`` 入口单独调试 SIM 采集链路。
     - 模块级 helper：DAQ 线位下拉读写（``read_daq_config_from_line_combos`` /
-      ``populate_daq_line_combos``）、Recon 控件读写（``read/write_reconstruction_config_*``）、
-      ``clone_app_config`` 等，供 ``SimControlWindow`` 与 ``control_wangbo`` 主界面复用。
+      ``populate_daq_line_combos``），供 ``SimControlWindow`` 与 ``control_wangbo`` 主界面复用；
+      ``clone_app_config`` 深拷贝 ``AppConfig``（原为已删除的 ``SimSettingsDialog`` 而设，目前仓库里没有调用方）。
 
 历史：
     SIM 设置弹窗 ``SimSettingsDialog`` 的 DAQ / Recon 两页已于 2026-06-26 迁入
@@ -357,8 +357,9 @@ def clone_app_config(config: AppConfig) -> AppConfig:
     """通过 dict 中转的方式深拷贝 ``AppConfig``。
 
     用途：
-        ``SimSettingsDialog`` 编辑配置时拿到的是外部对象的"独立副本"，避免用户
-        点击 ``Cancel`` 时已修改的字段污染调用方持有的 AppConfig。
+        调用方拿到与原对象互不影响的"独立副本"，修改副本不会污染调用方持有的
+        AppConfig。原为已删除的 ``SimSettingsDialog`` 编辑配置、点 ``Cancel``
+        丢弃修改而设。
     """
     # 借助现成的 dict 转换路径完成深拷贝；同时跑一次迁移链以确保 schema 一致。
     return app_config_from_dict(app_config_to_dict(config))

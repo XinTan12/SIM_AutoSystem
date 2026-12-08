@@ -61,8 +61,7 @@ Install `NI-DAQmx` on Windows so the Python `nidaqmx` package can talk to the
 
 If your local SDK packages live somewhere else, set these fields in the
 system's config file (`systems/microfluidics/config/sim_control_config.json`
-for SIM-Microfluidics, `systems/flm/config/sim_control_config.json` for SIM-FLM)
-or through the GUI settings dialog:
+for SIM-Microfluidics, `systems/flm/config/sim_control_config.json` for SIM-FLM):
 
 - `backend.fusion_bt_sdk_path`
 - `backend.slm_sdk_path`

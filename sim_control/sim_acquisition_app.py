@@ -5,7 +5,7 @@
     情况下调试 SIM 采集链路：相机配置、
     SLM Running Order、NI USB-6423 波形输出、9 帧采集与预览等。
     它与各系统入口 ``systems/<系统>/app.py``（``start_mf.cmd`` / ``start_flm.cmd``）的核心差异是：
-    后者启动集成主界面，本入口只启动 SIM 设置窗口。
+    后者启动集成主界面，本入口只启动独立 SIM 采集窗口 ``SimControlWindow``。
 
 协作关系：
     上游：``python -m sim_control.sim_acquisition_app --config <path>`` 命令行。

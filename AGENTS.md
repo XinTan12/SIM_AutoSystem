@@ -46,7 +46,7 @@
 .\.venv\Scripts\python.exe -m unittest discover -s tests -q
 
 # 从 .ui 重新生成 Python UI 代码
-.\.venv\Scripts\pyuic5.exe sim_control\sim_settings_dialog.ui -o sim_control\ui_sim_settings_dialog.py
+.\.venv\Scripts\pyuic5.exe sim_control\sim_live_view.ui -o sim_control\ui_sim_live_view.py
 ```
 
 ## Git 工作流
@@ -155,10 +155,10 @@ waveform.py                NI USB-6423 DAQ 波形生成与打包
 controller.py              采集控制器（QThread worker 模式）
 preview.py                 live 预览（线程安全最新帧快照 + QTimer 主线程轮询）
 pipeline.py                占位重建/特征/决策 pipeline
-gui.py                     SimControlWindow + SimSettingsDialog
+gui.py                     SimControlWindow（独立 SIM 采集 GUI）+ 主界面复用的 DAQ 线位下拉 helper
 summary.py                 SIM 设置摘要文本生成
 sim_camera_presets.py      相机 ROI 预设与对齐工具
-ui_sim_settings_dialog.py  pyuic5 生成代码，勿手动修改
+ui_sim_live_view.py        pyuic5 从 sim_live_view.ui 生成，供 live_view.py 的 SimLiveViewWindow 使用；勿手动修改
 ```
 
 ## 关键约束
@@ -175,9 +175,9 @@ ui_sim_settings_dialog.py  pyuic5 生成代码，勿手动修改
 - NI USB-6423 规范接线固定为：`slm_enable=0, slm_trigger=1, slm_finish=2, camera_trigger=8, laser_405=9, laser_488=10, laser_561=11, laser_red=12`。第四路红光 DAQ 角色键为中性 `laser_red_line`（物理 line 12，与波长数字解耦）。
 - 第四路红光波长**按机器可配置**（638 或 647）：两台 SIM 系统前三档相同、红光不同，由 `AppConfig.red_laser_nm`（638/647，默认 638）表达这台机器的红光波长（schema v24 之前也兼作机器身份），主界面 `cmb_main_red_laser` 下拉运行时切换并联动刷新采集/recon 波长选项。`SUPPORTED_LASERS=(405,488,561,638)` 仅为默认四档常量（显式字面量，勿由 `LASER_ROLE_MAP.keys()` 派生）；按机器红光取四档用 `models.supported_lasers_for(red_laser_nm)`。638 与 647 在 `LASER_ROLE_MAP` 都映射到 `laser_red_line`（同一条物理红光线、line 12）。旧 `640` 错误命名仍归一到 638；旧 `647` 配置经 schema v13 迁移**保留为 647**（不再压成 638）。重建按机器红光分别用 `otf_638_path`/`otf_647_path` 与对应 `.mat`，NA/pixel/theta 跨机共用。schema v24 起，“是哪套系统”由顶层 `system` 字段表达，`red_laser_nm` 只决定红光波长；旧配置缺 `system` 时按红光推断（见上方系统身份与红光分工）。
 - SIM live 预览采用 `latest-frame-wins`：采集线程持续更新最新帧快照，GUI 端轮询显示最新帧，允许丢弃中间帧以避免旧帧积压。
-- `ui_sim_settings_dialog.py` 由 `pyuic5` 从 `.ui` 生成；修改 UI 时编辑 `.ui` 后重新生成，不直接手改生成文件。
+- SIM Live 观察窗口（`sim_control/live_view.py` 的 `SimLiveViewWindow`）的界面代码 `ui_sim_live_view.py` 由 `pyuic5` 从 `sim_live_view.ui` 生成；修改 UI 时编辑 `.ui` 后重新生成，不直接手改生成文件。
 - 主 GUI（`systems/microfluidics/control_wangbo/` 主界面 `CellSorting`）的界面控件一律先在 `CellSorting_ui.ui` 静态定义、再用 `pyuic5` 重生成 `CellSorting_ui.py`（生成文件不手改）；`systems/microfluidics/control_wangbo/main.py` 只对静态控件做**运行时接线**——信号连接、配置双向同步（含 `blockSignals` 防回环）、带 `itemData` 的下拉项填充、`view()` popup 宽度等无法静态表达的属性、以及 `.ui`/pyuic5 不支持的布局参数（如 `setColumnStretch`：pyuic5 5.15.11 会把 `.ui` 的 `<string>` 形式误生成非法 `setColumnStretch(_translate(...))`，须从 `.ui` 删该 property 改运行时补）。**不再运行期编程创建主 GUI 界面控件**（取代以往多处“纯运行期、不改 `.ui`”做法，2026-06-25 决策）。统一流程：改 `.ui` → `pyuic5` 绝对路径重生成 + before/after 副本 diff 核对零漂移 → `main.py` 接线 → 更新测试。
-- `SimSettingsDialog` 不拥有 SLM 生命周期；集成主界面与 SIM controller 必须共享同一个 `slm_adapter`，避免 R11 WinUSB 设备被重复打开。
+- 集成主界面 DAQ 模块的诊断测试（`sim_control/daq_testing.py` 的 `DaqTestRunner`）不拥有 SLM 生命周期，只用主界面注入的 controller `slm_adapter`；集成主界面与 SIM controller 必须共享同一个 `slm_adapter`，避免 R11 WinUSB 设备被重复打开。
 - 正式 SIM 采集要求 SLM 已连接并选择匹配 Running Order；未连接时应阻止采集，不回退到空 `pattern_files`。
 - 后续 SIM9 采集以 NI USB-6423 波形输出为唯一 DAQ 控制路径；不要恢复 `daq_backend`、`pxie7857r`、`rio_lines`、`nifpga`、`NIRioDaqAdapter`、NI-RIO bitfile preflight 或 PXIe-7857R LabVIEW rebuild 入口。
 

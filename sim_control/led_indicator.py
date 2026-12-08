@@ -1,14 +1,14 @@
 """SIM 硬件状态指示灯控件（PyQt5 自绘圆点）。
 
 作用：
-    本文件提供一个非常小的 PyQt5 ``QWidget`` 控件，用于在 SIM 设置弹窗
-    和集成主界面以圆点形式展示相机、SLM、DAQ 等硬件的连接/就绪/错误状态。
+    本文件提供一个非常小的 PyQt5 ``QWidget`` 控件，用于在独立 SIM 采集 GUI
+    （``SimControlWindow``）中以圆点形式展示相机、SLM、DAQ 等硬件的连接/就绪/错误状态。
     控件本身不知道是哪种硬件，只接受一个状态字符串（gray/yellow/green/red），
     再在 ``paintEvent`` 里映射到颜色。这种解耦让 GUI 层不必关心绘制细节。
 
 协作关系：
-    上游：``sim_control/gui.py``（``SimSettingsDialog`` 与 ``SimControlWindow``）、
-          ``control_wangbo/main.py``（集成主界面共享版本一致）。
+    上游：``sim_control/gui.py`` 的 ``SimControlWindow``（硬件状态行）。集成主界面
+          ``control_wangbo/main.py`` 目前不引用本控件。
     下游：仅依赖 PyQt5 标准组件，无项目内部依赖。
 
 关键概念：

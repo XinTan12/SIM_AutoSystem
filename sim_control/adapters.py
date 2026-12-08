@@ -1227,7 +1227,8 @@ class NIDaqAdapter:
         - 播放 ``WaveformPlan.packed_port_values`` 到 port0（``CHAN_FOR_ALL_LINES``）。
         - ``set_all_low``：把整个 port0 写 0，确保停止后所有 SIM TTL 归位低。
         - ``set_line``：单线静态置高/低（整端口写），供诊断路径使用。
-        - ``pulse_line``：单线短脉冲（复用 ``set_line``），用于 DAQ 设置弹窗诊断按钮。
+        - ``pulse_line``：单线短脉冲（复用 ``set_line``），用于主界面 DAQ 模块的
+          诊断按钮（经 ``daq_testing.DaqTestRunner``）。
 
     维护要点：
         - 环境中没有 ``nidaqmx`` 时 ``self._available=False``，所有方法都立即抛 ``HardwareError``。
@@ -1419,7 +1420,8 @@ class FusionBtCameraAdapter:
 
     协作：
         被 ``SimAcquisitionController`` / ``SimPreviewController`` 共享持有；
-        ``SimSettingsDialog`` 也必须复用主窗口持有的实例，避免重复打开 DCAM。
+        主界面 DAQ 模块的诊断测试（``daq_testing.DaqTestRunner``）也必须复用
+        controller 持有的这个实例，避免重复打开 DCAM。
     """
     def __init__(self, sdk_path: str = ""):
         # 1) ``sdk_path`` 来自 ``BackendConfig.fusion_bt_sdk_path``，可为空字符串。
@@ -2381,7 +2383,8 @@ class KopinSlmAdapter:
         - 保留 ``program_patterns`` 手动烧录 9 帧位平面的兼容入口（当前正式流程不用）。
 
     维护要点：
-        - SLM 生命周期由 controller 统一持有；``SimSettingsDialog`` 不应另起一份。
+        - SLM 生命周期由 controller 统一持有；主界面 DAQ 模块的诊断测试
+          （``daq_testing.DaqTestRunner``）用注入的同一实例，不应另起一份。
         - ``activate_prepared_patterns`` 是采集前的必要步骤，否则 SLM 不会真正循环 RO。
     """
     def __init__(self, sdk_path: str = ""):

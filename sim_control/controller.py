@@ -29,9 +29,9 @@
       引用都来自 controller 实例（避免 SLM/相机重复打开）。
     - ``stop_event`` 在 worker 完成/失败/取消三种路径里都要清理；本文件通过
       ``_clear_stop_event_for_*`` 集中处理。
-    - GUI 不可直接持有 ``SimSettingsDialog`` 之外的 SLM/相机生命周期，必须共
-      享本 controller 的 ``camera_adapter`` / ``slm_adapter``（决策日志
-      2026-04-26 的硬约束）。
+    - GUI 侧（集成主界面及其 DAQ 诊断测试 ``daq_testing.DaqTestRunner`` 等）不可
+      自己持有 SLM/相机生命周期，必须共享本 controller 的 ``camera_adapter`` /
+      ``slm_adapter``（决策日志 2026-04-26 的硬约束）。
 """
 
 from __future__ import annotations
@@ -1216,8 +1216,8 @@ class SimAcquisitionController(QObject):
 
     职责：
         - 创建并管理一对 ``QThread`` + ``SimAcquisitionWorker``。
-        - 持有三个 adapter（相机/SLM/DAQ），让 SimSettingsDialog 与集成主界面
-          共享同一份硬件连接。
+        - 持有相机/SLM/DAQ/位移台四个 adapter，让集成主界面的 SLM 连接、live 预览和
+          DAQ 诊断测试（``daq_testing.DaqTestRunner``）共享同一份硬件连接。
         - 维护 ``stop_event`` 字典，把 ``stop()`` 转发到所有活跃 task。
         - 把 worker 的状态/结果/失败/取消信号转发到 GUI。
         - 提供 prepare-only 与正式采集两套入口。
@@ -1263,7 +1263,7 @@ class SimAcquisitionController(QObject):
         self.repertoire_profile: SlmRepertoireProfile | None = None
         # 3) 单实例波形 builder，避免每次采集都重建。
         self.waveform_builder = NIDaqWaveformBuilder()
-        # 4) 创建 3 个 adapter（真实 or 仿真，由 backend.simulation_mode 决定）。
+        # 4) 创建相机/SLM/DAQ/位移台 4 个 adapter（真实 or 仿真，由 backend.simulation_mode 决定）。
         (
             self.camera_adapter,
             self.slm_adapter,
