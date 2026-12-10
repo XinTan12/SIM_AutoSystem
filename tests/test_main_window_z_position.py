@@ -2,27 +2,18 @@
 
 from __future__ import annotations
 
-import importlib
-import sys
 import threading
 import time
 import types
-from pathlib import Path
 from unittest import mock
 
 import pytest
 from PyQt5 import QtCore, QtWidgets
 from PyQt5.QtTest import QTest
 
+from sim_control.main_window import SimMainWindow
 from sim_control.models import AppConfig
-
-
-CONTROL_ROOT = Path(__file__).resolve().parents[2] / "systems" / "microfluidics" / "control_wangbo"
-if str(CONTROL_ROOT) not in sys.path:
-    sys.path.insert(0, str(CONTROL_ROOT))
-for module in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):
-    sys.modules.setdefault(module, types.ModuleType(module))
-legacy_main = importlib.import_module("control_wangbo.main")
+from tests.sim_main_window_support import patch_window_global
 
 
 def wait_until(app, predicate, timeout_s=3.0):
@@ -102,12 +93,18 @@ class FakeController:
 
 
 class Host(QtWidgets.QWidget):
-    """用真实标签和计时器执行 MainWindow 方法，隔离其它硬件。"""
+    """用真实标签和计时器执行 SimMainWindow 方法，隔离其它硬件。"""
 
-    poll_sim_stage_position = legacy_main.MainWindow.poll_sim_stage_position
+    poll_sim_stage_position = SimMainWindow.poll_sim_stage_position
+    # closeEvent 会调用的系统钩子和参数文件入口：挂上 SimMainWindow 的默认实现（什么都不做）。
+    _close_system_begin = SimMainWindow._close_system_begin
+    _system_busy_threads = SimMainWindow._system_busy_threads
+    _close_system_workers = SimMainWindow._close_system_workers
+    _close_system_final = SimMainWindow._close_system_final
+    save_current_settings_to_default = SimMainWindow.save_current_settings_to_default
 
     def start_sim_stage_position_polling(self):
-        legacy_main.MainWindow.start_sim_stage_position_polling(self)
+        SimMainWindow.start_sim_stage_position_polling(self)
 
     def __init__(self, stage):
         super().__init__()
@@ -138,12 +135,9 @@ class Host(QtWidgets.QWidget):
         self.set_sim_camera_controls_enabled = mock.Mock()
         self.update_sim_camera_action_buttons = mock.Mock()
         self.persist_sim_app_config_from_ui = mock.Mock()
-        self.save_current_settings_to_default = mock.Mock()
         self.stop_immediate_live_mode = mock.Mock()
         self.shutdown_sim_raw_stack_save_worker = mock.Mock()
         self.shutdown_sim_reconstruction_worker = mock.Mock()
-        self.MCUTriggerThread = None
-        self.FastCameraThread = None
         self.sim_preview_controller = None
 
 
@@ -301,8 +295,8 @@ def test_disconnect_camera_keeps_reading_shared_stage(app, make_host):
     host = make_host(stage)
     host.start_sim_stage_position_polling()
     wait_until(app, lambda: host._sim_stage_position_thread is None)
-    with mock.patch.object(legacy_main.MainWindow, "refresh_sim_camera_bit_depth_choices"):
-        legacy_main.MainWindow.btn_sCMOS_connection_function(host)
+    with mock.patch.object(SimMainWindow, "refresh_sim_camera_bit_depth_choices"):
+        SimMainWindow.btn_sCMOS_connection_function(host)
 
     assert not host.sim_camera_connected
     assert host._sim_stage_position_enabled
@@ -342,7 +336,7 @@ def test_backend_rebuild_waits_for_read_and_retries_action_with_new_controller(a
     old_controller.shutdown.side_effect = lambda: completed_at_shutdown.append(old_stage.read_completed.is_set())
     host.sim_app_config = AppConfig()
     host.sim_runtime_backend_signature = ("old backend", "old SDK", True)
-    host.ensure_sim_runtime = lambda: legacy_main.MainWindow.ensure_sim_runtime(host)
+    host.ensure_sim_runtime = lambda: SimMainWindow.ensure_sim_runtime(host)
     host.connect_sim_reconstruction_worker_to_controller = mock.Mock()
     for method in (
         "slot_handle_sim_acquisition_status", "slot_handle_sim_z_scan_progress",
@@ -367,12 +361,12 @@ def test_backend_rebuild_waits_for_read_and_retries_action_with_new_controller(a
     retry_action = lambda: resumed_controllers.append(host.sim_acquisition_controller)
 
     with (
-        mock.patch.object(legacy_main, "SimAcquisitionController", return_value=new_controller) as create,
-        mock.patch.object(legacy_main, "SimPreviewController", return_value=new_preview),
+        patch_window_global("SimAcquisitionController", return_value=new_controller) as create,
+        patch_window_global("SimPreviewController", return_value=new_preview),
     ):
         host.start_sim_stage_position_polling()
         wait_until(app, old_stage.read_entered.is_set)
-        assert legacy_main.MainWindow._sim_runtime_ready(host, retry_action) is False
+        assert SimMainWindow._sim_runtime_ready(host, retry_action) is False
         assert host._sim_runtime_rebuild_pending
         assert not host.sim_stage_position_timer.isActive()
         old_controller.shutdown.assert_not_called()
@@ -397,8 +391,8 @@ def test_close_waits_for_slow_read_before_shutdown_and_discards_late_result(app,
     host.start_sim_stage_position_polling()
     wait_until(app, stage.read_entered.is_set)
     event = mock.Mock()
-    with mock.patch.object(legacy_main.QTimer, "singleShot"), mock.patch.object(legacy_main.time, "sleep"):
-        legacy_main.MainWindow.closeEvent(host, event)
+    with mock.patch.object(QtCore.QTimer, "singleShot"), mock.patch.object(time, "sleep"):
+        SimMainWindow.closeEvent(host, event)
         event.ignore.assert_called_once()
         event.accept.assert_not_called()
         assert host._sim_stage_position_closing
@@ -409,7 +403,7 @@ def test_close_waits_for_slow_read_before_shutdown_and_discards_late_result(app,
         stage.allow_read.set()
         wait_until(app, lambda: host._sim_stage_position_thread is None)
         assert host.ui.lbl_z_position_value.text() == "-- um"
-        legacy_main.MainWindow.closeEvent(host, event)
+        SimMainWindow.closeEvent(host, event)
 
     host.sim_acquisition_controller.shutdown.assert_called_once()
     event.accept.assert_called_once()

@@ -47,6 +47,9 @@
 
 # 从 .ui 重新生成 Python UI 代码
 .\.venv\Scripts\pyuic5.exe sim_control\sim_live_view.ui -o sim_control\ui_sim_live_view.py
+# 集成主界面的两份表单（用绝对路径生成，与现有生成文件头注释的写法一致）
+.\.venv\Scripts\pyuic5.exe "$PWD\sim_control\sim_main_panel.ui" -o sim_control\ui_sim_main_panel.py
+.\.venv\Scripts\pyuic5.exe "$PWD\systems\microfluidics\control_wangbo\CellSorting_ui.ui" -o systems\microfluidics\control_wangbo\CellSorting_ui.py
 ```
 
 ## Git 工作流
@@ -133,9 +136,9 @@
 
 ## 目录边界
 
-- `sim_control/`：SIM 侧主开发区、两套系统共用的核心，包含 GUI、采集控制、波形生成、预览、适配器、配置读写、数据模型和占位 pipeline。`reconstruction/`、`patterns/`、`z-scan/`、`tools/` 与 `config/repzpro_*.ini` 也是两套共用。
+- `sim_control/`：SIM 侧主开发区、两套系统共用的核心，包含 GUI、采集控制、波形生成、预览、适配器、配置读写、数据模型和占位 pipeline；其中 `sim_control/main_window/` 是两套共用的 SIM 主界面 `SimMainWindow`（SIM 面板表单是 `sim_control/sim_main_panel.ui`）。`reconstruction/`、`patterns/`、`z-scan/`、`tools/` 与 `config/repzpro_*.ini` 也是两套共用。
 - `systems/`：按系统划分的入口与专用代码。顶层三个文件两套共用：`systems/__init__.py` 是系统登记表（每套系统的 key、显示名、配置路径及是否受 git 跟踪、启动脚本、红光波长），`systems/startup.py` 是启动前检查（纯函数、不依赖 Qt），`systems/launcher.py` 是 Qt 启动流程；只属于某套系统的放 `systems/<key>/`。
-- `systems/microfluidics/`：SIM-Microfluidics 专用。`app.py` 是微流控入口；`config/` 放微流控配置 `sim_control_config.json`（承载设备、时序、后端、SDK 路径和 DAQ 线位配置，受 git 跟踪）及 production 示例；`control_wangbo/` 是队友历史微流控控制代码与集成主界面（FLM 暂时也用它），默认只读，除非用户明确要求，否则不要修改。
+- `systems/microfluidics/`：SIM-Microfluidics 专用。`app.py` 是微流控入口；`config/` 放微流控配置 `sim_control_config.json`（承载设备、时序、后端、SDK 路径和 DAQ 线位配置，受 git 跟踪）及 production 示例；`control_wangbo/` 是队友历史微流控控制代码与微流控集成主界面（`main.py` 的 `MainWindow` 继承 `SimMainWindow`，再加上微流控那一列；FLM 暂时也用它），默认只读，除非用户明确要求，否则不要修改。
 - `systems/flm/`：SIM-FLM 专用。`app.py` 是 FLM 入口，暂时沿用微流控的主界面；`config/` 放本机生成、不入库的 FLM 配置；FLM 专用代码以后放这里。
 - `sim_control/sim_acquisition_app.py`：独立 SIM 采集 GUI 启动入口，用于单独调试 SIM 采集链路；`--config` 必填。
 - `start_mf.cmd` / `start_flm.cmd`：两套系统的 Windows 启动脚本；根目录 `start.cmd` 只是提示桩。
@@ -159,6 +162,9 @@ gui.py                     SimControlWindow（独立 SIM 采集 GUI）+ 主界�
 summary.py                 SIM 设置摘要文本生成
 sim_camera_presets.py      相机 ROI 预设与对齐工具
 ui_sim_live_view.py        pyuic5 从 sim_live_view.ui 生成，供 live_view.py 的 SimLiveViewWindow 使用；勿手动修改
+main_window/               SimMainWindow：两套共用的 SIM 主界面（window.py 组装各功能混入类、定义系统钩子；helpers.py 放常量和辅助类）
+ui_sim_main_panel.py       pyuic5 从 sim_main_panel.ui 生成（Ui_panel_sim，顶层就叫 panel_sim）；勿手动修改
+legacy_settings.py         不依赖 Qt 的旧设置合并函数（merge_legacy_sim_control_payload 等）
 ```
 
 ## 关键约束
@@ -176,7 +182,7 @@ ui_sim_live_view.py        pyuic5 从 sim_live_view.ui 生成，供 live_view.py
 - 第四路红光波长**按机器可配置**（638 或 647）：两台 SIM 系统前三档相同、红光不同，由 `AppConfig.red_laser_nm`（638/647，默认 638）表达这台机器的红光波长（schema v24 之前也兼作机器身份），主界面 `cmb_main_red_laser` 下拉运行时切换并联动刷新采集/recon 波长选项。`SUPPORTED_LASERS=(405,488,561,638)` 仅为默认四档常量（显式字面量，勿由 `LASER_ROLE_MAP.keys()` 派生）；按机器红光取四档用 `models.supported_lasers_for(red_laser_nm)`。638 与 647 在 `LASER_ROLE_MAP` 都映射到 `laser_red_line`（同一条物理红光线、line 12）。旧 `640` 错误命名仍归一到 638；旧 `647` 配置经 schema v13 迁移**保留为 647**（不再压成 638）。重建按机器红光分别用 `otf_638_path`/`otf_647_path` 与对应 `.mat`，NA/pixel/theta 跨机共用。schema v24 起，“是哪套系统”由顶层 `system` 字段表达，`red_laser_nm` 只决定红光波长；旧配置缺 `system` 时按红光推断（见上方系统身份与红光分工）。
 - SIM live 预览采用 `latest-frame-wins`：采集线程持续更新最新帧快照，GUI 端轮询显示最新帧，允许丢弃中间帧以避免旧帧积压。
 - SIM Live 观察窗口（`sim_control/live_view.py` 的 `SimLiveViewWindow`）的界面代码 `ui_sim_live_view.py` 由 `pyuic5` 从 `sim_live_view.ui` 生成；修改 UI 时编辑 `.ui` 后重新生成，不直接手改生成文件。
-- 主 GUI（`systems/microfluidics/control_wangbo/` 主界面 `CellSorting`）的界面控件一律先在 `CellSorting_ui.ui` 静态定义、再用 `pyuic5` 重生成 `CellSorting_ui.py`（生成文件不手改）；`systems/microfluidics/control_wangbo/main.py` 只对静态控件做**运行时接线**——信号连接、配置双向同步（含 `blockSignals` 防回环）、带 `itemData` 的下拉项填充、`view()` popup 宽度等无法静态表达的属性、以及 `.ui`/pyuic5 不支持的布局参数（如 `setColumnStretch`：pyuic5 5.15.11 会把 `.ui` 的 `<string>` 形式误生成非法 `setColumnStretch(_translate(...))`，须从 `.ui` 删该 property 改运行时补）。**不再运行期编程创建主 GUI 界面控件**（取代以往多处“纯运行期、不改 `.ui`”做法，2026-06-25 决策）。统一流程：改 `.ui` → `pyuic5` 绝对路径重生成 + before/after 副本 diff 核对零漂移 → `main.py` 接线 → 更新测试。
+- 集成主界面的控件一律先在 `.ui` 里静态定义、再用 `pyuic5` 重生成（生成文件不手改），分两份表单：SIM 部分是 `sim_control/sim_main_panel.ui` → `sim_control/ui_sim_main_panel.py`（`Ui_panel_sim`，顶层 QWidget 就叫 `panel_sim`），两套系统共用；微流控专用部分是 `systems/microfluidics/control_wangbo/CellSorting_ui.ui` → `CellSorting_ui.py`，里面只留一个空的 `panel_sim` 容器和两列布局，运行时由 `SimMainWindow._setup_sim_panel()` 把 SIM 面板装进这个容器，并把面板 Ui 对象的属性挂到 `self.ui` 上（遇到同名直接报错，Designer 自动起名的 `layoutWidget*` 跳过）。两份表单不得有同名控件（`panel_sim` 和 `layoutWidget*` 除外）。SIM 的运行时接线在 `sim_control/main_window/`（`SimMainWindow`），微流控的在 `control_wangbo/main.py`（`MainWindow(SimMainWindow)`，经 `_build_content`、`_connect_system_controls`、`_init_system_state`、`_close_system_*`、`_system_heartbeat_*` 等钩子接入初始化、关闭和心跳；基类的钩子默认什么都不做）。窗口样式表：微流控用 `CellSorting_ui.ui` 根对象上那份，`SimMainWindow` 单独用时套 `sim_control/main_window/window_style.qss`（根选择器写成占位符 `#__ROOT__`），两份除根名字外必须相同，有测试钉住。运行时接线只做**静态表达不了的部分**——信号连接、配置双向同步（含 `blockSignals` 防回环）、带 `itemData` 的下拉项填充、`view()` popup 宽度等无法静态表达的属性、以及 `.ui`/pyuic5 不支持的布局参数（如 `setColumnStretch`：pyuic5 5.15.11 会把 `.ui` 的 `<string>` 形式误生成非法 `setColumnStretch(_translate(...))`，须从 `.ui` 删该 property 改运行时补）。**不再运行期编程创建主 GUI 界面控件**（取代以往多处“纯运行期、不改 `.ui`”做法，2026-06-25 决策）。统一流程：改 `.ui` → `pyuic5` 绝对路径重生成 + before/after 副本 diff 核对零漂移 → 接线（SIM 在 `sim_control/main_window/`，微流控在 `main.py`）→ 更新测试。
 - 集成主界面 DAQ 模块的诊断测试（`sim_control/daq_testing.py` 的 `DaqTestRunner`）不拥有 SLM 生命周期，只用主界面注入的 controller `slm_adapter`；集成主界面与 SIM controller 必须共享同一个 `slm_adapter`，避免 R11 WinUSB 设备被重复打开。
 - 正式 SIM 采集要求 SLM 已连接并选择匹配 Running Order；未连接时应阻止采集，不回退到空 `pattern_files`。
 - 后续 SIM9 采集以 NI USB-6423 波形输出为唯一 DAQ 控制路径；不要恢复 `daq_backend`、`pxie7857r`、`rio_lines`、`nifpga`、`NIRioDaqAdapter`、NI-RIO bitfile preflight 或 PXIe-7857R LabVIEW rebuild 入口。

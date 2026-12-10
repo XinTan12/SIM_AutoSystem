@@ -1,11 +1,15 @@
+"""单张采集：预览线程的单帧采集，以及共用 SIM 主界面 ``SimMainWindow`` 上的单张采集按钮。
+
+只测 SIM，放在 ``tests/`` 根目录，不导入微流控主窗口。需要微流控主窗口的两条（单张采集按钮在
+微流控滚动区里的可见性、旧版高速相机灰度显示）在
+``tests/microfluidics/test_single_capture_cellsorting_integration.py``。
+"""
+
 from __future__ import annotations
 
-import importlib
 import json
-import sys
 import time
 import types
-from pathlib import Path
 from threading import Event
 from unittest import mock
 
@@ -14,26 +18,17 @@ import pytest
 import tifffile
 from PyQt5 import QtTest, QtWidgets
 
-from .test_ui_regressions import load_windows_gui_fonts
-
 from sim_control.adapters import HardwareError
 from sim_control.errors import SingleCaptureCleanupError
+from sim_control.main_window import SimMainWindow
 from sim_control.models import AppConfig, BackendConfig, CameraConfig, ZScanConfig
 from sim_control.preview import SimPreviewController
+from tests.sim_main_window_support import load_windows_gui_fonts, patch_window_global
 
 
 @pytest.fixture(scope="module")
 def app():
     return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-
-
-@pytest.fixture
-def main(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "systems" / "microfluidics" / "control_wangbo"))
-    for name in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):
-        if name not in sys.modules:
-            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    return importlib.import_module("control_wangbo.main")
 
 
 def wait_for(app, predicate):
@@ -136,11 +131,11 @@ def test_single_capture_error_or_abort_finishes_once(app, abort_live):
         assert preview.shutdown(wait=True)
 
 
-def test_integrated_single_button_layout_wiring_and_interlock(app, main, monkeypatch):
+def test_integrated_single_button_layout_wiring_and_interlock(app, monkeypatch):
     load_windows_gui_fonts()
     host = QtWidgets.QWidget()
-    host.ui = main.CellSorting_ui.Ui_Single_Cell_Sorting()
-    main.setup_scrollable_cellsorting_ui(host, host.ui)
+    # 和 SimMainWindow 一样建窗口内容：SIM 面板（Ui_panel_sim）放进可滚动区域，host.ui.panel_sim 是面板。
+    SimMainWindow._build_content(host)
     host.sim_app_config = AppConfig()
     host.sim_camera_connected = False
     host.sim_preview_controller = types.SimpleNamespace(active=False, stopping=False)
@@ -151,59 +146,62 @@ def test_integrated_single_button_layout_wiring_and_interlock(app, main, monkeyp
     host.on_immediate_ro_changed = mock.Mock()
     host._update_immediate_ro_dropdown_tooltip = mock.Mock()
     trigger = mock.Mock()
-    monkeypatch.setattr(main.MainWindow, "trigger_single_capture", trigger, raising=False)
+    # 按钮接线是 ``SimMainWindow.trigger_single_capture(self)`` 的显式调用，所以补在 SimMainWindow 上。
+    monkeypatch.setattr(SimMainWindow, "trigger_single_capture", trigger, raising=False)
     try:
-        main.MainWindow._build_sim_immediate_and_acquire_controls(host)
+        SimMainWindow._build_sim_immediate_and_acquire_controls(host)
         button = host.ui.btn_single_capture
         assert not button.isEnabled()
         assert host.ui.panel_sim.isAncestorOf(button)
         assert button.parentWidget() is host.ui.btn_widefield_acquire.parentWidget()
         host.sim_camera_connected = True
-        main.MainWindow._update_single_capture_button(host)
+        SimMainWindow._update_single_capture_button(host)
         assert button.isEnabled()
         button.click()
         trigger.assert_called_once_with(host)
         host.sim_acquisition_in_progress = True
-        main.MainWindow._update_single_capture_button(host)
+        SimMainWindow._update_single_capture_button(host)
         assert not button.isEnabled()
-        host.resize(900, 600)
-        host.show()
-        app.processEvents()
-        host.cellsorting_scroll_area.ensureWidgetVisible(button)
-        assert button.visibleRegion().boundingRect() == button.rect()
+        # 在微流控两列布局滚动区（cellsorting_scroll_area）里滚动后完整可见的检查拆到了
+        # tests/microfluidics/test_single_capture_cellsorting_integration.py。
     finally:
         host.close()
 
 
 @pytest.fixture
-def window(app, main, monkeypatch, tmp_path):
+def window(app, monkeypatch, tmp_path):
     config = AppConfig(
         backend=BackendConfig(simulation_mode=True),
         z_scan=ZScanConfig(enabled=True),
     )
-    monkeypatch.setattr(main, "load_app_config", lambda: config)
-    monkeypatch.setattr(main, "save_app_config", mock.Mock())
-    monkeypatch.setattr(main, "RuntimeDiagnostics", mock.Mock())
-    for name in (
-        "btn_refresh_camera_function", "_refresh_initial_sim_devices",
-        "load_configure_settings", "save_current_settings_to_default",
+    # 窗口模块的全局名字分散在 sim_control.main_window 的多个模块里，一起替换。
+    with (
+        patch_window_global("load_app_config", lambda: config),
+        patch_window_global("save_app_config", mock.Mock()),
+        patch_window_global("RuntimeDiagnostics", mock.Mock()),
     ):
-        monkeypatch.setattr(main.MainWindow, name, mock.Mock())
-    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", mock.Mock())
-    window = main.MainWindow()
-    window.ensure_sim_runtime()
-    window.sim_stage_position_timer.stop()
-    window.ui.edit_main_savePath_folder.setText(str(tmp_path))
-    window.ui.edit_main_savePath_prefix.setText("grating")
-    controller = window.sim_acquisition_controller
-    controller.camera_adapter.connect()
-    window.sim_camera_connected = True
-    window.update_sim_camera_action_buttons()
-    try:
-        yield window
-    finally:
-        window.close()
-        wait_for(app, lambda: not window.runtime_heartbeat_timer.isActive())
+        # 原来还补了微流控的 btn_refresh_camera_function（高速相机枚举），SimMainWindow 没有它；
+        # 两个参数文件方法在 SimMainWindow 上是空实现，照旧补掉，防止以后换成真实现后写盘。
+        for name in (
+            "_refresh_initial_sim_devices",
+            "load_configure_settings", "save_current_settings_to_default",
+        ):
+            monkeypatch.setattr(SimMainWindow, name, mock.Mock())
+        monkeypatch.setattr(QtWidgets.QMessageBox, "warning", mock.Mock())
+        window = SimMainWindow()
+        window.ensure_sim_runtime()
+        window.sim_stage_position_timer.stop()
+        window.ui.edit_main_savePath_folder.setText(str(tmp_path))
+        window.ui.edit_main_savePath_prefix.setText("grating")
+        controller = window.sim_acquisition_controller
+        controller.camera_adapter.connect()
+        window.sim_camera_connected = True
+        window.update_sim_camera_action_buttons()
+        try:
+            yield window
+        finally:
+            window.close()
+            wait_for(app, lambda: not window.runtime_heartbeat_timer.isActive())
 
 
 def activate_first_pattern(app, window):
@@ -334,16 +332,8 @@ def test_offline_settings_can_be_used_after_camera_connection_fails(app, window,
     assert not window.sim_preview_requested
 
 
-def test_legacy_fast_camera_still_renders_a_gray_frame(window):
-    window.index_number = 0
-    window.ui.spb_fastCamera_displayGray_max.setValue(4096)
-    frame = np.full((4, 8), 2048, dtype=np.uint16)
-
-    window._render_fast_camera_frame_index_fps(-1, 20, frame_16bit=frame)
-
-    assert window.ui.lb_FPSshow.text() == "FPS:20"
-    image = window.ui.lb_cameraView.pixmap().toImage()
-    assert image.pixelColor(0, 0).red() == 127
+# test_legacy_fast_camera_still_renders_a_gray_frame（旧版高速相机显示，微流控控件）搬到了
+# tests/microfluidics/test_single_capture_cellsorting_integration.py。
 
 
 @pytest.mark.parametrize("pattern_active", [False, True])

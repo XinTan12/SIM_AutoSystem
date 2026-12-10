@@ -1,24 +1,23 @@
+"""LED 电源按钮：共用 SIM 主界面 ``SimMainWindow`` 上的接线、提示和关窗时的 LED 关灯顺序。
+
+只测 SIM，放在 ``tests/`` 根目录，不导入微流控主窗口。需要微流控主窗口的部分（LED 按钮在微流控
+两列布局滚动区里的可达性、走到单片机/高速相机收尾钩子和参数文件保存的关窗重入、关窗重试超时后
+高速相机枚举线程的引用）在 ``tests/microfluidics/test_main_window_led_power_integration.py``。
+"""
+
 from __future__ import annotations
 
-import importlib
-import sys
+import time
 import types
-from pathlib import Path
 from unittest import mock
 
 import pytest
 from PyQt5 import QtCore, QtWidgets
 
+from sim_control.legacy_settings import merge_legacy_sim_control_payload
+from sim_control.main_window import SimMainWindow
 from sim_control.models import AppConfig
-from .test_ui_regressions import load_windows_gui_fonts
-
-
-CONTROL_ROOT = Path(__file__).resolve().parents[2] / "systems" / "microfluidics" / "control_wangbo"
-if str(CONTROL_ROOT) not in sys.path:
-    sys.path.insert(0, str(CONTROL_ROOT))
-for module in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):
-    sys.modules.setdefault(module, types.ModuleType(module))
-legacy_main = importlib.import_module("control_wangbo.main")
+from tests.sim_main_window_support import load_windows_gui_fonts, patch_window_global
 
 
 @pytest.fixture(scope="module")
@@ -69,20 +68,24 @@ class FakeController(QtCore.QObject):
 
 
 class Host(QtWidgets.QWidget):
-    setup_led_power_control = legacy_main.MainWindow.setup_led_power_control
-    _on_led_connect_clicked = legacy_main.MainWindow._on_led_connect_clicked
-    _refresh_led_power_controls = legacy_main.MainWindow._refresh_led_power_controls
-    _on_led_power_state_changed = legacy_main.MainWindow._on_led_power_state_changed
-    _led_power_tooltip = legacy_main.MainWindow._led_power_tooltip
-    _on_led_power_busy_changed = legacy_main.MainWindow._on_led_power_busy_changed
-    _on_led_power_error = legacy_main.MainWindow._on_led_power_error
-    _on_led_power_shutdown_finished = legacy_main.MainWindow._on_led_power_shutdown_finished
+    setup_led_power_control = SimMainWindow.setup_led_power_control
+    _on_led_connect_clicked = SimMainWindow._on_led_connect_clicked
+    _refresh_led_power_controls = SimMainWindow._refresh_led_power_controls
+    _on_led_power_state_changed = SimMainWindow._on_led_power_state_changed
+    _led_power_tooltip = SimMainWindow._led_power_tooltip
+    _on_led_power_busy_changed = SimMainWindow._on_led_power_busy_changed
+    _on_led_power_error = SimMainWindow._on_led_power_error
+    _on_led_power_shutdown_finished = SimMainWindow._on_led_power_shutdown_finished
+    # closeEvent 会调用的系统钩子，用 SimMainWindow 的默认实现（什么都不做）。
+    _close_system_begin = SimMainWindow._close_system_begin
+    _system_busy_threads = SimMainWindow._system_busy_threads
+    _close_system_workers = SimMainWindow._close_system_workers
+    _close_system_final = SimMainWindow._close_system_final
 
     def __init__(self):
         super().__init__()
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
-        self.ui = Ui_Single_Cell_Sorting()
-        legacy_main.setup_scrollable_cellsorting_ui(self, self.ui)
+        # 和 SimMainWindow 一样建窗口内容：SIM 面板（Ui_panel_sim）放进可滚动区域，self.ui.panel_sim 是面板。
+        SimMainWindow._build_content(self)
         self.sim_app_config = AppConfig()
         self.sim_acquisition_controller = None
 
@@ -90,7 +93,7 @@ class Host(QtWidgets.QWidget):
 @pytest.fixture
 def host(app):
     widget = Host()
-    with mock.patch.object(legacy_main, "LedPowerController", FakeController):
+    with patch_window_global("LedPowerController", FakeController):
         widget.setup_led_power_control()
     app.processEvents()
     yield widget
@@ -122,15 +125,8 @@ def test_led_buttons_are_stacked_beside_sim9_in_scroll_content(app):
         assert connect_rect.bottom() < led_rect.top()
         assert sim9_rect.right() < led_rect.left()
         assert led_rect.bottom() < config_rect.top()
-
-        scroll_area = widget.cellsorting_scroll_area
-        scroll_area.ensureWidgetVisible(led.parentWidget(), 0, 0)
-        app.processEvents()
-        viewport = scroll_area.viewport()
-        for button in (connect, led):
-            assert viewport.rect().contains(QtCore.QRect(
-                button.mapTo(viewport, QtCore.QPoint()), button.size(),
-            ))
+        # 在微流控两列布局滚动区（cellsorting_scroll_area）里滚动后两个按钮都在视口内的检查拆到了
+        # tests/microfluidics/test_main_window_led_power_integration.py。
     finally:
         widget.close()
 
@@ -191,7 +187,7 @@ def test_only_failed_manual_operation_shows_error_and_allows_reconnection(host, 
     if operation != "connect":
         controller.complete(operation in ("off", "disconnect"))
     button = host.ui.btn_led_connect if operation in ("connect", "disconnect") else host.ui.btn_led_power
-    with mock.patch.object(legacy_main.qw.QMessageBox, "warning") as warning:
+    with mock.patch.object(QtWidgets.QMessageBox, "warning") as warning:
         button.click()
         controller.complete(None, connected=False, error="LED 电源控制失败：status timeout")
     warning.assert_called_once()
@@ -241,7 +237,7 @@ def test_close_waits_for_led_before_saving_and_other_hardware_cleanup(host):
     host.persist_sim_app_config_from_ui = mock.Mock()
     host.stop_immediate_live_mode = mock.Mock()
     event = mock.Mock()
-    legacy_main.MainWindow.closeEvent(host, event)
+    SimMainWindow.closeEvent(host, event)
     controller.shutdown.assert_called_once()
     event.ignore.assert_called_once()
     host.persist_sim_app_config_from_ui.assert_not_called()
@@ -249,7 +245,7 @@ def test_close_waits_for_led_before_saving_and_other_hardware_cleanup(host):
     assert not host.ui.btn_led_power.isEnabled()
     assert not host.ui.btn_led_connect.isEnabled()
     controller.is_shutdown = True
-    with mock.patch.object(legacy_main.QTimer, "singleShot") as later:
+    with mock.patch.object(QtCore.QTimer, "singleShot") as later:
         controller.shutdown_finished.emit()
     later.assert_called_once_with(0, host.close)
 
@@ -259,7 +255,7 @@ def test_shutdown_and_late_errors_are_logged_without_a_popup(host, closing_state
     controller = host.led_power_controller
     target = host if closing_state == "_led_close_pending" else controller
     setattr(target, closing_state, True)
-    with mock.patch.object(legacy_main.qw.QMessageBox, "warning") as warning:
+    with mock.patch.object(QtWidgets.QMessageBox, "warning") as warning:
         controller.complete(None, connected=False, error="退出关灯失败：status timeout")
     warning.assert_not_called()
     assert "退出关灯失败" in caplog.text
@@ -268,77 +264,43 @@ def test_shutdown_and_late_errors_are_logged_without_a_popup(host, closing_state
     assert not host.ui.btn_led_power.isEnabled()
 
 
-def test_close_reentry_finishes_cleanup_after_led_shutdown(host):
-    host.persist_sim_app_config_from_ui = mock.Mock()
-    host.save_current_settings_to_default = mock.Mock()
-    host.stop_immediate_live_mode = mock.Mock()
-    host.MCUTriggerThread = None
-    host.FastCameraThread = None
-    host.sim_preview_controller = mock.Mock()
-    host.shutdown_sim_raw_stack_save_worker = mock.Mock()
-    host.shutdown_sim_reconstruction_worker = mock.Mock()
-    first, second = mock.Mock(), mock.Mock()
-    legacy_main.MainWindow.closeEvent(host, first)
-    first.ignore.assert_called_once()
-    controller = host.led_power_controller
-    controller.is_shutdown = True
-    with mock.patch.object(legacy_main.QTimer, "singleShot") as later:
-        controller.shutdown_finished.emit()
-    later.assert_called_once_with(0, host.close)
-    with mock.patch.object(legacy_main.time, "sleep"), mock.patch.object(
-        legacy_main.qw.QMessageBox, "warning",
-    ) as warning:
-        legacy_main.MainWindow.closeEvent(host, second)
-    warning.assert_not_called()
-    second.accept.assert_called_once()
-    controller.shutdown.assert_called_once()
-    host.persist_sim_app_config_from_ui.assert_called_once()
-    host.save_current_settings_to_default.assert_called_once()
-    host.sim_preview_controller.shutdown.assert_called_once()
-    host.shutdown_sim_raw_stack_save_worker.assert_called_once()
-    host.shutdown_sim_reconstruction_worker.assert_called_once()
+# test_close_reentry_finishes_cleanup_after_led_shutdown（第二次关窗走到单片机/高速相机收尾钩子
+# 和参数文件保存）搬到了 tests/microfluidics/test_main_window_led_power_integration.py。
 
 
 def test_close_starts_led_off_alongside_existing_acquisition_cancel(host):
     acquisition = types.SimpleNamespace(is_busy=True, stop=mock.Mock(), stage_adapter=None)
     host.sim_acquisition_controller = acquisition
     event = mock.Mock()
-    with mock.patch.object(legacy_main.QTimer, "singleShot"):
-        legacy_main.MainWindow.closeEvent(host, event)
+    with mock.patch.object(QtCore.QTimer, "singleShot"):
+        SimMainWindow.closeEvent(host, event)
     acquisition.stop.assert_called_once()
     host.led_power_controller.shutdown.assert_called_once()
     event.ignore.assert_called_once()
 
 
 def test_close_retry_timeout_keeps_gui_responsive_without_synthetic_close(app):
+    # 原测试还断言高速相机枚举线程（_legacy_camera_refresh_*）的引用保留，那一半拆到了
+    # tests/microfluidics/test_main_window_led_power_integration.py。
     status = QtWidgets.QLabel()
-    legacy_thread = object()
-    legacy_worker = object()
-    legacy_bridge = object()
     host = types.SimpleNamespace(
         _close_retry_started_at=100.0,
         _close_retry_timeout_reported=False,
         _close_retry_timeout_s=5.0,
         _legacy_close_retry_scheduled=False,
-        _legacy_camera_refresh_thread=legacy_thread,
-        _legacy_camera_refresh_worker=legacy_worker,
-        _legacy_camera_refresh_bridge=legacy_bridge,
         ui=types.SimpleNamespace(lbl_main_zscan_status=status),
         close=mock.Mock(),
     )
-    with mock.patch.object(legacy_main.time, "monotonic", return_value=106.0), mock.patch.object(
-        legacy_main.QTimer, "singleShot"
+    with mock.patch.object(time, "monotonic", return_value=106.0), mock.patch.object(
+        QtCore.QTimer, "singleShot"
     ) as single_shot:
-        retry_scheduled = legacy_main.MainWindow._schedule_close_retry(host, delay_ms=50)
+        retry_scheduled = SimMainWindow._schedule_close_retry(host, delay_ms=50)
 
     assert retry_scheduled is False
     host.close.assert_not_called()
     single_shot.assert_not_called()
     assert host._close_retry_timeout_reported is True
     assert "后台硬件操作仍在收尾" in status.text()
-    assert host._legacy_camera_refresh_thread is legacy_thread
-    assert host._legacy_camera_refresh_worker is legacy_worker
-    assert host._legacy_camera_refresh_bridge is legacy_bridge
 
 
 def test_loading_legacy_experiment_preserves_machine_led_settings():
@@ -346,7 +308,7 @@ def test_loading_legacy_experiment_preserves_machine_led_settings():
     config.led_power.port = "COM4"
     config.led_power.voltage_v = 2.7
     config.led_power.current_a = 0.3
-    merged = legacy_main.merge_legacy_sim_control_payload(
+    merged = merge_legacy_sim_control_payload(
         config, {"led_power": {"port": "COM99"}},
     )
     assert merged.led_power.port == "COM4"

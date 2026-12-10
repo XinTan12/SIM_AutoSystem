@@ -1,14 +1,14 @@
 """主 GUI Recon 模块（位于 DAQ 之后、列末 spacer 之前；Save Path 位于 SIM Configuration 列顶）的回归测试。
 
-复用 ``test_main_window_zscan_module`` 的 stub/host 模式。覆盖（含从已删 ``SimSettingsDialog``
-迁来的 recon 行为）：控件存在、波长下拉 405/488/561/638、按当前采集波长初始化参数 + OTF、
+复用 ``test_main_window_zscan_module`` 的 stub/host 模式：持有 SIM 面板表单（``Ui_panel_sim``）的
+QWidget 宿主，把待测 ``SimMainWindow`` 方法以 ``SimMainWindow.<m>(host)`` 直接调用。覆盖（含从已删
+``SimSettingsDialog`` 迁来的 recon 行为）：控件存在、波长下拉 405/488/561/638、按当前采集波长初始化参数 + OTF、
 按波长保存/加载 OTF（不改采集波长 ``selected_laser_nm``）、保留初始非默认 OTF、改值写回
 ``ReconstructionConfig`` + 落盘 + B6 经 ensure_worker 下发 + 刷新摘要、reader 保留 638 OTF 与
 saved-params、以及 B6 硬约束（``ensure_sim_reconstruction_worker`` 经 queued signal→slot 下发
 快照，**不**跨线程裸 ``set_reconstruction_config``）。
 """
 
-import importlib
 import sys
 import tempfile
 import types
@@ -19,21 +19,18 @@ from unittest import mock
 from PyQt5 import QtWidgets
 from PyQt5.QtCore import pyqtSignal
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CONTROL_ROOT = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
-for _p in (PROJECT_ROOT, CONTROL_ROOT):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-sys.modules.setdefault("MCUTriggerThread", types.ModuleType("MCUTriggerThread"))
-sys.modules.setdefault("mvsdk", types.ModuleType("mvsdk"))
-sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
-
-from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting  # noqa: E402
+from sim_control.main_window import SimMainWindow, load_window_style  # noqa: E402
 from sim_control.models import AppConfig, ReconstructionConfig  # noqa: E402
-from .test_ui_regressions import _combo_text_width, load_windows_gui_fonts  # noqa: E402
-
-legacy_main = importlib.import_module("control_wangbo.main")
+from sim_control.ui_sim_main_panel import Ui_panel_sim  # noqa: E402
+from tests.sim_main_window_support import (  # noqa: E402
+    combo_text_width as _combo_text_width,
+    load_windows_gui_fonts,
+    patch_window_global,
+)
 
 
 class _FakeThread:
@@ -45,14 +42,17 @@ class _FakeThread:
 
 
 class _ReconHost(QtWidgets.QWidget):
-    """持有真实 Ui 的宿主；Recon 模块方法委托给 MainWindow，外部依赖打桩。"""
+    """持有 SIM 面板表单的宿主；Recon 模块方法委托给 SimMainWindow，外部依赖打桩。"""
 
     signal_reconstruction_config_changed = pyqtSignal(object)
 
     def __init__(self, app_config=None):
         super().__init__()
-        self.ui = Ui_Single_Cell_Sorting()
+        self.ui = Ui_panel_sim()
         self.ui.setupUi(self)
+        # SIM 面板表单不带样式表（正式界面的样式表挂在窗口上）；套同一份窗口样式表，字体和控件内边距
+        # 与正式界面一致（搬家前宿主装的是整张微流控表单，样式表随表单一起来）。
+        self.setStyleSheet(load_window_style(self.objectName()))
         self.sim_app_config = app_config if app_config is not None else AppConfig()
         self.sim_acquisition_controller = types.SimpleNamespace(
             repertoire_profile=types.SimpleNamespace(mask_radius_mm=1.75),
@@ -69,22 +69,22 @@ class _ReconHost(QtWidgets.QWidget):
 
     # --- 委托被测方法 ---
     def setup_sim_recon_module(self):
-        legacy_main.MainWindow.setup_sim_recon_module(self)
+        SimMainWindow.setup_sim_recon_module(self)
 
     def _init_recon_module_from_config(self):
-        legacy_main.MainWindow._init_recon_module_from_config(self)
+        SimMainWindow._init_recon_module_from_config(self)
 
     def _store_main_recon_otf_path(self):
-        legacy_main.MainWindow._store_main_recon_otf_path(self)
+        SimMainWindow._store_main_recon_otf_path(self)
 
     def _on_main_recon_wavelength_changed(self, *args):
-        legacy_main.MainWindow._on_main_recon_wavelength_changed(self, *args)
+        SimMainWindow._on_main_recon_wavelength_changed(self, *args)
 
     def _persist_main_recon_config_from_ui(self):
-        legacy_main.MainWindow._persist_main_recon_config_from_ui(self)
+        SimMainWindow._persist_main_recon_config_from_ui(self)
 
     def on_main_recon_setting_changed(self, *args):
-        legacy_main.MainWindow.on_main_recon_setting_changed(self, *args)
+        SimMainWindow.on_main_recon_setting_changed(self, *args)
 
 
 class MainWindowReconModuleTests(unittest.TestCase):
@@ -199,7 +199,7 @@ class MainWindowReconModuleTests(unittest.TestCase):
             ui.spb_main_recon_pixel_nm.setValue(70.0)
             ui.edit_main_recon_background.setText("C:/bg.tif")
             ui.edit_main_recon_output.setText("C:/out")
-            with mock.patch.object(legacy_main, "save_app_config") as save_cfg:
+            with patch_window_global("save_app_config") as save_cfg:
                 host.on_main_recon_setting_changed()
             recon = host.sim_app_config.reconstruction
             self.assertAlmostEqual(recon.wiener, 4.0)
@@ -240,7 +240,7 @@ class MainWindowReconModuleTests(unittest.TestCase):
         host.sim_recon_worker = fake_worker
         received = []
         host.signal_reconstruction_config_changed.connect(received.append)
-        legacy_main.MainWindow.ensure_sim_reconstruction_worker(host)
+        SimMainWindow.ensure_sim_reconstruction_worker(host)
         # 经信号下发了一个 ReconstructionConfig 快照（不是 live 对象、值一致）。
         self.assertEqual(len(received), 1)
         snap = received[0]
@@ -255,9 +255,9 @@ class MainWindowReconModuleTests(unittest.TestCase):
         # B6：worker 为 None 时创建 worker 并把 signal 连到 slot_update_reconstruction_config。
         host = _ReconHost()
         fake_worker = mock.Mock(name="recon_worker")
-        with mock.patch.object(legacy_main, "ReconstructionWorker", return_value=fake_worker), \
-             mock.patch.object(legacy_main, "QThread", _FakeThread):
-            legacy_main.MainWindow.ensure_sim_reconstruction_worker(host)
+        with patch_window_global("ReconstructionWorker", return_value=fake_worker), \
+             patch_window_global("QThread", _FakeThread):
+            SimMainWindow.ensure_sim_reconstruction_worker(host)
         self.assertIs(host.sim_recon_worker, fake_worker)
         # 发信号应路由到新 worker 的 queued slot（证明 ensure 内已 connect）。
         host.signal_reconstruction_config_changed.emit(host.sim_app_config.reconstruction.snapshot())

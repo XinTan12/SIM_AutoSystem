@@ -11,6 +11,10 @@
     注：原 ``SimSettingsDialog`` 设置弹窗（含 ``Ui_SimSettingsDialog`` 的 DAQ/Recon 页）已删除、
     其 DAQ/Recon 功能迁移到 ``control_wangbo`` 主界面一级模块；对应弹窗 UI/行为测试随之移除。
 
+    注：SIM 控件已从微流控表单搬到两套共用的 SIM 面板表单（``sim_control.ui_sim_main_panel.Ui_panel_sim``），
+    微流控表单里只剩空的 ``panel_sim`` 容器；SIM 面板的静态约定（Save Path 网格、SIM 相机/SLM 控件）
+    在 ``tests/test_sim_main_panel_ui.py``。
+
 协作关系：
     上游：``unittest``、``unittest.mock``、PyQt5 真实 QApplication。
     下游：``control_wangbo.CellSorting_ui``（pyuic5 生成）、``sim_control.gui.SimControlWindow``。
@@ -23,7 +27,7 @@
     - 修改 .ui 文件后须重新生成 ``.py`` 并运行测试，检查控件归组和交互约束。
 """
 
-import os
+import re
 import sys
 import time
 import unittest
@@ -31,7 +35,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
+from PyQt5 import QtCore, QtTest, QtWidgets
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -39,35 +43,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
-def load_windows_gui_fonts():
-    """Use the Windows font metrics in offscreen layout checks."""
-    if sys.platform != "win32":
-        return
-    font_root = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-    for name in (
-        "segoeui.ttf", "segoeuib.ttf", "arial.ttf", "arialbd.ttf", "ariali.ttf",
-        "arialbi.ttf", "times.ttf", "timesbd.ttf",
-    ):
-        font_path = font_root / name
-        if font_path.is_file():
-            QtGui.QFontDatabase.addApplicationFont(str(font_path))
-
-
-def _combo_text_width(combo):
-    option = QtWidgets.QStyleOptionComboBox()
-    combo.initStyleOption(option)
-    return combo.style().subControlRect(
-        QtWidgets.QStyle.CC_ComboBox, option, QtWidgets.QStyle.SC_ComboBoxEditField, combo,
-    ).width()
-
-
-def _wait_for_qt_condition(predicate, timeout_seconds=5.0):
-    deadline = time.monotonic() + timeout_seconds
-    while not predicate():
-        if time.monotonic() >= deadline:
-            return False
-        QtTest.QTest.qWait(10)
-    return True
+# 字体、下拉框文字宽度和等待工具搬到了 tests/sim_main_window_support.py（根目录的测试也要用）；
+# 这里保留原名字，微流控目录下其他测试照旧从本模块导入。
+from tests.sim_main_window_support import (  # noqa: E402
+    load_windows_gui_fonts,
+    wait_for_qt_condition as _wait_for_qt_condition,
+)
 
 
 class UiRegressionTests(unittest.TestCase):
@@ -91,45 +72,17 @@ class UiRegressionTests(unittest.TestCase):
             "SimControlWindow did not finish closing before test teardown",
         )
 
-    def test_save_path_three_columns_and_two_line_preview_are_static_ui_contract(self):
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
-
-        host = QtWidgets.QWidget()
-        ui = Ui_Single_Cell_Sorting()
-        ui.setupUi(host)
-        try:
-            grid = ui.gridLayout_savePath
-            self.assertEqual(grid.columnCount(), 3)
-            expected_positions = (
-                (ui.lbl_main_savePath_folder, (0, 0, 1, 1)),
-                (ui.edit_main_savePath_folder, (0, 1, 1, 1)),
-                (ui.btn_main_savePath_browse, (0, 2, 1, 1)),
-                (ui.lbl_main_savePath_prefix, (2, 0, 1, 1)),
-                (ui.edit_main_savePath_prefix, (2, 1, 1, 1)),
-                (ui.lbl_main_savePath_startNumber, (3, 0, 1, 1)),
-                (ui.lbl_main_savePath_preview, (5, 0, 1, 3)),
-            )
-            for control, expected in expected_positions:
-                self.assertEqual(grid.getItemPosition(grid.indexOf(control)), expected)
-            row = grid.itemAtPosition(3, 1).layout()
-            self.assertIs(row, ui.horizontalLayout_savePath_startObjective)
-            self.assertIs(row.itemAt(0).widget(), ui.spb_main_savePath_startNumber)
-            self.assertIs(row.itemAt(1).widget(), ui.lbl_main_savePath_objective)
-            self.assertIs(row.itemAt(2).widget(), ui.cmb_main_savePath_objective)
-            self.assertEqual(ui.lbl_main_savePath_objective.text(), "OBJ")
-            self.assertEqual(ui.edit_main_savePath_folder.sizePolicy().horizontalPolicy(), QtWidgets.QSizePolicy.Expanding)
-            self.assertTrue(ui.edit_main_savePath_folder.isReadOnly())
-            self.assertEqual(ui.lbl_main_savePath_prefix.text(), "Suffix")
-            label = ui.lbl_main_savePath_preview
-            self.assertTrue(label.wordWrap())
-            self.assertTrue(label.alignment() & QtCore.Qt.AlignLeft)
-            self.assertEqual(label.sizePolicy().horizontalPolicy(), QtWidgets.QSizePolicy.Ignored)
-        finally:
-            host.close()
+    # Save Path 三列网格的静态约定测的是 SIM 面板，已原名搬到 tests/test_sim_main_panel_ui.py
+    # （SimMainPanelUiTests.test_save_path_three_columns_and_two_line_preview_are_static_ui_contract）。
 
     def test_cellsorting_ui_removes_legacy_elasticity_widgets_and_restructures_sim_controls(self):
-        """旧 ``Elasticity Measurement`` 控件被移除；新 SIM 相机/SLM 控件以 ``sCMOS_*`` 名字命名。"""
+        """旧 ``Elasticity Measurement`` 控件被移除；SIM 控件已搬出微流控表单，``panel_sim`` 只剩空容器。
+
+        新 SIM 相机/SLM（``sCMOS_*``）和 Save Path 控件现在在共用 SIM 面板表单里，结构断言见
+        ``tests/test_sim_main_panel_ui.py::SimMainPanelUiTests::test_sim_panel_restructures_sim_controls``。
+        """
         from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
+        from sim_control.ui_sim_main_panel import Ui_panel_sim
 
         # 1) 实例化生成 UI 并 setupUi 到一个 QWidget 上；后续在它上做 findChildren。
         widget = QtWidgets.QWidget()
@@ -170,40 +123,26 @@ class UiRegressionTests(unittest.TestCase):
         self.assertNotIn("Sort ROI", all_text)
         self.assertNotIn("Sort ROI View", all_text)
 
-        # 5) 新 SIM 相机/SLM 文本必须出现（确认重新设计后的 UI 没漏掉）。
+        # 5) 微流控表单自己的文字必须出现：Fast Camera 各 ROI 的 Width/Height、视频保存区的
+        #    Save/Pre_T/Post_T（搬家前就在微流控那一列和隐藏区里）。新 SIM 相机/SLM 文字随 SIM 控件
+        #    搬到共用 SIM 面板，在 test_sim_panel_restructures_sim_controls 里断言。
         self.assertIn("Width", all_text)
         self.assertIn("Height", all_text)
-        self.assertIn("Hardware Connection (SIM Camera)", all_text)
-        self.assertIn("Hardvare Connection (SLM)", all_text)
-        self.assertIn("Connect SIM Camera", all_text)
-        self.assertIn("Connect SLM", all_text)
-        self.assertIn("Live", all_text)
         self.assertIn("Save", all_text)
         self.assertIn("Pre_T", all_text)
         self.assertIn("Post_T", all_text)
 
-        # 6) 新控件属性应存在（名字与 .ui 设计师中保持一致）。
-        self.assertTrue(hasattr(ui, "grp_hardvareConnection_sCMOS"))
-        self.assertTrue(hasattr(ui, "grp_hardvareConnection_SLM"))
-        self.assertTrue(hasattr(ui, "cmb_sCMOS_camera"))
-        self.assertTrue(hasattr(ui, "cmb_SLM_device"))
-        self.assertTrue(hasattr(ui, "btn_sCMOS_refresh"))
-        self.assertTrue(hasattr(ui, "btn_SLM_refresh"))
-        self.assertTrue(hasattr(ui, "btn_SLM_connection"))
-        self.assertTrue(hasattr(ui, "lbl_SLM_status"))
-        self.assertTrue(hasattr(ui, "btn_sCMOS_live"))
+        # 6) SIM 控件已全部搬出微流控表单：panel_sim 只是空容器（运行时由 SimMainWindow._setup_sim_panel
+        #    装入共用 SIM 面板），表单里也没有任何 Ui_panel_sim 的属性名（Designer 自动起名的
+        #    layoutWidget* 两份表单都有，运行时挂到 self.ui 时跳过，不算重名）。
+        self.assertEqual(ui.panel_sim.findChildren(QtWidgets.QWidget), [])
+        sim_host = QtWidgets.QWidget()
+        sim_ui = Ui_panel_sim()
+        sim_ui.setupUi(sim_host)
+        sim_names = {name for name in vars(sim_ui) if not re.fullmatch(r"layoutWidget\d*", name)}
+        self.assertTrue(sim_names)
+        self.assertEqual(sorted(sim_names & set(vars(ui))), [])
         self.assertFalse(hasattr(ui, "grp_simRuntime"))
-        self.assertTrue(hasattr(ui, "grp_savePath"))
-        self.assertTrue(hasattr(ui, "edit_main_savePath_folder"))
-        self.assertTrue(hasattr(ui, "edit_main_savePath_prefix"))
-        self.assertTrue(hasattr(ui, "spb_main_savePath_startNumber"))
-        self.assertTrue(hasattr(ui, "btn_main_savePath_browse"))
-        self.assertTrue(hasattr(ui, "lbl_main_savePath_preview"))
-        self.assertTrue(ui.edit_main_savePath_folder.isReadOnly())
-        self.assertEqual(ui.btn_main_savePath_browse.text(), "...")
-        self.assertEqual(ui.spb_main_savePath_startNumber.minimum(), 1)
-        self.assertEqual(ui.spb_main_savePath_startNumber.maximum(), 99999)
-        self.assertEqual(ui.lbl_main_savePath_preview.text(), "Next: 1_NA_NA_100X-NA1.49-Oil_NAms_NA.tif")
         # 7) 已废弃的旧 sCMOS 字段不应存在。
         self.assertFalse(hasattr(ui, "spb_sCMOS_ringBufferCapacity"))
         self.assertFalse(hasattr(ui, "spb_sCMOS_delayTime"))

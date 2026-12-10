@@ -1,14 +1,12 @@
 """主 GUI Z-Scan 页的回归测试。
 
-复用 test_main_window_sim_footer 的 stub/host 模式：用一个持有真实 Ui 的 QWidget 宿主，
-把待测 MainWindow 方法以 ``legacy_main.MainWindow.<m>(host)`` 直接调用，外部依赖打桩。
+复用 test_main_window_sim_footer 的 stub/host 模式：用一个持有真实 SIM 面板（``Ui_panel_sim``）的
+QWidget 宿主，把待测方法以 ``SimMainWindow.<m>(host)`` 直接调用，外部依赖打桩。
 覆盖：控件存在/选项、页签位置、不越界、配置初值/回写往返、
 blockSignals 防回环、独立位置测试、保存失败、硬件互斥、取消、轮询让路。
 """
 
-import importlib
 import sys
-import types
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,36 +14,56 @@ from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
 from PyQt5.QtCore import Qt, pyqtSignal
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CONTROL_ROOT = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
-for _p in (PROJECT_ROOT, CONTROL_ROOT):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-sys.modules.setdefault("MCUTriggerThread", types.ModuleType("MCUTriggerThread"))
-sys.modules.setdefault("mvsdk", types.ModuleType("mvsdk"))
-sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
-
-from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting  # noqa: E402
-from sim_control.config_store import CURRENT_CONFIG_VERSION  # noqa: E402
+from sim_control.config_store import CURRENT_CONFIG_VERSION, app_config_to_dict, load_app_config  # noqa: E402
+from sim_control.main_window import SimMainWindow, load_window_style  # noqa: E402
+from sim_control.main_window.helpers import classify_sim_z_scan_acquisition  # noqa: E402
 from sim_control.models import AppConfig, ZScanConfig, Z_SCAN_EXPOSURE_PRESETS_MS  # noqa: E402
-from .test_ui_regressions import _combo_text_width, load_windows_gui_fonts  # noqa: E402
+from sim_control.ui_sim_main_panel import Ui_panel_sim  # noqa: E402
+from tests.sim_main_window_support import (  # noqa: E402
+    combo_text_width,
+    load_windows_gui_fonts,
+    patch_window_global,
+)
 
-legacy_main = importlib.import_module("control_wangbo.main")
+# 搬家前的宿主是整张微流控表单（1440×900，左右两列），SIM 面板在其中显示为 564×1162（宽×高）。
+# 宿主现在只装 SIM 面板，按这个大小显示，Z-Scan 页各控件的几何与搬家前逐个相同。不指定大小时，
+# offscreen 虚拟屏只有 800×600，宿主按面板的最小尺寸显示：方向下拉框会超出网格容器 1 像素，
+# 换行后的状态标签在一轮事件处理内长不到所需高度，与搬家前的条件不同。
+_SIM_PANEL_SIZE = (564, 1162)
 
 
 class _ZScanHost(QtWidgets.QWidget):
-    """持有真实 Ui 的宿主；Z-Scan 相关方法委托给 MainWindow，外部依赖打桩。"""
+    """持有真实 SIM 面板的宿主；Z-Scan 相关方法委托给 SimMainWindow，外部依赖打桩。"""
 
     signal_zscan_status = pyqtSignal(str, dict)
+    # closeEvent 会调用的系统钩子：挂上 SimMainWindow 的默认实现（什么都不做）。
+    _close_system_begin = SimMainWindow._close_system_begin
+    _system_busy_threads = SimMainWindow._system_busy_threads
+    _close_system_workers = SimMainWindow._close_system_workers
+    _close_system_final = SimMainWindow._close_system_final
 
     def __init__(self, app_config=None):
         super().__init__()
-        self.ui = Ui_Single_Cell_Sorting()
-        self.ui.setupUi(self)
+        # SIM 面板作为子控件铺满宿主（与 SimMainWindow 一样，setupUi 不改宿主本身），宿主套 SIM 窗口
+        # 样式表，字体和控件尺寸与真实窗口相同。宿主按 _SIM_PANEL_SIZE 显示，几何断言在与搬家前相同的
+        # 面板尺寸下检查。
+        panel = QtWidgets.QWidget(self)
+        self.ui = Ui_panel_sim()
+        self.ui.setupUi(panel)
+        self.ui.panel_sim = panel
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(panel)
+        self.setObjectName("zscan_test_host")
+        self.setStyleSheet(load_window_style(self.objectName()))
+        self.resize(*_SIM_PANEL_SIZE)
         self.sim_app_config = app_config if app_config is not None else AppConfig()
         self._zscan_test_config_dir = TemporaryDirectory()
         self.sim_app_config.config_path = str(
@@ -80,53 +98,53 @@ class _ZScanHost(QtWidgets.QWidget):
 
     # --- 委托被测方法 ---
     def setup_sim_zscan_module(self):
-        legacy_main.MainWindow.setup_sim_zscan_module(self)
+        SimMainWindow.setup_sim_zscan_module(self)
 
     def _init_zscan_module_from_config(self):
-        legacy_main.MainWindow._init_zscan_module_from_config(self)
+        SimMainWindow._init_zscan_module_from_config(self)
 
     def on_main_zscan_setting_changed(self, *args):
         self.setting_changed_calls += 1
-        legacy_main.MainWindow.on_main_zscan_setting_changed(self, *args)
+        SimMainWindow.on_main_zscan_setting_changed(self, *args)
 
     def on_main_zscan_direction_changed(self, *args):
-        legacy_main.MainWindow.on_main_zscan_direction_changed(self, *args)
+        SimMainWindow.on_main_zscan_direction_changed(self, *args)
 
     def _persist_main_zscan_config_from_ui(self):
-        legacy_main.MainWindow._persist_main_zscan_config_from_ui(self)
+        SimMainWindow._persist_main_zscan_config_from_ui(self)
 
     def persist_sim_app_config_from_ui(self):
-        legacy_main.MainWindow.persist_sim_app_config_from_ui(self)
+        SimMainWindow.persist_sim_app_config_from_ui(self)
 
     def _set_zscan_inputs_enabled(self, enabled):
-        legacy_main.MainWindow._set_zscan_inputs_enabled(self, enabled)
+        SimMainWindow._set_zscan_inputs_enabled(self, enabled)
 
     def _set_zscan_formal_controls_enabled(self, enabled):
-        legacy_main.MainWindow._set_zscan_formal_controls_enabled(self, enabled)
+        SimMainWindow._set_zscan_formal_controls_enabled(self, enabled)
 
     def _run_zscan_blocking(self, *args, **kwargs):
-        return legacy_main.MainWindow._run_zscan_blocking(self, *args, **kwargs)
+        return SimMainWindow._run_zscan_blocking(self, *args, **kwargs)
 
     def on_main_zscan_run_clicked(self):
-        legacy_main.MainWindow.on_main_zscan_run_clicked(self)
+        SimMainWindow.on_main_zscan_run_clicked(self)
 
     def _on_zscan_status(self, event, payload):
-        legacy_main.MainWindow._on_zscan_status(self, event, payload)
+        SimMainWindow._on_zscan_status(self, event, payload)
 
     def _on_zscan_move_success(self, result):
-        legacy_main.MainWindow._on_zscan_move_success(self, result)
+        SimMainWindow._on_zscan_move_success(self, result)
 
     def _on_zscan_move_error(self, message):
-        legacy_main.MainWindow._on_zscan_move_error(self, message)
+        SimMainWindow._on_zscan_move_error(self, message)
 
     def _on_zscan_move_finished(self):
-        legacy_main.MainWindow._on_zscan_move_finished(self)
+        SimMainWindow._on_zscan_move_finished(self)
 
     def poll_sim_stage_position(self, force=False):
-        legacy_main.MainWindow.poll_sim_stage_position(self, force=force)
+        SimMainWindow.poll_sim_stage_position(self, force=force)
 
     def setup_sim_z_position_widgets(self):
-        legacy_main.MainWindow.setup_sim_z_position_widgets(self)
+        SimMainWindow.setup_sim_z_position_widgets(self)
 
 
 class _FakeSignal:
@@ -182,27 +200,27 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         stack = ZScanConfig(enabled=True, select_focus_plane=False)
 
         self.assertEqual(
-            legacy_main.classify_sim_z_scan_acquisition(disabled, raw_only=False),
+            classify_sim_z_scan_acquisition(disabled, raw_only=False),
             "single",
         )
         self.assertEqual(
-            legacy_main.classify_sim_z_scan_acquisition(disabled, raw_only=True),
+            classify_sim_z_scan_acquisition(disabled, raw_only=True),
             "single",
         )
         self.assertEqual(
-            legacy_main.classify_sim_z_scan_acquisition(autofocus, raw_only=False),
+            classify_sim_z_scan_acquisition(autofocus, raw_only=False),
             "autofocus",
         )
         self.assertEqual(
-            legacy_main.classify_sim_z_scan_acquisition(autofocus, raw_only=True),
+            classify_sim_z_scan_acquisition(autofocus, raw_only=True),
             "autofocus",
         )
         self.assertEqual(
-            legacy_main.classify_sim_z_scan_acquisition(stack, raw_only=True),
+            classify_sim_z_scan_acquisition(stack, raw_only=True),
             "z_stack",
         )
         self.assertEqual(
-            legacy_main.classify_sim_z_scan_acquisition(stack, raw_only=False),
+            classify_sim_z_scan_acquisition(stack, raw_only=False),
             "blocked_z_stack",
         )
 
@@ -448,7 +466,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             host.setup_sim_zscan_module()
             layers = host.ui.spb_main_zscan_num_steps
 
-            with mock.patch.object(legacy_main, "save_app_config"):
+            with patch_window_global("save_app_config"):
                 layers.setValue(1001)
                 host.ui.cmb_main_zscan_direction.setCurrentIndex(
                     host.ui.cmb_main_zscan_direction.findData("center")
@@ -472,7 +490,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         host = _ZScanHost()
         try:
             host.setup_sim_zscan_module()
-            with mock.patch.object(legacy_main, "save_app_config"):
+            with patch_window_global("save_app_config"):
                 host.ui.cmb_main_zscan_direction.setCurrentIndex(
                     host.ui.cmb_main_zscan_direction.findData("center")
                 )
@@ -499,7 +517,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                         self.assertEqual(layers.value(), single_side_layers)
 
                         host.on_main_zscan_setting_changed()
-                        loaded = legacy_main.load_app_config(host.sim_app_config.config_path)
+                        loaded = load_app_config(host.sim_app_config.config_path)
                         self.assertEqual(loaded.z_scan.direction, direction)
                         self.assertEqual(loaded.z_scan.num_steps, 2 * single_side_layers)
                         self.assertEqual(loaded.config_version, CURRENT_CONFIG_VERSION)
@@ -507,8 +525,8 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                         self.assertTrue(loaded.z_scan.enabled)
                         self.assertFalse(loaded.z_scan.select_focus_plane)
 
-                        payload = {"sim_control": legacy_main.app_config_to_dict(loaded)}
-                        legacy_main.MainWindow.apply_loaded_sim_settings_payload(host, payload)
+                        payload = {"sim_control": app_config_to_dict(loaded)}
+                        SimMainWindow.apply_loaded_sim_settings_payload(host, payload)
                         self.assertEqual(host.ui.cmb_main_zscan_direction.currentData(), direction)
                         self.assertEqual(layers.value(), single_side_layers)
                         self.assertFalse(host.ui.chk_main_zscan_return.isChecked())
@@ -557,12 +575,12 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                         host.ui.cmb_main_zscan_direction.findData(direction)
                     )
                     self.assertIs(host.sim_app_config.z_scan.stability, settings)
-                    loaded = legacy_main.load_app_config(host.sim_app_config.config_path)
+                    loaded = load_app_config(host.sim_app_config.config_path)
                     self.assertEqual(loaded.z_scan.stability, settings)
                     self.assertEqual(loaded.z_scan.direction, direction)
 
-            payload = {"sim_control": legacy_main.app_config_to_dict(loaded)}
-            legacy_main.MainWindow.apply_loaded_sim_settings_payload(host, payload)
+            payload = {"sim_control": app_config_to_dict(loaded)}
+            SimMainWindow.apply_loaded_sim_settings_payload(host, payload)
             self.assertEqual(host.sim_app_config.z_scan.stability, settings)
         finally:
             host.close()
@@ -594,7 +612,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             for token in ("Center(Up)", "Center(Down)", "2N+1", "z0-N", "z0+N"):
                 self.assertIn(token, combo.toolTip())
             self.assertGreaterEqual(
-                _combo_text_width(combo), combo.fontMetrics().horizontalAdvance("Center(Down)"),
+                combo_text_width(combo), combo.fontMetrics().horizontalAdvance("Center(Down)"),
             )
             controls = (combo, host.ui.spb_main_zscan_step_nm,
                         host.ui.spb_main_zscan_num_steps, host.ui.cmb_main_zscan_exposure)
@@ -655,7 +673,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         try:
             host.setup_sim_zscan_module()
             host.sim_app_config.z_scan.start_um = 1234.5
-            with mock.patch.object(legacy_main, "save_app_config") as save_mock:
+            with patch_window_global("save_app_config") as save_mock:
                 host.ui.cmb_main_zscan_direction.setCurrentIndex(
                     host.ui.cmb_main_zscan_direction.findData("negative_z")
                 )
@@ -693,7 +711,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 host.ui.spb_main_zscan_num_steps.blockSignals(False)
                 host.ui.chk_main_zscan_capture.blockSignals(False)
 
-            with mock.patch.object(legacy_main, "save_app_config") as save_mock:
+            with patch_window_global("save_app_config") as save_mock:
                 host.persist_sim_app_config_from_ui()
 
             self.assertEqual(host.sim_app_config.z_scan.num_steps, 5)
@@ -709,10 +727,10 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             z_scan = ZScanConfig(num_steps=2)
             z_scan.select_focus_plane = False
             loaded = AppConfig(z_scan=z_scan)
-            payload = {"sim_control": legacy_main.app_config_to_dict(loaded)}
+            payload = {"sim_control": app_config_to_dict(loaded)}
 
-            with mock.patch.object(legacy_main, "save_app_config"):
-                legacy_main.MainWindow.apply_loaded_sim_settings_payload(host, payload)
+            with patch_window_global("save_app_config"):
+                SimMainWindow.apply_loaded_sim_settings_payload(host, payload)
 
             self.assertEqual(host.ui.spb_main_zscan_num_steps.value(), 3)
             self.assertFalse(host.ui.chk_main_zscan_capture.isChecked())
@@ -725,7 +743,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         try:
             host.setup_sim_zscan_module()
             host._loading_configure_settings = True
-            with mock.patch.object(legacy_main, "save_app_config") as save_mock:
+            with patch_window_global("save_app_config") as save_mock:
                 host.ui.spb_main_zscan_num_steps.setValue(9)
                 self.assertFalse(save_mock.called)  # 加载期不回写
         finally:
@@ -744,8 +762,8 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 with self.subTest(selected=selected):
                     cfg.select_focus_plane = selected
                     core_result = SimpleNamespace(as_dict=lambda: {"status": "complete", "completed_steps": 3})
-                    with mock.patch.object(legacy_main, "run_z_scan_stability_test", return_value=core_result) as core, \
-                            mock.patch.object(legacy_main, "ZStabilityTestWriter") as writer_class:
+                    with patch_window_global("run_z_scan_stability_test", return_value=core_result) as core, \
+                            patch_window_global("ZStabilityTestWriter") as writer_class:
                         writer = writer_class.return_value
                         writer.finish.return_value = {"save_status": "saved", "output_dir": "report"}
                         result = host._run_zscan_blocking(
@@ -778,8 +796,8 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 position_tolerance_um=0.05, stable_duration_ms=100.0, poll_interval_ms=10.0,
             )
             core_result = SimpleNamespace(as_dict=lambda: {"status": "complete"})
-            with mock.patch.object(legacy_main, "run_z_scan_stability_test", return_value=core_result) as core, \
-                    mock.patch.object(legacy_main, "ZStabilityTestWriter") as writer_class:
+            with patch_window_global("run_z_scan_stability_test", return_value=core_result) as core, \
+                    patch_window_global("ZStabilityTestWriter") as writer_class:
                 host._run_zscan_blocking(
                     SimpleNamespace(), cfg, Event(), mock.Mock(),
                     output_dir="report", task_id="fixed-test", simulation_mode=True,
@@ -814,8 +832,8 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             host.setup_sim_zscan_module()
             stage = SimpleNamespace(is_connected=True)
             cfg = host.sim_app_config.z_scan
-            with mock.patch.object(legacy_main, "run_z_scan_stability_test") as core, \
-                    mock.patch.object(legacy_main, "ZStabilityTestWriter") as writer_class:
+            with patch_window_global("run_z_scan_stability_test") as core, \
+                    patch_window_global("ZStabilityTestWriter") as writer_class:
                 writer_class.return_value.start.side_effect = OSError("report directory unavailable")
                 with self.assertRaisesRegex(OSError, "unavailable"):
                     host._run_zscan_blocking(
@@ -846,7 +864,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 try:
                     host.setup_sim_zscan_module()
                     setattr(host, busy_attr, object())
-                    with mock.patch.object(legacy_main.qw.QMessageBox, "information"):
+                    with mock.patch.object(QtWidgets.QMessageBox, "information"):
                         host.on_main_zscan_run_clicked()
                     host.stop_immediate_live_mode.assert_not_called()
                     host.ensure_sim_runtime.assert_not_called()
@@ -857,7 +875,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         try:
             host.setup_sim_zscan_module()
             host._immediate_live_active_or_pending.return_value = True
-            with mock.patch.object(legacy_main.qw.QMessageBox, "warning") as warning:
+            with mock.patch.object(QtWidgets.QMessageBox, "warning") as warning:
                 host.on_main_zscan_run_clicked()
             warning.assert_called_once()
             host.ensure_sim_runtime.assert_not_called()
@@ -871,7 +889,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             host.setup_sim_zscan_module()
             host.sim_preview_active = True
             host.stop_sim_preview.return_value = False
-            with mock.patch.object(legacy_main.qw.QMessageBox, "warning"):
+            with mock.patch.object(QtWidgets.QMessageBox, "warning"):
                 host.on_main_zscan_run_clicked()
             host.stop_sim_preview.assert_called_once_with(wait=True)
             host.ensure_sim_runtime.assert_not_called()
@@ -885,13 +903,13 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             host.setup_sim_zscan_module()
             host._zscan_move_in_progress = True
             host.sim_acquisition_controller = mock.Mock()
-            with mock.patch.object(legacy_main.qw.QMessageBox, "information"):
-                legacy_main.MainWindow.on_main_daq_test_clicked(host)
-            self.assertFalse(legacy_main.MainWindow.start_sim_preview(host))
-            legacy_main.MainWindow._activate_immediate_now(host, 1, 488)
-            legacy_main.MainWindow.on_immediate_ro_changed(host)
-            legacy_main.MainWindow.toggle_sim_slm_connection(host)
-            legacy_main.MainWindow.btn_sCMOS_connection_function(host)
+            with mock.patch.object(QtWidgets.QMessageBox, "information"):
+                SimMainWindow.on_main_daq_test_clicked(host)
+            self.assertFalse(SimMainWindow.start_sim_preview(host))
+            SimMainWindow._activate_immediate_now(host, 1, 488)
+            SimMainWindow.on_immediate_ro_changed(host)
+            SimMainWindow.toggle_sim_slm_connection(host)
+            SimMainWindow.btn_sCMOS_connection_function(host)
             host.ensure_sim_runtime.assert_not_called()
             self.assertEqual(host.sim_acquisition_controller.mock_calls, [])
         finally:
@@ -903,7 +921,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         try:
             host.setup_sim_zscan_module()
             host.sim_acquisition_in_progress = True
-            with mock.patch.object(legacy_main.qw.QMessageBox, "information") as info_mock:
+            with mock.patch.object(QtWidgets.QMessageBox, "information") as info_mock:
                 host.on_main_zscan_run_clicked()
             self.assertTrue(info_mock.called)
             self.assertFalse(getattr(host, "_zscan_move_in_progress"))
@@ -934,8 +952,8 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 stage_adapter=SimpleNamespace(is_connected=True),
                 connect_stage=mock.Mock(),
             )
-            with mock.patch.object(legacy_main, "QThread", _FakeThread), \
-                    mock.patch.object(legacy_main, "_ConnectWorker", _FakeConnectWorker):
+            with patch_window_global("QThread", _FakeThread), \
+                    patch_window_global("_ConnectWorker", _FakeConnectWorker):
                 host.on_main_zscan_run_clicked()
             self.assertTrue(host._zscan_move_in_progress)
             self.assertEqual(host.ui.btn_main_zscan_run.text(), "Cancel")
@@ -1045,12 +1063,12 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             host._zscan_move_in_progress = True
             host._zscan_move_stop_event = Event()
             close_event = mock.Mock()
-            legacy_main.MainWindow.closeEvent(host, close_event)
+            SimMainWindow.closeEvent(host, close_event)
             close_event.ignore.assert_called_once()
             close_event.accept.assert_not_called()
             self.assertTrue(host._zscan_move_stop_event.is_set())
             self.assertTrue(host._zscan_close_pending)
-            with mock.patch.object(legacy_main.QTimer, "singleShot") as later:
+            with mock.patch.object(QtCore.QTimer, "singleShot") as later:
                 host._on_zscan_move_finished()
             self.assertFalse(host._zscan_close_pending)
             later.assert_called_once_with(0, host.close)
@@ -1151,7 +1169,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             )
             host.poll_sim_stage_position(force=True)
             self.assertEqual(host.ui.lbl_z_position_value.text(), "4138.06 um")
-            legacy_main.MainWindow.slot_handle_sim_z_scan_complete(host, 4137.96, [])
+            SimMainWindow.slot_handle_sim_z_scan_complete(host, 4137.96, [])
             self.assertEqual(host.ui.lbl_z_position_value.text(), "4137.96 um")
             for phase in ("pre_capture_check", "capture_monitor", "post_capture_check", "position_check_passed"):
                 host._on_zscan_status(phase, {"position_um": 4137.86, "error_nm": 0.0, "plane_index": 2})
@@ -1168,9 +1186,9 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                 stop=mock.Mock(), shutdown=mock.Mock(),
             )
             event = mock.Mock()
-            with mock.patch.object(legacy_main.QTimer, "singleShot") as later:
-                legacy_main.MainWindow.closeEvent(host, event)
-                legacy_main.MainWindow.closeEvent(host, event)
+            with mock.patch.object(QtCore.QTimer, "singleShot") as later:
+                SimMainWindow.closeEvent(host, event)
+                SimMainWindow.closeEvent(host, event)
             self.assertEqual(event.ignore.call_count, 2)
             event.accept.assert_not_called()
             host.sim_acquisition_controller.stop.assert_called_once()
@@ -1191,7 +1209,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             ]
             for event, payload, status_text, detail in cases:
                 with self.subTest(event=event):
-                    legacy_main.MainWindow.slot_handle_sim_acquisition_status(host, event, payload)
+                    SimMainWindow.slot_handle_sim_acquisition_status(host, event, payload)
                     self.assertIn(status_text, host.ui.lbl_main_zscan_status.text())
                     self.assertIn(detail, host.ui.lbl_main_zscan_status.toolTip())
         finally:

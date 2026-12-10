@@ -1,4 +1,12 @@
-import importlib
+"""共用 SIM 主界面的 SIM 面板（``Ui_panel_sim``）：相机连接、SIM9 按钮、SLM 两行布局和波长下拉。
+
+只测 SIM，放在 ``tests/`` 根目录，不导入微流控主窗口。宿主用 ``SimMainWindow._build_content``
+建出和 ``SimMainWindow`` 一样的控件树（SIM 面板放进可滚动区域、套 SIM 窗口样式表），方法调用
+``SimMainWindow`` 上的函数。需要微流控主窗口的部分（高速相机显示组、微流控表单不含相机设置、
+SIM9 按钮在微流控两列布局滚动区里的可达性）在
+``tests/microfluidics/test_main_window_sim_footer_integration.py``。
+"""
+
 import sys
 import types
 import unittest
@@ -6,19 +14,14 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtWidgets
 
-from .test_ui_regressions import load_windows_gui_fonts
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CONTROL_ROOT = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-if str(CONTROL_ROOT) not in sys.path:
-    sys.path.insert(0, str(CONTROL_ROOT))
 
-sys.modules.setdefault("MCUTriggerThread", types.ModuleType("MCUTriggerThread"))
-sys.modules.setdefault("mvsdk", types.ModuleType("mvsdk"))
-sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
+from sim_control.main_window import SimMainWindow  # noqa: E402
+from sim_control.ui_sim_main_panel import Ui_panel_sim  # noqa: E402
+from tests.sim_main_window_support import load_windows_gui_fonts  # noqa: E402
 
 
 class SimFooterHarmonizationTests(unittest.TestCase):
@@ -28,17 +31,15 @@ class SimFooterHarmonizationTests(unittest.TestCase):
         load_windows_gui_fonts()
 
     def test_sim_camera_connection_sits_above_sim_configuration(self):
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
-
         host = QtWidgets.QWidget()
         self.addCleanup(host.close)
-        ui = Ui_Single_Cell_Sorting()
-        ui.setupUi(host)
+        SimMainWindow._build_content(host)
+        ui = host.ui
         host.show()
         self.app.processEvents()
 
-        self.assertTrue(ui.panel_fast_camera.isAncestorOf(ui.grp_realTimeLiveView))
-        self.assertTrue(ui.grp_realTimeLiveView.isAncestorOf(ui.spb_fastCamera_displayGray_max))
+        # 高速相机显示组（panel_fast_camera / grp_realTimeLiveView）的两条断言是微流控控件，拆到了
+        # tests/microfluidics/test_main_window_sim_footer_integration.py。
         controls = (ui.grp_hardvareConnection_sCMOS, ui.btn_sim9_acquire, ui.grp_simConfiguration)
         for control in controls:
             self.assertTrue(ui.panel_sim.isAncestorOf(control), control.objectName())
@@ -51,11 +52,12 @@ class SimFooterHarmonizationTests(unittest.TestCase):
         self.assertTrue(ui.grp_hardvareConnection_sCMOS.isAncestorOf(ui.btn_sCMOS_live))
 
     def test_main_ui_hosts_connection_and_live_ui_hosts_all_camera_settings(self):
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
         from sim_control.live_view import SimLiveViewWindow
 
+        # 主界面的 SIM 控件现在都在 SIM 面板表单里；微流控表单的同样检查在
+        # tests/microfluidics/test_main_window_sim_footer_integration.py。
         host = QtWidgets.QWidget()
-        ui = Ui_Single_Cell_Sorting()
+        ui = Ui_panel_sim()
         ui.setupUi(host)
 
         live = SimLiveViewWindow(host)
@@ -70,24 +72,20 @@ class SimFooterHarmonizationTests(unittest.TestCase):
                 self.assertTrue(live.ui.group_camera_settings.isAncestorOf(getattr(live.ui, name)))
 
     def test_static_sim9_button_stays_in_acquisition_group_and_fires_once(self):
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
-
-        legacy_main = importlib.import_module("control_wangbo.main")
-
         class RuntimeControlHost(QtWidgets.QWidget):
             def __init__(self):
                 super().__init__()
-                self.ui = Ui_Single_Cell_Sorting()
-                self.ui.setupUi(self)
+                # 和 SimMainWindow 一样建窗口内容（SIM 面板、滚动区、窗口样式表），self.ui.panel_sim 是面板。
+                SimMainWindow._build_content(self)
                 self.raw_acquire_calls = []
                 # _build_... 现按本机红光（默认 638）填充波长下拉并接红光切换下拉。
                 self.sim_app_config = types.SimpleNamespace(red_laser_nm=638)
 
             def _reset_immediate_ro_dropdown(self):
-                legacy_main.MainWindow._reset_immediate_ro_dropdown(self)
+                SimMainWindow._reset_immediate_ro_dropdown(self)
 
             def _update_immediate_ro_dropdown_tooltip(self, text=None):
-                legacy_main.MainWindow._update_immediate_ro_dropdown_tooltip(self, text)
+                SimMainWindow._update_immediate_ro_dropdown_tooltip(self, text)
 
             def _on_main_red_laser_changed(self, *_args):
                 pass
@@ -108,7 +106,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
             self.assertIs(button.parentWidget(), host.ui.btn_single_capture.parentWidget())
             self.assertIs(button.parentWidget(), host.ui.btn_widefield_acquire.parentWidget())
 
-            legacy_main.MainWindow._build_sim_immediate_and_acquire_controls(host)
+            SimMainWindow._build_sim_immediate_and_acquire_controls(host)
             host.show()
             self.app.processEvents()
             self.assertTrue(button.isVisible())
@@ -119,49 +117,26 @@ class SimFooterHarmonizationTests(unittest.TestCase):
         finally:
             host.close()
 
-    def test_static_sim9_button_is_reachable_in_scroll_content(self):
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
-
-        legacy_main = importlib.import_module("control_wangbo.main")
-
-        host = QtWidgets.QWidget()
-        ui = Ui_Single_Cell_Sorting()
-        try:
-            scroll_area, content_widget = legacy_main.setup_scrollable_cellsorting_ui(host, ui)
-            button = ui.btn_sim9_acquire
-            self.assertTrue(content_widget.isAncestorOf(button))
-            host.resize(900, 600)
-            host.show()
-            self.app.processEvents()
-            scroll_area.ensureWidgetVisible(button)
-            self.app.processEvents()
-            viewport = scroll_area.viewport()
-            self.assertTrue(viewport.rect().contains(QtCore.QRect(
-                button.mapTo(viewport, QtCore.QPoint()), button.size(),
-            )))
-        finally:
-            host.close()
+    # test_static_sim9_button_is_reachable_in_scroll_content（微流控两列布局的滚动区）搬到了
+    # tests/microfluidics/test_main_window_sim_footer_integration.py。
 
     def test_static_slm_two_row_layout_and_wiring(self):
         """检查 SLM 两行布局、图案下拉伸缩和运行时接线。"""
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
-
-        legacy_main = importlib.import_module("control_wangbo.main")
         activated_calls = []
 
         class RuntimeControlHost(QtWidgets.QWidget):
             def __init__(self):
                 super().__init__()
-                self.ui = Ui_Single_Cell_Sorting()
-                self.ui.setupUi(self)
+                # 和 SimMainWindow 一样建窗口内容（SIM 面板、滚动区、窗口样式表），self.ui 是 SIM 面板的 Ui 对象。
+                SimMainWindow._build_content(self)
                 # _build_... 现按本机红光（默认 638）填充波长下拉并接红光切换下拉。
                 self.sim_app_config = types.SimpleNamespace(red_laser_nm=638)
 
             def _reset_immediate_ro_dropdown(self):
-                legacy_main.MainWindow._reset_immediate_ro_dropdown(self)
+                SimMainWindow._reset_immediate_ro_dropdown(self)
 
             def _update_immediate_ro_dropdown_tooltip(self, text=None):
-                legacy_main.MainWindow._update_immediate_ro_dropdown_tooltip(self, text)
+                SimMainWindow._update_immediate_ro_dropdown_tooltip(self, text)
 
             def _on_main_red_laser_changed(self, *_args):
                 pass
@@ -204,7 +179,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
             self.assertGreaterEqual(ui.btn_SLM_connection.minimumWidth(), 112)
             self.assertGreaterEqual(ui.btn_SLM_refresh.minimumWidth(), 64)
 
-            legacy_main.MainWindow._build_sim_immediate_and_acquire_controls(host)
+            SimMainWindow._build_sim_immediate_and_acquire_controls(host)
             ui.tabWidget_simConfiguration.setCurrentWidget(ui.tab_sim_slm)
             host.show()
             self.app.processEvents()
@@ -231,7 +206,6 @@ class SimFooterHarmonizationTests(unittest.TestCase):
 
     def test_immediate_ro_dropdown_allows_647_item_for_638_wavelength_only(self):
         """638 nm 可选择兼容的 647 nm 图案，561 nm 隐藏该图案。"""
-        legacy_main = importlib.import_module("control_wangbo.main")
 
         def _populate_for_wavelength(wavelength):
             combo = QtWidgets.QComboBox()
@@ -248,7 +222,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
                 ],
                 _update_immediate_ro_dropdown_tooltip=lambda _text=None: None,
             )
-            legacy_main.MainWindow.refresh_immediate_ro_dropdown(host)
+            SimMainWindow.refresh_immediate_ro_dropdown(host)
             return combo
 
         combo_638 = _populate_for_wavelength(638)
@@ -262,27 +236,25 @@ class SimFooterHarmonizationTests(unittest.TestCase):
         self.assertEqual(combo_561.count(), 2)
 
     def test_static_laser_dropdown_populated_and_single_callback(self):
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
         from sim_control.live_view import SimLiveViewWindow
 
-        legacy_main = importlib.import_module("control_wangbo.main")
         change_calls = []
 
         class RuntimeControlHost(QtWidgets.QWidget):
             def __init__(self):
                 super().__init__()
-                self.ui = Ui_Single_Cell_Sorting()
-                self.ui.setupUi(self)
+                # 和 SimMainWindow 一样建窗口内容（SIM 面板、滚动区、窗口样式表），self.ui 是 SIM 面板的 Ui 对象。
+                SimMainWindow._build_content(self)
                 self.live = SimLiveViewWindow(self)
                 self.ui.cmb_sCMOS_laser = self.live.ui.cmb_sCMOS_laser
                 # 638 机器：supported_lasers_for(638) == (405, 488, 561, 638)，与下方断言一致。
                 self.sim_app_config = types.SimpleNamespace(red_laser_nm=638)
 
             def _reset_immediate_ro_dropdown(self):
-                legacy_main.MainWindow._reset_immediate_ro_dropdown(self)
+                SimMainWindow._reset_immediate_ro_dropdown(self)
 
             def _update_immediate_ro_dropdown_tooltip(self, text=None):
-                legacy_main.MainWindow._update_immediate_ro_dropdown_tooltip(self, text)
+                SimMainWindow._update_immediate_ro_dropdown_tooltip(self, text)
 
             def _on_main_red_laser_changed(self, *_args):
                 pass
@@ -298,7 +270,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
 
         host = RuntimeControlHost()
         try:
-            legacy_main.MainWindow._build_sim_immediate_and_acquire_controls(host)
+            SimMainWindow._build_sim_immediate_and_acquire_controls(host)
             combo = host.ui.cmb_sCMOS_laser
             self.assertEqual(combo.count(), 4)
             self.assertEqual(

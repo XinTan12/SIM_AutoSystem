@@ -6,9 +6,12 @@
     3. 主界面红光机器切换的统一 helper（``_apply_sim_red_laser_options``）按红光重建波长选项；
     4. 红光切换的忙碌互锁（worker 活动时拒绝并恢复控件、不部分写入）；
     5. 红光切换不提前写 ``selected_laser_nm``，而是委托 ``on_sim_camera_setting_changed``。
+
+维护要点：
+    - 只测 SIM，放在 ``tests/`` 根目录：GUI 测试的 host 装共用 SIM 面板 ``Ui_panel_sim``，
+      调共用 SIM 主界面 ``SimMainWindow`` 的真实方法，不导入微流控主窗口。
 """
 
-import importlib
 import sys
 import types
 import unittest
@@ -17,16 +20,9 @@ from pathlib import Path
 from PyQt5 import QtWidgets
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CONTROL_ROOT = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-if str(CONTROL_ROOT) not in sys.path:
-    sys.path.insert(0, str(CONTROL_ROOT))
-
-sys.modules.setdefault("MCUTriggerThread", types.ModuleType("MCUTriggerThread"))
-sys.modules.setdefault("mvsdk", types.ModuleType("mvsdk"))
-sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
 
 
 class RedLaserDataContractTests(unittest.TestCase):
@@ -112,15 +108,16 @@ class RedLaserWaveformTests(unittest.TestCase):
 
 
 class _RedLaserHost(QtWidgets.QWidget):
-    """复用 control_wangbo/main.py 真实方法的轻量 host，专测红光切换接线与互锁。"""
+    """复用共用 SIM 主界面 ``SimMainWindow`` 真实方法的轻量 host，专测红光切换接线与互锁。"""
 
-    def __init__(self, legacy_main, red_laser_nm=638, selected_laser_nm=488):
+    def __init__(self, window_class, red_laser_nm=638, selected_laser_nm=488):
         super().__init__()
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
         from sim_control.live_view import SimLiveViewWindow
+        from sim_control.ui_sim_main_panel import Ui_panel_sim
 
-        self._legacy_main = legacy_main
-        self.ui = Ui_Single_Cell_Sorting()
+        self._window_class = window_class
+        # 共用 SIM 面板的控件（红光下拉、recon 波长下拉、DAQ 标签、SLM 图案下拉等）。
+        self.ui = Ui_panel_sim()
         self.ui.setupUi(self)
         self.live_view = SimLiveViewWindow(self)
         self.ui.cmb_sCMOS_laser = self.live_view.ui.cmb_sCMOS_laser
@@ -137,28 +134,28 @@ class _RedLaserHost(QtWidgets.QWidget):
         self._cam_connect_thread = None
         self.camera_setting_changed_calls = 0
 
-    # ---- 绑定 main.py 真实方法 ----
+    # ---- 绑定 SimMainWindow 真实方法 ----
     def _apply_sim_red_laser_options(self, red_laser_nm):
-        self._legacy_main.MainWindow._apply_sim_red_laser_options(self, red_laser_nm)
+        self._window_class._apply_sim_red_laser_options(self, red_laser_nm)
 
     def _sim_runtime_busy(self):
-        return self._legacy_main.MainWindow._sim_runtime_busy(self)
+        return self._window_class._sim_runtime_busy(self)
 
     def _on_main_red_laser_changed(self, *args):
-        self._legacy_main.MainWindow._on_main_red_laser_changed(self, *args)
+        self._window_class._on_main_red_laser_changed(self, *args)
 
     def _build_sim_immediate_and_acquire_controls(self):
-        self._legacy_main.MainWindow._build_sim_immediate_and_acquire_controls(self)
+        self._window_class._build_sim_immediate_and_acquire_controls(self)
 
     # ---- 桩：记录委托，避免触碰真实 SLM/相机/preview ----
     def on_sim_camera_setting_changed(self, *args):
         self.camera_setting_changed_calls += 1
 
     def _reset_immediate_ro_dropdown(self):
-        self._legacy_main.MainWindow._reset_immediate_ro_dropdown(self)
+        self._window_class._reset_immediate_ro_dropdown(self)
 
     def _update_immediate_ro_dropdown_tooltip(self, text=None):
-        self._legacy_main.MainWindow._update_immediate_ro_dropdown_tooltip(self, text)
+        self._window_class._update_immediate_ro_dropdown_tooltip(self, text)
 
     def on_immediate_ro_changed(self, _index=None):
         pass
@@ -170,14 +167,16 @@ class _RedLaserHost(QtWidgets.QWidget):
 class RedLaserSwitchGuiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        from sim_control.main_window import SimMainWindow
+
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-        cls.legacy_main = importlib.import_module("control_wangbo.main")
+        cls.window_class = SimMainWindow
 
     def _wavelength_items(self, combo):
         return [combo.itemData(i) for i in range(combo.count())]
 
     def test_apply_red_laser_options_rebuilds_dropdowns_and_label(self):
-        host = _RedLaserHost(self.legacy_main, red_laser_nm=638)
+        host = _RedLaserHost(self.window_class, red_laser_nm=638)
         try:
             host._build_sim_immediate_and_acquire_controls()
             # 启动默认 638 机器：采集/recon/red 下拉就位。
@@ -195,7 +194,7 @@ class RedLaserSwitchGuiTests(unittest.TestCase):
             host.close()
 
     def test_sim_runtime_busy_detects_each_worker(self):
-        host = _RedLaserHost(self.legacy_main)
+        host = _RedLaserHost(self.window_class)
         try:
             self.assertFalse(host._sim_runtime_busy())
             for flag, value in (
@@ -214,10 +213,10 @@ class RedLaserSwitchGuiTests(unittest.TestCase):
             host.close()
 
     def test_red_switch_rejected_when_busy_and_restores_control(self):
-        host = _RedLaserHost(self.legacy_main, red_laser_nm=638)
+        host = _RedLaserHost(self.window_class, red_laser_nm=638)
         # 屏蔽模态弹窗。
-        original_info = self.legacy_main.qw.QMessageBox.information
-        self.legacy_main.qw.QMessageBox.information = staticmethod(lambda *a, **k: None)
+        original_info = QtWidgets.QMessageBox.information
+        QtWidgets.QMessageBox.information = staticmethod(lambda *a, **k: None)
         try:
             host._build_sim_immediate_and_acquire_controls()
             host.sim_acquisition_in_progress = True  # worker 忙碌
@@ -232,11 +231,11 @@ class RedLaserSwitchGuiTests(unittest.TestCase):
             self.assertEqual(host.ui.cmb_main_red_laser.currentData(), 638)
             self.assertEqual(host.camera_setting_changed_calls, 0)
         finally:
-            self.legacy_main.qw.QMessageBox.information = original_info
+            QtWidgets.QMessageBox.information = original_info
             host.close()
 
     def test_red_switch_not_busy_writes_red_only_and_delegates(self):
-        host = _RedLaserHost(self.legacy_main, red_laser_nm=638, selected_laser_nm=488)
+        host = _RedLaserHost(self.window_class, red_laser_nm=638, selected_laser_nm=488)
         try:
             host._build_sim_immediate_and_acquire_controls()
             idx647 = host.ui.cmb_main_red_laser.findData(647)

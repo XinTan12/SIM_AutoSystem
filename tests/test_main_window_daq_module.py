@@ -1,7 +1,7 @@
 """主 GUI DAQ 页的回归测试。
 
-复用 ``test_main_window_zscan_module`` 的 stub/host 模式：持有真实 Ui 的 QWidget 宿主，把待测
-``MainWindow`` 方法以 ``legacy_main.MainWindow.<m>(host)`` 直接调用，外部依赖打桩。
+复用 ``test_main_window_zscan_module`` 的 stub/host 模式：持有 SIM 面板表单（``Ui_panel_sim``）的
+QWidget 宿主，把待测 ``SimMainWindow`` 方法以 ``SimMainWindow.<m>(host)`` 直接调用，外部依赖打桩。
 
 覆盖：控件存在、8 路线位下拉从配置初始化、测试目标下拉（5 脉冲 + SIM采集 + SLM激活时序）、
 页签位置、幂等、配置改值往返（写回 + 落盘 + 同步
@@ -9,7 +9,6 @@ controller + 刷新摘要）、DAQ 测试按钮的 B1 安全互锁（关 immedia
 与 SIM9 采集互斥。注意：用 ``_PulseTestWorker`` / ``QThread`` 的 fake 替身，断言状态转换而不真正跑硬件。
 """
 
-import importlib
 import sys
 import tempfile
 import types
@@ -19,21 +18,20 @@ from unittest import mock
 
 from PyQt5 import QtCore, QtWidgets
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CONTROL_ROOT = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
-for _p in (PROJECT_ROOT, CONTROL_ROOT):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-sys.modules.setdefault("MCUTriggerThread", types.ModuleType("MCUTriggerThread"))
-sys.modules.setdefault("mvsdk", types.ModuleType("mvsdk"))
-sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
-
-from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting  # noqa: E402
-from .test_ui_regressions import _combo_text_width, _wait_for_qt_condition, load_windows_gui_fonts  # noqa: E402
+from sim_control.config_store import app_config_to_dict  # noqa: E402
+from sim_control.main_window import SimMainWindow, load_window_style  # noqa: E402
 from sim_control.models import AppConfig  # noqa: E402
-
-legacy_main = importlib.import_module("control_wangbo.main")
+from sim_control.ui_sim_main_panel import Ui_panel_sim  # noqa: E402
+from tests.sim_main_window_support import (  # noqa: E402
+    combo_text_width as _combo_text_width,
+    load_windows_gui_fonts,
+    patch_window_global,
+    wait_for_qt_condition as _wait_for_qt_condition,
+)
 
 
 class _FakeSignal:
@@ -91,12 +89,15 @@ class _FakePulseWorker:
 
 
 class _DaqHost(QtWidgets.QWidget):
-    """持有真实 Ui 的宿主；DAQ 模块方法委托给 MainWindow，外部依赖打桩。"""
+    """持有 SIM 面板表单的宿主；DAQ 模块方法委托给 SimMainWindow，外部依赖打桩。"""
 
     def __init__(self, app_config=None):
         super().__init__()
-        self.ui = Ui_Single_Cell_Sorting()
+        self.ui = Ui_panel_sim()
         self.ui.setupUi(self)
+        # SIM 面板表单不带样式表（正式界面的样式表挂在窗口上）；套同一份窗口样式表，字体和控件内边距
+        # 与正式界面一致（搬家前宿主装的是整张微流控表单，样式表随表单一起来）。
+        self.setStyleSheet(load_window_style(self.objectName()))
         self.sim_app_config = app_config if app_config is not None else AppConfig()
         # 测试隔离：配置落盘指向临时文件，避免改值触发的 save_app_config 写到真实 config。
         self.sim_app_config.config_path = str(Path(tempfile.gettempdir()) / "sim_daq_module_test_config.json")
@@ -116,44 +117,44 @@ class _DaqHost(QtWidgets.QWidget):
 
     # --- 委托被测方法 ---
     def setup_sim_daq_module(self):
-        legacy_main.MainWindow.setup_sim_daq_module(self)
+        SimMainWindow.setup_sim_daq_module(self)
 
     def _init_daq_module_from_config(self):
-        legacy_main.MainWindow._init_daq_module_from_config(self)
+        SimMainWindow._init_daq_module_from_config(self)
 
     def _refresh_main_daq_test_targets(self):
-        legacy_main.MainWindow._refresh_main_daq_test_targets(self)
+        SimMainWindow._refresh_main_daq_test_targets(self)
 
     def _daq_test_role_for_wavelength(self, wavelength_nm):
-        return legacy_main.MainWindow._daq_test_role_for_wavelength(self, wavelength_nm)
+        return SimMainWindow._daq_test_role_for_wavelength(self, wavelength_nm)
 
     def _select_daq_test_target_for_wavelength(self):
-        legacy_main.MainWindow._select_daq_test_target_for_wavelength(self)
+        SimMainWindow._select_daq_test_target_for_wavelength(self)
 
     def on_main_daq_setting_changed(self, *args):
-        legacy_main.MainWindow.on_main_daq_setting_changed(self, *args)
+        SimMainWindow.on_main_daq_setting_changed(self, *args)
 
     def _persist_main_daq_config_from_ui(self):
-        legacy_main.MainWindow._persist_main_daq_config_from_ui(self)
+        SimMainWindow._persist_main_daq_config_from_ui(self)
 
     def _set_main_daq_inputs_enabled(self, enabled):
-        legacy_main.MainWindow._set_main_daq_inputs_enabled(self, enabled)
+        SimMainWindow._set_main_daq_inputs_enabled(self, enabled)
 
     def _apply_sim_red_laser_options(self, red_laser_nm):
         # Load 回填会先按机器红光重建"按红光"的 UI 选项（纯 UI、全程 blockSignals）。
-        legacy_main.MainWindow._apply_sim_red_laser_options(self, red_laser_nm)
+        SimMainWindow._apply_sim_red_laser_options(self, red_laser_nm)
 
     def on_main_daq_test_clicked(self):
-        legacy_main.MainWindow.on_main_daq_test_clicked(self)
+        SimMainWindow.on_main_daq_test_clicked(self)
 
     def _on_main_daq_test_success(self, message):
-        legacy_main.MainWindow._on_main_daq_test_success(self, message)
+        SimMainWindow._on_main_daq_test_success(self, message)
 
     def _on_main_daq_test_error(self, message):
-        legacy_main.MainWindow._on_main_daq_test_error(self, message)
+        SimMainWindow._on_main_daq_test_error(self, message)
 
     def _on_main_daq_test_finished(self):
-        legacy_main.MainWindow._on_main_daq_test_finished(self)
+        SimMainWindow._on_main_daq_test_finished(self)
 
 
 def _fake_controller():
@@ -370,7 +371,7 @@ class MainWindowDaqModuleTests(unittest.TestCase):
             # 给某线位下拉新增并切换到一个新值，触发 currentTextChanged → on_main_daq_setting_changed
             combo = host.ui.cmb_main_daq_slm_enable
             combo.addItem("Dev1/port0/line7")
-            with mock.patch.object(legacy_main, "save_app_config") as save_cfg:
+            with patch_window_global("save_app_config") as save_cfg:
                 combo.setCurrentText("Dev1/port0/line7")
             self.assertEqual(host.sim_app_config.daq.slm_enable_line, "Dev1/port0/line7")
             save_cfg.assert_called()
@@ -387,8 +388,8 @@ class MainWindowDaqModuleTests(unittest.TestCase):
         host.sim_preview_active = True
         try:
             host.setup_sim_daq_module()
-            with mock.patch.object(legacy_main, "_PulseTestWorker", _FakePulseWorker), \
-                 mock.patch.object(legacy_main, "QThread", _FakeThread):
+            with patch_window_global("_PulseTestWorker", _FakePulseWorker), \
+                 patch_window_global("QThread", _FakeThread):
                 host.on_main_daq_test_clicked()
             # B1：关找样品激光（不重置下拉）+ 暂停 preview，记 resume 标志，按钮转 Cancel。
             host.stop_immediate_live_mode.assert_called_with(reset_dropdown=False)
@@ -409,9 +410,9 @@ class MainWindowDaqModuleTests(unittest.TestCase):
         host.sim_acquisition_in_progress = True
         try:
             host.setup_sim_daq_module()
-            with mock.patch.object(legacy_main.qw, "QMessageBox") as msgbox, \
-                 mock.patch.object(legacy_main, "_PulseTestWorker", _FakePulseWorker), \
-                 mock.patch.object(legacy_main, "QThread", _FakeThread):
+            with mock.patch.object(QtWidgets, "QMessageBox") as msgbox, \
+                 patch_window_global("_PulseTestWorker", _FakePulseWorker), \
+                 patch_window_global("QThread", _FakeThread):
                 host.on_main_daq_test_clicked()
             msgbox.information.assert_called()
             self.assertIsNone(getattr(host, "_daq_test_thread", None))
@@ -429,8 +430,8 @@ class MainWindowDaqModuleTests(unittest.TestCase):
         host.ensure_sim_reconstruction_worker = mock.Mock(name="ensure_recon_worker")
         host.refresh_sim_settings_summary = mock.Mock(name="refresh_summary")
         # apply_loaded_sim_settings_payload 还会回填 recon/zscan 控件——绑定其委托（不需提前 setup）。
-        host._init_recon_module_from_config = lambda: legacy_main.MainWindow._init_recon_module_from_config(host)
-        host._init_zscan_module_from_config = lambda: legacy_main.MainWindow._init_zscan_module_from_config(host)
+        host._init_recon_module_from_config = lambda: SimMainWindow._init_recon_module_from_config(host)
+        host._init_zscan_module_from_config = lambda: SimMainWindow._init_zscan_module_from_config(host)
         try:
             host.setup_sim_daq_module()
             # 构造一份 DAQ 线位不同（slm_enable line0→line3）的待加载配置。
@@ -446,9 +447,9 @@ class MainWindowDaqModuleTests(unittest.TestCase):
                 laser_561_line="Dev1/port0/line11",
                 laser_red_line="Dev1/port0/line12",
             )
-            payload = {"sim_control": legacy_main.app_config_to_dict(loaded)}
-            with mock.patch.object(legacy_main, "save_app_config"):
-                legacy_main.MainWindow.apply_loaded_sim_settings_payload(host, payload)
+            payload = {"sim_control": app_config_to_dict(loaded)}
+            with patch_window_global("save_app_config"):
+                SimMainWindow.apply_loaded_sim_settings_payload(host, payload)
             # DAQ 控件回填到加载值。
             self.assertEqual(host.ui.cmb_main_daq_slm_enable.currentText(), "Dev1/port0/line3")
             # controller DAQ 同步 + 常驻 recon worker 同步（B6 经 ensure_worker）。
@@ -463,8 +464,8 @@ class MainWindowDaqModuleTests(unittest.TestCase):
         host.sim_camera_connected = True
         try:
             host.setup_sim_daq_module()
-            with mock.patch.object(legacy_main, "_PulseTestWorker", _FakePulseWorker), \
-                 mock.patch.object(legacy_main, "QThread", _FakeThread):
+            with patch_window_global("_PulseTestWorker", _FakePulseWorker), \
+                 patch_window_global("QThread", _FakeThread):
                 host.on_main_daq_test_clicked()
                 worker = host._daq_test_worker
                 self.assertIsNotNone(worker)

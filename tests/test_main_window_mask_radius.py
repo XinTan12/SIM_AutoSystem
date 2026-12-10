@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import sys
 import time
 import types
@@ -10,27 +9,30 @@ from unittest import mock
 
 from PyQt5 import QtTest, QtWidgets
 
-ROOT = Path(__file__).resolve().parents[2]
-for root in (ROOT, ROOT / "systems" / "microfluidics" / "control_wangbo"):
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-for name in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):
-    sys.modules.setdefault(name, types.ModuleType(name))
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from sim_control.legacy_settings import merge_legacy_sim_control_payload  # noqa: E402
+from sim_control.main_window import SimMainWindow, load_window_style  # noqa: E402
+from tests.sim_main_window_support import patch_window_global  # noqa: E402
 
 
 class MaskRadiusGuiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-        cls.main = importlib.import_module("control_wangbo.main")
 
     def make_host(self, radius=None):
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
         from sim_control.models import AppConfig
+        from sim_control.ui_sim_main_panel import Ui_panel_sim
 
         host = QtWidgets.QWidget()
-        host.ui = Ui_Single_Cell_Sorting()
+        host.ui = Ui_panel_sim()
         host.ui.setupUi(host)
+        # SIM 面板表单不带样式表（正式界面的样式表挂在窗口上）；套同一份窗口样式表，字体和控件内边距
+        # 与正式界面一致（搬家前宿主装的是整张微流控表单，样式表随表单一起来）。
+        host.setStyleSheet(load_window_style(host.objectName()))
         host.sim_app_config = AppConfig()
         host.sim_app_config.backend.simulation_mode = True
         host.sim_acquisition_in_progress = False
@@ -47,7 +49,7 @@ class MaskRadiusGuiTests(unittest.TestCase):
             "_normal_sim_save_folder", "_on_sim_hardware_command_thread_finished",
             "_on_sim_device_refresh_thread_finished",
         ):
-            setattr(host, name, types.MethodType(getattr(self.main.MainWindow, name), host))
+            setattr(host, name, types.MethodType(getattr(SimMainWindow, name), host))
         for name in (
             "on_sim_camera_setting_changed", "_on_main_red_laser_changed", "on_immediate_ro_changed",
             "trigger_sim_raw_9frame_acquisition", "stop_immediate_live_mode",
@@ -59,13 +61,13 @@ class MaskRadiusGuiTests(unittest.TestCase):
         ):
             setattr(host, name, mock.Mock())
         host._immediate_live_active_or_pending = lambda: False
-        host._coerce_sim_save_next_number = types.MethodType(self.main.MainWindow._coerce_sim_save_next_number, host)
+        host._coerce_sim_save_next_number = types.MethodType(SimMainWindow._coerce_sim_save_next_number, host)
         host.sim_acquisition_controller = mock.Mock()
         host.sim_acquisition_controller.repertoire_profile = (
             types.SimpleNamespace(mask_radius_mm=radius) if radius is not None else None
         )
         host.sim_acquisition_controller.list_immediate_dropdown_running_orders.return_value = []
-        self.main.MainWindow._build_sim_immediate_and_acquire_controls(host)
+        SimMainWindow._build_sim_immediate_and_acquire_controls(host)
         self.addCleanup(host.close)
         return host
 
@@ -77,7 +79,7 @@ class MaskRadiusGuiTests(unittest.TestCase):
         self.assertIsNone(getattr(host, name, None))
 
     def test_startup_discovers_slm_even_when_camera_is_absent_or_probe_fails(self):
-        window = self.main.MainWindow
+        window = SimMainWindow
         for error in (None, RuntimeError("Camera SDK unavailable")):
             with self.subTest(error=error):
                 host = self.make_host()
@@ -115,15 +117,15 @@ class MaskRadiusGuiTests(unittest.TestCase):
         host.sim_acquisition_controller = controller
         controller.slm_adapter._running_orders = ["488_1.75_2d_imm_f1"]
 
-        with mock.patch.object(self.main, "save_app_config"), \
-             mock.patch.object(self.main.qw.QMessageBox, "warning") as warning:
-            self.main.MainWindow.toggle_sim_slm_connection(host)
+        with patch_window_global("save_app_config"), \
+             mock.patch.object(QtWidgets.QMessageBox, "warning") as warning:
+            SimMainWindow.toggle_sim_slm_connection(host)
             self.wait_for_worker(host, "_slm_connect_thread")
             self.assertTrue(host.sim_slm_connected)
             self.assertEqual(host.sim_app_config.selected_running_order, "")
             self.assertEqual([item["name"] for item in host.sim_immediate_ro_items], ["488_1.75_2d_imm_f1"])
             self.assertEqual(controller.mask_radius_mm, 1.75)
-            self.assertTrue(self.main.MainWindow.refresh_sim_slm_devices(host))
+            self.assertTrue(SimMainWindow.refresh_sim_slm_devices(host))
             self.wait_for_worker(host, "_sim_hardware_command_thread")
         self.assertFalse(host.sim_camera_connected)
         self.assertEqual(host.sim_app_config.selected_running_order, "")
@@ -167,8 +169,8 @@ class MaskRadiusGuiTests(unittest.TestCase):
         controller.refresh_slm_repertoire.side_effect = refresh
         controller.select_running_order_for_task.return_value = {"running_order_name": "488_1.2_2d_10ms"}
         controller.list_immediate_dropdown_running_orders.return_value = [{"index": 4, "name": "488_1.2_2d_imm_3dir"}]
-        with mock.patch.object(self.main.MainWindow, "_async_sim_hardware_available", return_value=False):
-            self.assertTrue(self.main.MainWindow.refresh_sim_slm_devices(host))
+        with mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=False):
+            self.assertTrue(SimMainWindow.refresh_sim_slm_devices(host))
         controller.refresh_slm_repertoire.assert_called_once()
         controller.refresh_immediate_running_orders.assert_called_once()
         self.assertEqual(host.sim_app_config.selected_running_order, "488_1.2_2d_10ms")
@@ -186,9 +188,9 @@ class MaskRadiusGuiTests(unittest.TestCase):
             raise RuntimeError("Conflicting patterns. Please Refresh.")
 
         host.sim_acquisition_controller.refresh_slm_repertoire.side_effect = fail
-        with mock.patch.object(self.main.MainWindow, "_async_sim_hardware_available", return_value=False), \
-             mock.patch.object(self.main.qw.QMessageBox, "warning") as warning:
-            self.assertFalse(self.main.MainWindow.refresh_sim_slm_devices(host))
+        with mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=False), \
+             mock.patch.object(QtWidgets.QMessageBox, "warning") as warning:
+            self.assertFalse(SimMainWindow.refresh_sim_slm_devices(host))
         warning.assert_called_once()
         self.assertEqual(host.sim_app_config.selected_running_order, "")
         self.assertEqual(host.sim_immediate_ro_items, [])
@@ -209,9 +211,9 @@ class MaskRadiusGuiTests(unittest.TestCase):
                 controller.is_busy = False
                 controller.connect_slm.side_effect = RuntimeError("Patterns cannot be read.")
                 controller.slm_adapter.is_connected.return_value = connected
-                with mock.patch.object(self.main, "save_app_config"), \
-                     mock.patch.object(self.main.qw.QMessageBox, "warning"):
-                    self.main.MainWindow.toggle_sim_slm_connection(host)
+                with patch_window_global("save_app_config"), \
+                     mock.patch.object(QtWidgets.QMessageBox, "warning"):
+                    SimMainWindow.toggle_sim_slm_connection(host)
                     deadline = time.monotonic() + 3.0
                     while getattr(host, "_slm_connect_thread", None) is not None and time.monotonic() < deadline:
                         self.app.processEvents()
@@ -228,13 +230,13 @@ class MaskRadiusGuiTests(unittest.TestCase):
         host.ui.cmb_SLM_immediateRO.addItem("488_1.2_2d_imm_3dir", 4)
         host.ui.cmb_SLM_immediateRO.setCurrentIndex(host.ui.cmb_SLM_immediateRO.findData(4))
         for trigger_source in ("manual", "mcu"):
-            self.assertFalse(self.main.MainWindow.trigger_sim_formal_acquisition(host, trigger_source))
-        self.assertFalse(self.main.MainWindow.on_immediate_ro_changed(host))
-        self.assertFalse(self.main.MainWindow._activate_immediate_now(host, 4, 488))
+            self.assertFalse(SimMainWindow.trigger_sim_formal_acquisition(host, trigger_source))
+        self.assertFalse(SimMainWindow.on_immediate_ro_changed(host))
+        self.assertFalse(SimMainWindow._activate_immediate_now(host, 4, 488))
         host.sim_acquisition_controller.activate_immediate_running_order.assert_not_called()
         host.stop_immediate_live_mode.assert_not_called()
         host._reserve_next_sim_save_spec.assert_not_called()
-        self.main.MainWindow.update_sim_slm_controls(host)
+        SimMainWindow.update_sim_slm_controls(host)
         self.assertFalse(host.ui.btn_SLM_refresh.isEnabled())
         self.assertFalse(host.ui.cmb_SLM_immediateRO.isEnabled())
 
@@ -248,10 +250,10 @@ class MaskRadiusGuiTests(unittest.TestCase):
         host.sim_acquisition_controller = controller
         controller.connect_slm()
         controller.slm_adapter.load_repertoire(1.2)
-        self.assertTrue(self.main.MainWindow.refresh_sim_slm_devices(host))
+        self.assertTrue(SimMainWindow.refresh_sim_slm_devices(host))
         self.assertIsNotNone(host._sim_hardware_command_thread)
         for trigger_source in ("manual", "mcu"):
-            self.assertFalse(self.main.MainWindow.trigger_sim_formal_acquisition(host, trigger_source))
+            self.assertFalse(SimMainWindow.trigger_sim_formal_acquisition(host, trigger_source))
         deadline = time.monotonic() + 3.0
         while host._sim_hardware_command_thread is not None and time.monotonic() < deadline:
             self.app.processEvents()
@@ -264,8 +266,8 @@ class MaskRadiusGuiTests(unittest.TestCase):
     def test_unidentified_profile_blocks_acquisition_before_path_reservation(self):
         host = self.make_host()
         host.sim_acquisition_controller.require_slm_repertoire.side_effect = RuntimeError("Refresh SLM patterns.")
-        with mock.patch.object(self.main.qw.QMessageBox, "warning"):
-            self.assertFalse(self.main.MainWindow.trigger_sim_formal_acquisition(host, "mcu"))
+        with mock.patch.object(QtWidgets.QMessageBox, "warning"):
+            self.assertFalse(SimMainWindow.trigger_sim_formal_acquisition(host, "mcu"))
         host._reserve_next_sim_save_spec.assert_not_called()
         host.sim_acquisition_controller.start_single_acquisition.assert_not_called()
 
@@ -305,7 +307,7 @@ class MaskRadiusGuiTests(unittest.TestCase):
         from sim_control.models import AppConfig
 
         base = AppConfig()
-        merged = self.main.merge_legacy_sim_control_payload(
+        merged = merge_legacy_sim_control_payload(
             base, {"mask_radius_mm": 1.3, "selected_running_order": "488_1.3_2d_10ms"},
         )
         self.assertFalse(hasattr(merged, "mask_radius_mm"))
@@ -328,7 +330,7 @@ class MaskRadiusGuiTests(unittest.TestCase):
                 host._apply_sim_red_laser_options = mock.Mock()
                 host.sync_sim_camera_controls_from_config = mock.Mock()
                 host.select_current_sim_running_order = types.MethodType(
-                    self.main.MainWindow.select_current_sim_running_order, host,
+                    SimMainWindow.select_current_sim_running_order, host,
                 )
                 loaded = AppConfig()
                 loaded.backend.simulation_mode = not real_backend
@@ -339,10 +341,10 @@ class MaskRadiusGuiTests(unittest.TestCase):
                     success(operation())
                     return True
 
-                with mock.patch.object(self.main, "save_app_config"), \
-                     mock.patch.object(self.main.MainWindow, "_async_sim_hardware_available", return_value=True), \
-                     mock.patch.object(self.main.MainWindow, "_start_sim_hardware_command", side_effect=run_command):
-                    self.main.MainWindow.apply_loaded_sim_settings_payload(host, {"sim_control": payload})
+                with patch_window_global("save_app_config"), \
+                     mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=True), \
+                     mock.patch.object(SimMainWindow, "_start_sim_hardware_command", side_effect=run_command):
+                    SimMainWindow.apply_loaded_sim_settings_payload(host, {"sim_control": payload})
                 self.assertEqual(controller.mask_radius_mm, 1.2)
                 self.assertFalse(hasattr(host.sim_app_config, "mask_radius_mm"))
                 self.assertIn("_1.2_", host.sim_app_config.selected_running_order)
@@ -352,7 +354,7 @@ class MaskRadiusGuiTests(unittest.TestCase):
         host = self.make_host(1.6)
         host.sim_app_config.selected_running_order = "488_1.75_2d_10ms"
         save_spec = {"number": 3, "folder": ".local", "suffix": "", "mask_radius_mm": 1.2}
-        path, _ = self.main.MainWindow._sim_z_scan_series_output_paths(host, save_spec, kind="zstack")
+        path, _ = SimMainWindow._sim_z_scan_series_output_paths(host, save_spec, kind="zstack")
         self.assertIn("_2D-SIM_0.90_zstack(300nm)_", path.name)
         self.assertTrue(path.name.endswith("_100X-NA1.49-Oil.tif"))
         host.sim_acquisition_controller.repertoire_profile = None

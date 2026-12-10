@@ -5,6 +5,16 @@
 - 每条记录至少包含：日期、决策、原因、影响。
 - 普通操作、临时讨论和纯执行细节不写入本文件。
 
+## 2026-12-09（SIM 主界面抽出、两套共用）
+
+用户 12-08 要求 FLM 不带任何微流控内容和部件，两套系统各用自己的配置文件（两边 SIM 部分的设置以后也可能不同）。决定把集成主界面里的 SIM 部分抽成两套共用的 `SimMainWindow`（`sim_control/main_window/`），SIM 面板的控件搬进 `sim_control/sim_main_panel.ui`；微流控的 `MainWindow` 继承它，只留微流控的方法、信号和钩子实现。不采用在微流控主界面里隐藏微流控部件的做法：那样 FLM 仍会导入 `mvsdk` 等微流控依赖，启动时仍会扫描串口和高速相机。
+
+拆分分两步。第一步只搬代码，微流控行为不变：搬走的方法体除类名外一字不改，按功能分进相机与预览、SLM 与找样品、LED、Z-Scan、DAQ、Recon、采集、保存路径、设置、运行时等混入模块，由 `window.py` 组装。两边都碰的 4 个方法（`__init__`、`UI_Init`、`closeEvent`、`_runtime_heartbeat`）留在基类，其中微流控的部分放进钩子：`_build_content`、`_init_system_display`、`_connect_system_controls`、`_init_system_state`、`_load_startup_settings`、`_close_system_begin`、`_system_busy_threads`、`_close_system_workers`、`_close_system_final`、`_system_heartbeat_operation`、`_system_heartbeat_queues`。钩子的调用位置和判断条件与原代码相同，基类的默认实现什么都不做。读写 `lastConfiguration.json` 的 5 个参数文件方法第一步原样留在微流控，基类只放空实现；第二步换成每套系统各一个本机配置文件。
+
+SIM 面板顶层对象名必须是 `panel_sim`：微流控表单保留同名的空容器，运行时把面板直接装进去，分组的父对象和容器名都不变。pyuic5 按顶层对象名生成类名，所以生成类叫 `Ui_panel_sim`，不叫方案里写的 `Ui_SimMainPanel`。
+
+第一步用三种办法证明行为不变：AST 核对搬走的方法除类名外完全相同，微流控方法和参数文件方法一字未改；两份 `.ui` 拼回后与原文件逐字节相同；在仿真后端、假设备枚举下录制构造窗口和五种关闭情况的调用顺序、元对象、信号接收者数量、控件树和宽窄两种尺寸下的几何，拆分前后一致。唯一有意的输出差异是卡顿日志里队列键的顺序（微流控的 4 项排到最后）。只测 SIM 的测试移到 `tests/` 根目录，直接测 `SimMainWindow`；依赖微流控窗口的组合测试留在 `tests/microfluidics/`。
+
 ## 2026-12-03（两套 SIM 系统按目录管理）
 
 用户确认第四路红光 638 nm 的那台是 SIM-Microfluidics，647 nm 的那台是 SIM-FLM。两台都跑本仓库代码，控制代码以后会分化。决定在同一仓库、同一组分支（`main`/`dev`）里按目录管理：两套共用的核心留在 `sim_control/`，系统专用的入口、配置和代码放 `systems/<key>/`（`microfluidics`、`flm`）。不为某套系统开长期分支，因为共用核心的修复要同时到达两台机器，长期分支会让两边反复合并。依赖方向只能是“系统专用 → 共用核心”，由边界测试钉住。

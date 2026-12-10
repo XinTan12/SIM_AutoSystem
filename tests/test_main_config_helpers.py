@@ -1,20 +1,17 @@
-"""微流控主窗口配置 helper 的回归测试。
+"""SIM 主界面配置 helper 的回归测试。
 
 作用：
-    2026-12-03 两套系统按目录拆分时从 ``tests/test_legacy_sim_config_migration.py`` 挪来，
-    因为被测的两个 helper 在微流控主窗口 ``systems/microfluidics/control_wangbo/main.py`` 里：
-        1. ``merge_legacy_sim_control_payload`` 合并旧 SIM 段时保留新配置的 backend，丢弃已删除的
-           ``deprecated_*`` 字段，camera 字段按旧段覆盖；
-        2. ``apply_real_hardware_preference`` 检测到真机时用真实设备标签替换占位标签，
-           没有设备时保留旧标签。
-    根目录的核心迁移测试因此不再 import 主窗口模块。
+    2026-12-03 两套系统按目录拆分时从 ``tests/test_legacy_sim_config_migration.py`` 挪进
+    ``tests/microfluidics/``，因为当时被测的两个 helper 在微流控主窗口里；SIM 部分搬进共用的
+    ``sim_control/`` 以后 helper 也跟着搬走，本测试回到 ``tests/`` 根目录：
+        1. ``merge_legacy_sim_control_payload``（``sim_control.legacy_settings``）合并旧 SIM 段时保留新配置的
+           backend，丢弃已删除的 ``deprecated_*`` 字段，camera 字段按旧段覆盖；
+        2. ``apply_real_hardware_preference``（``sim_control.main_window.helpers``）检测到真机时用真实设备标签
+           替换占位标签，没有设备时保留旧标签。
 
 协作关系：
-    上游：``unittest``；``sys.path`` 由 ``tests/microfluidics/__init__.py`` 统一设置。
-    下游：``control_wangbo.main``、``sim_control.models``。
-
-维护要点：
-    - ``control_wangbo`` 默认只读，本测试只读取其 helper 行为。
+    上游：``unittest``。
+    下游：``sim_control.legacy_settings``、``sim_control.main_window.helpers``、``sim_control.models``。
 """
 
 from __future__ import annotations
@@ -23,14 +20,13 @@ import unittest
 
 
 class MainConfigHelperTests(unittest.TestCase):
-    """锁定 ``control_wangbo.main`` 中两个配置 helper 的行为。"""
+    """锁定 SIM 主界面两个配置 helper 的行为。"""
 
     def test_legacy_backend_payload_ignores_removed_deprecated_flags(self):
         """``merge_legacy_sim_control_payload`` 应保留新 base_config 的值并丢弃旧字段。"""
         from sim_control.models import AppConfig, BackendConfig, CameraConfig
 
-        # 注意：``control_wangbo`` 默认只读，但本测试只 *读* 其 helper 行为。
-        from control_wangbo.main import merge_legacy_sim_control_payload
+        from sim_control.legacy_settings import merge_legacy_sim_control_payload
 
         # 1) base_config：表示"用户已在新 schema 下设置好的当前真相"。
         base_config = AppConfig(
@@ -83,7 +79,7 @@ class MainConfigHelperTests(unittest.TestCase):
         """``apply_real_hardware_preference`` 在真机存在时应替换 placeholder 标签。"""
         from sim_control.models import AppConfig, CameraConfig
 
-        from control_wangbo.main import apply_real_hardware_preference
+        from sim_control.main_window.helpers import apply_real_hardware_preference
 
         # 1) 旧 placeholder 配置；真实设备列表给出真实 Hamamatsu 信息。
         config = AppConfig(
@@ -122,7 +118,7 @@ class MainConfigHelperTests(unittest.TestCase):
         """无真实设备时 ``apply_real_hardware_preference`` 必须**保留**旧标签，不清空。"""
         from sim_control.models import AppConfig, CameraConfig
 
-        from control_wangbo.main import apply_real_hardware_preference
+        from sim_control.main_window.helpers import apply_real_hardware_preference
 
         config = AppConfig(
             camera=CameraConfig(
@@ -146,7 +142,7 @@ class MainConfigHelperTests(unittest.TestCase):
         from sim_control.config_store import app_config_to_dict
         from sim_control.models import AppConfig
 
-        from control_wangbo.main import merge_legacy_sim_control_payload
+        from sim_control.legacy_settings import merge_legacy_sim_control_payload
 
         base_config = AppConfig(system="flm", red_laser_nm=647, config_path="E:/flm/sim_control_config.json")
         other_payload = app_config_to_dict(AppConfig(system="microfluidics", red_laser_nm=638))

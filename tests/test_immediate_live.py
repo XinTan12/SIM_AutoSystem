@@ -8,13 +8,16 @@
        - 波长错配 / 非 immediate index 被拒，且不开激光。
        - 激活失败 best-effort 拉低并清状态。
        - ``stop_immediate_live`` 未激活时严格 no-op（不写 port）。
-    2. GUI 层（``MainWindow`` 方法 + ``SimpleNamespace`` 假 self + 真 QComboBox）：
+    2. GUI 层（共用 SIM 主界面 ``SimMainWindow`` 的方法 + ``SimpleNamespace`` 假 self + 真 QComboBox）：
        - 无相机对光时选 immediate RO、切图先关光、选 (none) 停止，以及关光失败重试。
        - 下拉按当前波长和 ACT_IMMEDIATE 过滤，非 immediate 诊断项 disable。
 
 维护要点：
     - 控制器测试用 ``BackendConfig(simulation_mode=True)``，仿真 DAQ 记录 set_line 调用。
     - 仿真 immediate RO 为末尾追加的 ``488_1.75_2d_imm_f1``..``f9`` 和 ``3dir``。
+    - 只测 SIM，放在 ``tests/`` 根目录，不导入微流控主窗口。被测方法里 ``SimMainWindow.xxx(self, ...)``
+      这样的显式调用只看 ``SimMainWindow`` 类上的属性，所以要替换的方法补在 ``SimMainWindow`` 上；
+      窗口模块的全局名字（如 ``save_app_config``）用 ``patch_window_global`` 在各模块一起替换。
 """
 
 from __future__ import annotations
@@ -25,9 +28,11 @@ from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from unittest import mock
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+from PyQt5 import QtWidgets
 
 from sim_control.adapters import (
     KopinSlmAdapter,
@@ -40,7 +45,9 @@ from sim_control.adapters import (
 )
 from sim_control.controller import WHITE_TEST_PATTERN, SimAcquisitionController, immediate_live_wavelength_matches
 from sim_control.errors import HardwareError
+from sim_control.main_window import SimMainWindow
 from sim_control.models import BackendConfig
+from tests.sim_main_window_support import patch_window_global
 
 
 def _make_sim_controller() -> SimAcquisitionController:
@@ -538,29 +545,15 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
 
         cls._app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
 
-    def _import_main(self):
-        import types as _types
-
-        sys.modules.setdefault("MCUTriggerThread", _types.ModuleType("MCUTriggerThread"))
-        sys.modules.setdefault("mvsdk", _types.ModuleType("mvsdk"))
-        sys.modules.setdefault("FastCameraThread", _types.ModuleType("FastCameraThread"))
-        control_root = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
-        if str(control_root) not in sys.path:
-            sys.path.insert(0, str(control_root))
-        import importlib
-
-        return importlib.import_module("control_wangbo.main")
-
     def _make_combo(self):
         from PyQt5 import QtWidgets
 
         return QtWidgets.QComboBox()
 
     def test_reset_dropdown_keeps_test_pattern_and_selects_none(self):
-        main = self._import_main()
         combo = self._make_combo()
         window = SimpleNamespace(ui=SimpleNamespace(cmb_SLM_immediateRO=combo))
-        main.MainWindow._reset_immediate_ro_dropdown(window)
+        SimMainWindow._reset_immediate_ro_dropdown(window)
         self.assertEqual(combo.count(), 2)
         self.assertEqual(combo.currentText(), "(none)")
         self.assertIsNone(combo.currentData())
@@ -568,7 +561,6 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         self.assertEqual(combo.itemData(1), WHITE_TEST_PATTERN)
 
     def test_refresh_dropdown_shows_only_usable_patterns(self):
-        main = self._import_main()
         combo = self._make_combo()
         window = SimpleNamespace(
             ui=SimpleNamespace(cmb_SLM_immediateRO=combo),
@@ -625,7 +617,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         ):
             with self.subTest(wavelength=wavelength):
                 window.sim_app_config.selected_laser_nm = wavelength
-                main.MainWindow.refresh_immediate_ro_dropdown(window)
+                SimMainWindow.refresh_immediate_ro_dropdown(window)
                 self.assertEqual(
                     [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())],
                     [("(none)", None), ("Test Pattern", WHITE_TEST_PATTERN), *expected],
@@ -634,7 +626,6 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
                 self.assertTrue(all(combo.model().item(i).isEnabled() for i in range(combo.count())))
 
     def _alignment_window(self):
-        main = self._import_main()
         controller = _make_sim_controller()
         self.addCleanup(controller.shutdown)
         controller.refresh_immediate_running_orders()
@@ -642,7 +633,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
 
         class AlignmentWindow(SimpleNamespace):
             def __getattr__(self, name):
-                method = getattr(main.MainWindow, name, None)
+                method = getattr(SimMainWindow, name, None)
                 if isinstance(method, FunctionType):
                     return method.__get__(self)
                 raise AttributeError(name)
@@ -669,7 +660,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         window.refresh_immediate_ro_dropdown()
         combo.activated.connect(window.on_immediate_ro_changed)
         self.addCleanup(combo.deleteLater)
-        return main, window, combo, controller
+        return window, combo, controller
 
     def _pick_alignment_ro(self, combo, pattern=None):
         index = 0 if pattern is None else combo.findText(pattern)
@@ -678,7 +669,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         combo.activated.emit(index)
 
     def test_test_pattern_works_without_a_recognized_repertoire_or_camera(self):
-        _main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         window.refresh_sim_settings_summary = mock.Mock()
         window._refresh_sim_save_path_preview = mock.Mock()
         controller.invalidate_slm_repertoire("unknown mask")
@@ -696,7 +687,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         self.assertFalse(controller.is_immediate_live_engaged)
 
     def test_test_pattern_with_camera_waits_for_first_preview_frame(self):
-        _main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         window.sim_camera_connected = True
         window.sim_preview_active = True
         window.sim_preview_requested = True
@@ -717,7 +708,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
     def test_preview_first_frame_before_camera_worker_cleanup_preserves_test_pattern_request(self):
         for canceled in (False, True):
             with self.subTest(canceled=canceled):
-                _main, window, combo, controller = self._alignment_window()
+                window, combo, controller = self._alignment_window()
                 window.sim_camera_connected = True
                 window.sim_preview_active = True
                 window.sim_preview_requested = True
@@ -739,7 +730,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
                 self.assertEqual(controller.slm_adapter.white_test_pattern_enabled, not canceled)
 
     def test_switch_from_test_pattern_with_unconfirmed_preview_stops_before_new_selection(self):
-        _main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         window.sim_camera_connected = True
         window.sim_preview_active = True
         window.sim_preview_started_confirmed = True
@@ -755,7 +746,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         self.assertGreater(combo.findText("488_1.75_2d_imm_f1"), 0)
 
     def test_confirmed_preview_cannot_start_test_pattern_while_closing(self):
-        _main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         window.sim_camera_connected = True
         window.sim_preview_active = True
         window.sim_preview_started_confirmed = True
@@ -770,7 +761,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
     def test_test_pattern_stop_can_retry_while_none_remains_selected(self):
         from PyQt5 import QtCore, QtTest
 
-        main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         window.sim_camera_connected = True
         window.sim_preview_active = True
         window.sim_preview_started_confirmed = True
@@ -778,7 +769,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         slm = controller.slm_adapter
         with (
             mock.patch.object(slm, "set_white_test_pattern", side_effect=HardwareError("USB failed")),
-            mock.patch.object(main.qw.QMessageBox, "warning") as warning,
+            mock.patch.object(QtWidgets.QMessageBox, "warning") as warning,
         ):
             self._pick_alignment_ro(combo)
 
@@ -800,9 +791,9 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         self.assertFalse(window._sim_preview_pattern_stop_failed)
 
     def test_select_immediate_without_camera_uses_slm_and_daq_only(self):
-        main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         with (
-            mock.patch.object(main.qw.QMessageBox, "information") as info,
+            mock.patch.object(QtWidgets.QMessageBox, "information") as info,
             mock.patch.object(controller.camera_adapter, "connect") as connect_camera,
             mock.patch.object(
                 controller.slm_adapter,
@@ -820,7 +811,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         self.assertEqual(controller.daq_adapter.set_line_calls[-1][-2:], (10, True))
 
     def test_alignment_switch_turns_laser_off_before_selecting_next_ro(self):
-        _main, _window, combo, controller = self._alignment_window()
+        _window, combo, controller = self._alignment_window()
         self._pick_alignment_ro(combo, "488_1.75_2d_imm_f1")
         daq = controller.daq_adapter
         slm = controller.slm_adapter
@@ -840,7 +831,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         select_ro.assert_called_once_with(combo.currentData())
 
     def test_alignment_none_turns_laser_off(self):
-        _main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         self._pick_alignment_ro(combo, "488_1.75_2d_imm_f1")
         daq = controller.daq_adapter
         before_low = daq.set_all_low_calls
@@ -850,12 +841,12 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         self.assertFalse(window._immediate_live_active_or_pending())
 
     def test_alignment_failed_stop_blocks_switch_and_can_be_retried(self):
-        main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         self._pick_alignment_ro(combo, "488_1.75_2d_imm_f1")
         daq = controller.daq_adapter
         with (
             mock.patch.object(daq, "set_all_low", side_effect=RuntimeError("DAQ down")),
-            mock.patch.object(main.qw.QMessageBox, "warning"),
+            mock.patch.object(QtWidgets.QMessageBox, "warning"),
             mock.patch.object(controller.slm_adapter, "select_running_order") as select_ro,
         ):
             self._pick_alignment_ro(combo, "488_1.75_2d_imm_f2")
@@ -893,7 +884,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         return jobs, enqueue, complete_job
 
     def test_alignment_close_while_laser_command_is_in_flight_waits_for_off(self):
-        main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         jobs, enqueue, complete_job = self._alignment_scheduler(window)
         close_event = mock.Mock()
 
@@ -909,9 +900,9 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
 
         before_low = daq.set_all_low_calls
         with (
-            mock.patch.object(main.MainWindow, "_async_sim_hardware_available", return_value=True),
-            mock.patch.object(main.MainWindow, "_start_sim_hardware_command", side_effect=enqueue),
-            mock.patch.object(main.MainWindow, "_schedule_close_retry"),
+            mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=True),
+            mock.patch.object(SimMainWindow, "_start_sim_hardware_command", side_effect=enqueue),
+            mock.patch.object(SimMainWindow, "_schedule_close_retry"),
             mock.patch.object(daq, "set_line", side_effect=close_after_high),
         ):
             self._pick_alignment_ro(combo, "488_1.75_2d_imm_f1")
@@ -921,13 +912,13 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         self.assertEqual(daq.set_all_low_calls, before_low + 1)
 
     def test_alignment_close_after_native_return_still_turns_laser_off_after_close_timeout(self):
-        main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         jobs, enqueue, complete_job = self._alignment_scheduler(window)
         close_event = mock.Mock()
         with (
-            mock.patch.object(main.MainWindow, "_async_sim_hardware_available", return_value=True),
-            mock.patch.object(main.MainWindow, "_start_sim_hardware_command", side_effect=enqueue),
-            mock.patch.object(main.MainWindow, "_schedule_close_retry", return_value=False),
+            mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=True),
+            mock.patch.object(SimMainWindow, "_start_sim_hardware_command", side_effect=enqueue),
+            mock.patch.object(SimMainWindow, "_schedule_close_retry", return_value=False),
         ):
             self._pick_alignment_ro(combo, "488_1.75_2d_imm_f1")
             _title, operation, success, _error = jobs.pop()
@@ -948,7 +939,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
     def test_alignment_disconnect_waits_for_successful_laser_off(self):
         for off_fails in (False, True):
             with self.subTest(off_fails=off_fails):
-                main, window, combo, controller = self._alignment_window()
+                window, combo, controller = self._alignment_window()
                 jobs, enqueue, complete_job = self._alignment_scheduler(window)
                 window.ui.btn_SLM_connection = mock.Mock()
                 window.update_sim_slm_controls = mock.Mock()
@@ -965,11 +956,11 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
                     self.assertEqual(jobs, [])
 
                 with (
-                    mock.patch.object(main.MainWindow, "_async_sim_hardware_available", return_value=True),
-                    mock.patch.object(main.MainWindow, "_start_sim_hardware_command", side_effect=enqueue),
-                    mock.patch.object(main.MainWindow, "_sim_runtime_ready", return_value=True),
-                    mock.patch.object(main, "save_app_config"),
-                    mock.patch.object(main.qw.QMessageBox, "warning"),
+                    mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=True),
+                    mock.patch.object(SimMainWindow, "_start_sim_hardware_command", side_effect=enqueue),
+                    mock.patch.object(SimMainWindow, "_sim_runtime_ready", return_value=True),
+                    patch_window_global("save_app_config"),
+                    mock.patch.object(QtWidgets.QMessageBox, "warning"),
                     mock.patch.object(daq, "set_line", side_effect=disconnect_after_high),
                     mock.patch.object(daq, "set_all_low", wraps=daq.set_all_low) as laser_off,
                     mock.patch.object(
@@ -994,13 +985,13 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
                 self.assertEqual([call[0] for call in commands.mock_calls], expected)
 
     def test_alignment_blocks_other_hardware_entries_without_turning_laser_off(self):
-        main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         self._pick_alignment_ro(combo, "488_1.75_2d_imm_f1")
         daq = controller.daq_adapter
         before_low = daq.set_all_low_calls
         with (
-            mock.patch.object(main.qw.QMessageBox, "information") as info,
-            mock.patch.object(main.MainWindow, "_sim_runtime_ready") as runtime_ready,
+            mock.patch.object(QtWidgets.QMessageBox, "information") as info,
+            mock.patch.object(SimMainWindow, "_sim_runtime_ready") as runtime_ready,
         ):
             window.btn_sCMOS_connection_function()
             self.assertFalse(window.refresh_sim_camera_devices())
@@ -1012,15 +1003,15 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         self.assertEqual(daq.set_all_low_calls, before_low)
 
     def test_preview_stop_cancels_queued_immediate_activation_before_laser_on(self):
-        main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         window.sim_camera_connected = True
         window.sim_preview_active = True
         window.sim_preview_started_confirmed = True
         window.sim_preview_restart_requested = False
         jobs, enqueue, complete_job = self._alignment_scheduler(window)
         with (
-            mock.patch.object(main.MainWindow, "_async_sim_hardware_available", return_value=True),
-            mock.patch.object(main.MainWindow, "_start_sim_hardware_command", side_effect=enqueue),
+            mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=True),
+            mock.patch.object(SimMainWindow, "_start_sim_hardware_command", side_effect=enqueue),
         ):
             self._pick_alignment_ro(combo, "488_1.75_2d_imm_f1")
             self.assertEqual([job[0] for job in jobs], ["immediate-live activation"])
@@ -1029,7 +1020,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         self.assertFalse(controller.is_immediate_live_engaged)
         self.assertFalse(controller.daq_adapter.set_line_calls)
 
-    def _stop_mode_window(self, main, stop_side_effect):
+    def _stop_mode_window(self, stop_side_effect):
         controller = SimpleNamespace(
             stop_immediate_live=mock.Mock(side_effect=stop_side_effect)
         )
@@ -1044,7 +1035,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         )
 
     def test_live_window_close_defers_laser_off_until_the_current_hardware_command_finishes(self):
-        main, window, combo, controller = self._alignment_window()
+        window, combo, controller = self._alignment_window()
         window.sim_camera_connected = True
         window.sim_preview_requested = True
         window.sim_preview_active = True
@@ -1053,8 +1044,8 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         window.sim_preview_controller = SimpleNamespace(active=True, stopping=False, stop=mock.Mock())
         jobs, enqueue, complete_job = self._alignment_scheduler(window)
         with (
-            mock.patch.object(main.MainWindow, "_async_sim_hardware_available", return_value=True),
-            mock.patch.object(main.MainWindow, "_start_sim_hardware_command", side_effect=enqueue),
+            mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=True),
+            mock.patch.object(SimMainWindow, "_start_sim_hardware_command", side_effect=enqueue),
         ):
             self._pick_alignment_ro(combo, "488_1.75_2d_imm_f1")
             complete_job()
@@ -1080,9 +1071,8 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
     def test_stop_immediate_live_mode_keeps_state_when_controller_fails(self):
         # 激光安全状态机回归（codex blocking B3）：controller 关光失败时，GUI 必须保留状态、
         # 不复位下拉，留待后续入口（preview_stopped/error、采集前互锁）重试关光。
-        main = self._import_main()
-        window = self._stop_mode_window(main, RuntimeError("daq down"))
-        main.MainWindow.stop_immediate_live_mode(window)
+        window = self._stop_mode_window(RuntimeError("daq down"))
+        SimMainWindow.stop_immediate_live_mode(window)
         self.assertTrue(window.sim_immediate_live_active)
         self.assertEqual(window.sim_immediate_active_ro_index, 28)
         self.assertEqual(window.sim_immediate_active_wavelength, 488)
@@ -1092,9 +1082,8 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
 
     def test_stop_immediate_live_mode_clears_state_on_success(self):
         # 正常路径：关光成功则清状态并复位下拉（保证修复未误伤常规行为）。
-        main = self._import_main()
-        window = self._stop_mode_window(main, None)
-        main.MainWindow.stop_immediate_live_mode(window)
+        window = self._stop_mode_window(None)
+        SimMainWindow.stop_immediate_live_mode(window)
         self.assertFalse(window.sim_immediate_live_active)
         self.assertIsNone(window.sim_immediate_active_ro_index)
         self.assertIsNone(window.sim_immediate_active_wavelength)
@@ -1102,9 +1091,8 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
 
     def test_stop_immediate_live_mode_can_keep_dropdown_on_success(self):
         # SIM9 采集前只需要关找样品激光，不应清空已扫描出的 immediate RO 列表。
-        main = self._import_main()
-        window = self._stop_mode_window(main, None)
-        main.MainWindow.stop_immediate_live_mode(window, reset_dropdown=False)
+        window = self._stop_mode_window(None)
+        SimMainWindow.stop_immediate_live_mode(window, reset_dropdown=False)
         self.assertFalse(window.sim_immediate_live_active)
         self.assertIsNone(window.sim_immediate_active_ro_index)
         self.assertIsNone(window.sim_immediate_active_wavelength)
@@ -1113,16 +1101,15 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
     def test_active_or_pending_consults_controller_residual_state(self):
         # codex round-2 blocking 回归：GUI active/pending 都空，但 controller 仍 engaged
         #（激活失败保留 arming line、激光可能高）时，正式采集互锁必须返回 True（fail-safe 拦截）。
-        main = self._import_main()
         window = SimpleNamespace(
             sim_immediate_live_active=False,
             _immediate_pending=None,
             sim_acquisition_controller=SimpleNamespace(is_immediate_live_engaged=True),
         )
-        self.assertTrue(main.MainWindow._immediate_live_active_or_pending(window))
+        self.assertTrue(SimMainWindow._immediate_live_active_or_pending(window))
         # 对照：controller 未 engaged + GUI 也空 → False（正常空闲不误拦正式采集）。
         window.sim_acquisition_controller = SimpleNamespace(is_immediate_live_engaged=False)
-        self.assertFalse(main.MainWindow._immediate_live_active_or_pending(window))
+        self.assertFalse(SimMainWindow._immediate_live_active_or_pending(window))
 
 
 if __name__ == "__main__":

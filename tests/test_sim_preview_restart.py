@@ -1,8 +1,9 @@
-"""集成主界面 SIM 预览重启与正式采集状态测试。
+"""共用 SIM 主界面（``SimMainWindow``）预览重启与正式采集状态测试。
 
 作用：
-    SIM 系统最厚的测试集（2100+ 行），覆盖 ``control_wangbo/main.py`` 与
-    ``sim_control/preview.py``、``sim_control/gui.py`` 在以下场景的不变量：
+    SIM 系统最厚的测试集（2100+ 行），覆盖共用 SIM 主界面 ``sim_control/main_window/``
+    （``SimMainWindow`` 及其混入类）与 ``sim_control/preview.py``、``sim_control/gui.py``
+    在以下场景的不变量：
         1. live preview 停止 / 重启的状态机：``_active`` / ``_stopping`` flag、
            ``signal_status_changed("preview_started"/"preview_stopped")`` 的广播顺序、
            ``QTimer`` 轮询逻辑、worker 重入保护。
@@ -16,17 +17,22 @@
            会更新 controller 内部 ``pattern_result`` 但不影响 GUI 预览。
 
 协作关系：
-    上游：``unittest``、``unittest.mock``、``numpy``、PyQt5 (QtCore/QtTest/QtWidgets)、
-          ``importlib`` 用于动态导入 ``control_wangbo.main``。
-    下游：``control_wangbo.main.MainWindow`` 与 helper 函数、``sim_control.preview``、
+    上游：``unittest``、``unittest.mock``、``numpy``、PyQt5 (QtCore/QtGui/QtTest/QtWidgets)、
+          ``tests.sim_main_window_support``（替换窗口模块全局名字、字体和下拉框文字宽度工具）。
+    下游：``sim_control.main_window.SimMainWindow`` 与 helper 常量、``sim_control.preview``、
           ``sim_control.daq_testing``、``sim_control.controller``。
 
 维护要点：
-    - 本测试在 import 阶段就给 ``MCUTriggerThread`` / ``mvsdk`` / ``FastCameraThread``
-      注入空 stub（参考 ``test_main_window_scroll_area.py``）；改动主界面 import
-      路径时需要同步更新这些 stub。
-    - 测试中 ``MainWindow`` 用真实 PyQt5 实例化但 controller / camera_adapter / slm_adapter
-      通过 ``SimpleNamespace`` mock；可以放心地在无硬件环境下运行。
+    - 本文件在 ``tests/`` 根目录，不导入微流控代码（``control_wangbo``、``systems.microfluidics``
+      及微流控目录下的扁平模块）；必须用微流控主窗口才能测的几条（``lastConfiguration.json``
+      默认路径、参数文件方法、旧 sCMOS 线程）在
+      ``tests/microfluidics/test_sim_preview_restart_integration.py``。
+    - SIM 方法多数用 ``SimMainWindow.xxx(window, ...)`` 在 ``SimpleNamespace`` 宿主上直接调用；
+      要替换 SIM 方法时补在 ``SimMainWindow`` 类上（搬走的代码里有 ``SimMainWindow.xxx(self, ...)``
+      这样的显式调用）；要替换窗口模块用到的全局名字（如 ``save_app_config``）用
+      ``patch_window_global``，它在定义了该名字的每个窗口模块里换成同一个替身。
+    - controller / camera_adapter / slm_adapter 通过 ``SimpleNamespace`` / ``mock`` 替身；
+      可以放心地在无硬件环境下运行。
     - 几个类的测试范围：``SimPreviewRestartTests`` 覆盖 live preview 状态机；
       ``SimPreviewControllerTests`` 覆盖 ``preview.py``；``SimPreviewPollingTests``
       覆盖 GUI 端 latest-frame-wins 轮询；``SimCameraSpinBoxCommitTests`` 覆盖
@@ -34,9 +40,6 @@
       DAQ 诊断测试执行。
 """
 
-import importlib
-import inspect
-import sys
 import time
 import types
 import unittest
@@ -47,27 +50,15 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
-from PyQt5 import QtCore, QtTest, QtWidgets
+from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
 
-from .test_ui_regressions import _combo_text_width, load_windows_gui_fonts
-
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CONTROL_ROOT = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
-
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-if str(CONTROL_ROOT) not in sys.path:
-    sys.path.insert(0, str(CONTROL_ROOT))
-
-sys.modules.setdefault("MCUTriggerThread", types.ModuleType("MCUTriggerThread"))
-sys.modules.setdefault("mvsdk", types.ModuleType("mvsdk"))
-sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
-
-
-def load_legacy_main_module():
-    """为测试准备 load_legacy_main_module 所需的轻量对象、导入入口或断言辅助。"""
-    return importlib.import_module("control_wangbo.main")
+from sim_control.main_window import SimMainWindow
+from sim_control.main_window.helpers import SIM_PREVIEW_EXPOSURE_US
+from tests.sim_main_window_support import (
+    combo_text_width as _combo_text_width,
+    load_windows_gui_fonts,
+    patch_window_global,
+)
 
 
 def _wait_for_condition(predicate, timeout_ms: int = 5000, interval_ms: int = 10) -> bool:
@@ -260,7 +251,7 @@ class ComboBoxSpy:
 
 
 class SimPreviewRestartTests(unittest.TestCase):
-    """``control_wangbo/main.py`` 中 SIM live preview 停 / 启 / 重启的状态机测试。
+    """共用 SIM 主界面（``sim_control/main_window/``）中 SIM live preview 停 / 启 / 重启的状态机测试。
 
     覆盖：
         - 用户按 "Live" → 必须先 ``apply_camera_config`` 再 ``start preview``。
@@ -271,7 +262,6 @@ class SimPreviewRestartTests(unittest.TestCase):
     """
 
     def test_ensure_sim_runtime_reuse_syncs_machine_red_identity(self):
-        legacy_main = load_legacy_main_module()
         from sim_control.models import BackendConfig, ReconstructionConfig, ZScanConfig
 
         backend = BackendConfig(simulation_mode=True)
@@ -296,7 +286,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             connect_sim_reconstruction_worker_to_controller=mock.Mock(),
         )
 
-        legacy_main.MainWindow.ensure_sim_runtime(window)
+        SimMainWindow.ensure_sim_runtime(window)
 
         self.assertEqual(controller.red_laser_nm, 647)
         self.assertIs(controller.z_scan_config, window.sim_app_config.z_scan)
@@ -310,8 +300,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         load_windows_gui_fonts()
 
     def test_reconstruction_runtime_status_does_not_mark_hardware_leds_failed(self):
-        legacy_main = load_legacy_main_module()
-
         class Led:
             state = "gray"
 
@@ -329,7 +317,7 @@ class SimPreviewRestartTests(unittest.TestCase):
         )
         window.set_sim_runtime_led_state = lambda led, state: setattr(led, "state", state)
 
-        legacy_main.MainWindow.update_sim_runtime_status_widgets(window, "reconstruction_failed", {})
+        SimMainWindow.update_sim_runtime_status_widgets(window, "reconstruction_failed", {})
 
         self.assertEqual(leds["reconstruction"].state, "red")
         self.assertEqual(labels["reconstruction"].text, "Failed")
@@ -338,16 +326,16 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(leds["daq"].state, "gray")
 
     def test_runtime_status_setup_is_noop_without_runtime_panel(self):
-        legacy_main = load_legacy_main_module()
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
+        # SIM 控件现在只在共用的 SIM 面板表单（Ui_panel_sim）里；微流控表单只剩空的 panel_sim 容器。
+        from sim_control.ui_sim_main_panel import Ui_panel_sim
 
         host = QtWidgets.QWidget()
-        ui = Ui_Single_Cell_Sorting()
+        ui = Ui_panel_sim()
         ui.setupUi(host)
         window = SimpleNamespace(ui=ui)
         window.set_sim_runtime_led_state = mock.Mock()
 
-        legacy_main.MainWindow.setup_sim_runtime_status_widgets(window)
+        SimMainWindow.setup_sim_runtime_status_widgets(window)
 
         self.assertEqual(window.sim_runtime_leds, {})
         self.assertEqual(window.sim_runtime_status_labels, {})
@@ -356,17 +344,34 @@ class SimPreviewRestartTests(unittest.TestCase):
         window.set_sim_runtime_led_state.assert_not_called()
 
     def _build_save_path_host(self):
-        legacy_main = load_legacy_main_module()
-        from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting
+        from sim_control.main_window.window import SIM_WINDOW_OBJECT_NAME, load_window_style
         from sim_control.models import ReconstructionConfig
+        from sim_control.ui_sim_main_panel import Ui_panel_sim
 
-        class SavePathHost(legacy_main.MainWindow):
+        class SavePathHost(SimMainWindow):
             def __init__(self):
                 # Exercise real QObject event filters without starting hardware/workers.
                 QtWidgets.QWidget.__init__(self)
                 self.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
-                self.ui = Ui_Single_Cell_Sorting()
-                self.ui.setupUi(self)
+                # 搬家前宿主是整张集成主界面表单（1440×900）：SIM 面板在两列布局的右列，与左列按 3:2
+                # 分宽度（外边距 10、列间距 10），1440 宽时面板 564 px，缩到 1120 时 436 px。这里照同样的
+                # 比例搭两列、左列只放空占位，几何断言仍在和原来一样宽的 SIM 面板上检验（若让面板占满
+                # 1440 宽的窗口，面板会宽到 1422 px，宽度相关的断言就形同虚设）。样式表先套在窗口上再建
+                # 面板，和集成主界面的顺序一致；样式用 SimMainWindow 那份（与集成主界面那份只差根名字）。
+                self.setObjectName(SIM_WINDOW_OBJECT_NAME)
+                self.setStyleSheet(load_window_style(SIM_WINDOW_OBJECT_NAME))
+                self.resize(1440, 900)
+                columns = QtWidgets.QHBoxLayout(self)
+                columns.setContentsMargins(10, 10, 10, 10)
+                columns.setSpacing(10)
+                other_column = QtWidgets.QWidget(self)
+                other_column.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+                panel = QtWidgets.QWidget(self)
+                columns.addWidget(other_column, 3)
+                columns.addWidget(panel, 2)
+                self.ui = Ui_panel_sim()
+                self.ui.setupUi(panel)
+                self.ui.panel_sim = panel
                 self.ui.verticalLayout_simConfiguration.activate()
 
             def closeEvent(self, event):
@@ -536,7 +541,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(label.toolTip(), str(window._current_sim_raw_save_path()))
 
     def test_save_path_wired_layout_keeps_long_suffixes_clear_of_browse_and_zscan(self):
-        legacy_main = load_legacy_main_module()
         host, window = self._build_save_path_host()
         try:
             window.setup_sim_save_path_module()
@@ -577,7 +581,7 @@ class SimPreviewRestartTests(unittest.TestCase):
                     for point in (browse.rect().center(), QtCore.QPoint(1, browse.height() // 2),
                                   QtCore.QPoint(browse.width() - 2, browse.height() // 2)):
                         self.assertIs(host.childAt(browse.mapTo(host, point)), browse)
-                    with mock.patch.object(legacy_main.qw.QFileDialog, "getExistingDirectory", return_value="") as choose:
+                    with mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value="") as choose:
                         QtTest.QTest.mouseClick(browse, QtCore.Qt.LeftButton)
                     choose.assert_called_once()
                     self._assert_save_path_preview_fits_two_lines(window)
@@ -749,7 +753,6 @@ class SimPreviewRestartTests(unittest.TestCase):
             host_widget.close()
 
     def test_live_setting_change_keeps_config_update_in_memory(self):
-        legacy_main = load_legacy_main_module()
         save_flags = []
         timer = TimerSpy()
         window = SimpleNamespace(
@@ -760,14 +763,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             _refresh_sim_save_path_preview=mock.Mock(),
         )
 
-        legacy_main.MainWindow.on_sim_camera_setting_changed(window)
+        SimMainWindow.on_sim_camera_setting_changed(window)
 
         self.assertEqual(save_flags, [False])
         window._refresh_sim_save_path_preview.assert_called_once_with()
         self.assertEqual(timer.start_calls, [150])
 
     def test_camera_setting_change_refreshes_next_filename_from_synced_config(self):
-        legacy_main = load_legacy_main_module()
         host_widget, window = self._build_save_path_host()
         try:
             window.setup_sim_save_path_module()
@@ -787,7 +789,7 @@ class SimPreviewRestartTests(unittest.TestCase):
 
             window.sync_sim_camera_config_from_ui = sync_camera_config
 
-            legacy_main.MainWindow.on_sim_camera_setting_changed(window)
+            SimMainWindow.on_sim_camera_setting_changed(window)
 
             label = window.ui.lbl_main_savePath_preview
             self.assertTrue(label.text().startswith("Next: 1_561_"))
@@ -799,7 +801,6 @@ class SimPreviewRestartTests(unittest.TestCase):
             host_widget.close()
 
     def test_auto_loaded_legacy_configuration_keeps_sim_camera_from_main_config(self):
-        legacy_main = load_legacy_main_module()
         from sim_control.models import AppConfig, CameraConfig
 
         app_config = AppConfig(
@@ -818,7 +819,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             _refresh_sim_save_path_preview=mock.Mock(),
         )
 
-        legacy_main.MainWindow.apply_loaded_sim_settings_payload(
+        SimMainWindow.apply_loaded_sim_settings_payload(
             window,
             {
                 "spb_sCMOS_pixelWidth": 2048,
@@ -839,7 +840,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         window._refresh_sim_save_path_preview.assert_called_once_with()
 
     def test_manual_legacy_configuration_load_keeps_flat_sim_camera_fallback(self):
-        legacy_main = load_legacy_main_module()
         window = SimpleNamespace(
             sync_sim_camera_config_from_ui=mock.Mock(),
             sync_sim_camera_controls_from_config=mock.Mock(),
@@ -847,7 +847,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             _refresh_sim_save_path_preview=mock.Mock(),
         )
 
-        legacy_main.MainWindow.apply_loaded_sim_settings_payload(
+        SimMainWindow.apply_loaded_sim_settings_payload(
             window,
             {
                 "spb_sCMOS_pixelWidth": 512,
@@ -864,7 +864,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         window._refresh_sim_save_path_preview.assert_called_once_with()
 
     def test_sync_sim_camera_config_from_ui_commits_pending_spinbox_text(self):
-        legacy_main = load_legacy_main_module()
         camera = SimpleNamespace(
             device_index=0,
             device_label="",
@@ -896,13 +895,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             refresh_sim_settings_summary=mock.Mock(),
         )
         window.sync_sim_camera_roi_position_controls = lambda controls_enabled=None: (
-            legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.sync_sim_camera_config_from_ui(window, save_to_disk=False)
+        SimMainWindow.sync_sim_camera_config_from_ui(window, save_to_disk=False)
 
         self.assertEqual(exposure_spin.interpret_calls, 1)
         self.assertEqual(roi_x_spin.interpret_calls, 1)
@@ -914,7 +913,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(camera.roi_y, 248)
 
     def test_loading_configuration_suppresses_sim_camera_setting_side_effects(self):
-        legacy_main = load_legacy_main_module()
         window = SimpleNamespace(
             _loading_configure_settings=True,
             sync_sim_camera_config_from_ui=mock.Mock(),
@@ -923,7 +921,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_acquisition_controller=SimpleNamespace(apply_camera_config=mock.Mock()),
         )
 
-        legacy_main.MainWindow.on_sim_camera_setting_changed(window)
+        SimMainWindow.on_sim_camera_setting_changed(window)
 
         window.sync_sim_camera_config_from_ui.assert_not_called()
         window.select_current_sim_running_order.assert_not_called()
@@ -931,7 +929,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         window.sim_acquisition_controller.apply_camera_config.assert_not_called()
 
     def test_camera_setting_change_refreshes_slm_running_order_without_camera_connection(self):
-        legacy_main = load_legacy_main_module()
         save_flags = []
         refresh_calls = []
         window = SimpleNamespace(
@@ -943,14 +940,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             refresh_sim_settings_summary=mock.Mock(),
         )
 
-        legacy_main.MainWindow.on_sim_camera_setting_changed(window)
+        SimMainWindow.on_sim_camera_setting_changed(window)
 
         self.assertEqual(save_flags, [False])
         self.assertEqual(refresh_calls, [False])
         self.assertEqual(window.sim_app_config.selected_running_order, "old_ro")
 
     def test_connected_camera_setting_change_applies_config_and_refreshes_runtime_timing(self):
-        legacy_main = load_legacy_main_module()
         save_flags = []
         refresh_calls = []
         camera = SimpleNamespace(bit_depth=16)
@@ -971,7 +967,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             refresh_sim_settings_summary=lambda: refresh_calls.append("refreshed"),
         )
 
-        legacy_main.MainWindow.on_sim_camera_setting_changed(window)
+        SimMainWindow.on_sim_camera_setting_changed(window)
 
         self.assertEqual(save_flags, [False])
         controller.apply_camera_config.assert_called_once_with(camera)
@@ -980,7 +976,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(refresh_calls, ["refreshed"])
 
     def test_start_sim_preview_applies_camera_config_before_preview_start(self):
-        legacy_main = load_legacy_main_module()
         events = []
         camera = SimpleNamespace(bit_depth=16, exposure_us=500_000)
         controller = SimpleNamespace(
@@ -1012,7 +1007,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             refresh_sim_settings_summary=lambda: events.append("summary"),
         )
 
-        legacy_main.MainWindow.start_sim_preview(window)
+        SimMainWindow.start_sim_preview(window)
 
         self.assertEqual(events[:3], ["sync", "apply", "summary"])
         self.assertEqual(events[-1], "preview")
@@ -1020,13 +1015,12 @@ class SimPreviewRestartTests(unittest.TestCase):
         preview_camera = preview_controller.start.call_args.args[0]
         self.assertIs(applied_camera, preview_camera)
         self.assertIsNot(applied_camera, camera)
-        self.assertEqual(applied_camera.exposure_us, legacy_main.SIM_PREVIEW_EXPOSURE_US)
+        self.assertEqual(applied_camera.exposure_us, SIM_PREVIEW_EXPOSURE_US)
         self.assertEqual(camera.exposure_us, 500_000)
         preview_controller.start.assert_called_once_with(applied_camera, timeout_ms=200)
         self.assertEqual(window.sim_runtime_timing_snapshot["recommended_inter_frame_gap_us"], 4800)
 
     def test_successful_camera_connection_starts_preview_after_releasing_the_connect_worker(self):
-        legacy_main = load_legacy_main_module()
         for connected, closing in ((True, False), (False, False), (True, True)):
             with self.subTest(connected=connected, closing=closing):
                 thread = mock.Mock()
@@ -1042,15 +1036,14 @@ class SimPreviewRestartTests(unittest.TestCase):
                 )
                 window.start_sim_preview = mock.Mock(side_effect=lambda: self.assertIsNone(window._cam_connect_thread))
 
-                legacy_main.MainWindow._on_cam_connect_thread_finished(window, thread)
-                legacy_main.MainWindow._on_cam_connect_thread_finished(window, thread)
+                SimMainWindow._on_cam_connect_thread_finished(window, thread)
+                SimMainWindow._on_cam_connect_thread_finished(window, thread)
 
                 self.assertEqual(window.start_sim_preview.call_count, int(connected and not closing))
                 self.assertEqual(window.set_sim_camera_controls_enabled.call_count, int(connected and not closing))
                 thread.deleteLater.assert_called_once_with()
 
     def test_closing_live_view_during_configuration_ignores_delayed_start(self):
-        legacy_main = load_legacy_main_module()
         callbacks = []
         preview_controller = SimpleNamespace(start=mock.Mock())
         window = SimpleNamespace(
@@ -1072,9 +1065,9 @@ class SimPreviewRestartTests(unittest.TestCase):
             stop_sim_preview=mock.Mock(),
         )
 
-        with mock.patch.object(legacy_main.MainWindow, "_async_sim_hardware_available", return_value=True):
-            self.assertTrue(legacy_main.MainWindow.start_sim_preview(window))
-        legacy_main.MainWindow._abort_sim_live_view(window)
+        with mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=True):
+            self.assertTrue(SimMainWindow.start_sim_preview(window))
+        SimMainWindow._abort_sim_live_view(window)
         config, start = callbacks.pop()
         start(config)
 
@@ -1084,7 +1077,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         window.stop_sim_preview.assert_called_once_with(wait=False, clear_restart=True, clear_display=True)
 
     def test_closing_live_view_during_an_acquisition_cancels_only_preview_resume(self):
-        legacy_main = load_legacy_main_module()
         window = SimpleNamespace(
             sim_camera_connected=True,
             sim_acquisition_in_progress=True,
@@ -1097,7 +1089,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             update_sim_camera_action_buttons=mock.Mock(),
         )
 
-        legacy_main.MainWindow._abort_sim_live_view(window)
+        SimMainWindow._abort_sim_live_view(window)
 
         self.assertTrue(window.sim_camera_connected)
         self.assertTrue(window.sim_acquisition_in_progress)
@@ -1108,7 +1100,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         window.stop_sim_preview.assert_not_called()
 
     def test_camera_disconnect_blocks_preview_and_camera_settings_while_in_flight(self):
-        legacy_main = load_legacy_main_module()
         jobs = []
         window = SimpleNamespace(
             sim_camera_connected=True,
@@ -1129,17 +1120,17 @@ class SimPreviewRestartTests(unittest.TestCase):
             return True
 
         with (
-            mock.patch.object(legacy_main.MainWindow, "_async_sim_hardware_available", return_value=True),
-            mock.patch.object(legacy_main.MainWindow, "_start_sim_hardware_command", side_effect=enqueue),
-            mock.patch.object(legacy_main.qw.QMessageBox, "warning"),
+            mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=True),
+            mock.patch.object(SimMainWindow, "_start_sim_hardware_command", side_effect=enqueue),
+            mock.patch.object(QtWidgets.QMessageBox, "warning"),
         ):
-            self.assertTrue(legacy_main.MainWindow.btn_sCMOS_connection_function(window))
+            self.assertTrue(SimMainWindow.btn_sCMOS_connection_function(window))
             self.assertTrue(window._sim_camera_disconnecting)
-            legacy_main.MainWindow.btn_sCMOS_connection_function(window)
-            self.assertFalse(legacy_main.MainWindow.start_sim_preview(window))
-            legacy_main.MainWindow.on_sim_camera_setting_changed(window)
-            self.assertFalse(legacy_main.MainWindow._start_sim_camera_config_apply(window, object()))
-            self.assertEqual(legacy_main.MainWindow.apply_connected_sim_camera_config(window), {})
+            SimMainWindow.btn_sCMOS_connection_function(window)
+            self.assertFalse(SimMainWindow.start_sim_preview(window))
+            SimMainWindow.on_sim_camera_setting_changed(window)
+            self.assertFalse(SimMainWindow._start_sim_camera_config_apply(window, object()))
+            self.assertEqual(SimMainWindow.apply_connected_sim_camera_config(window), {})
             self.assertEqual(len(jobs), 1)
             jobs[0]("disconnect failed")
 
@@ -1150,7 +1141,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(window.set_sim_camera_controls_enabled.call_args_list, [mock.call(False), mock.call(True)])
 
     def test_size_dropdown_activation_centers_1024_roi_on_2048_sensor(self):
-        legacy_main = load_legacy_main_module()
         on_change_calls = []
         camera = SimpleNamespace(roi_x=0, roi_y=0, roi_width=2048, roi_height=2048)
         roi_x_spin = SpinBoxSpy(0, maximum=0, enabled=False)
@@ -1168,13 +1158,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             on_sim_camera_setting_changed=lambda: on_change_calls.append("changed"),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.on_sim_camera_size_activated(window)
+        SimMainWindow.on_sim_camera_size_activated(window)
 
         self.assertEqual(camera.roi_width, 1024)
         self.assertEqual(camera.roi_height, 1024)
@@ -1189,7 +1179,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(on_change_calls, ["changed"])
 
     def test_size_dropdown_activation_centers_512_roi_on_2048_sensor(self):
-        legacy_main = load_legacy_main_module()
         on_change_calls = []
         camera = SimpleNamespace(roi_x=512, roi_y=512, roi_width=1024, roi_height=1024)
         roi_x_spin = SpinBoxSpy(512, maximum=1024, enabled=True)
@@ -1207,13 +1196,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             on_sim_camera_setting_changed=lambda: on_change_calls.append("changed"),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.on_sim_camera_size_activated(window)
+        SimMainWindow.on_sim_camera_size_activated(window)
 
         self.assertEqual(camera.roi_width, 512)
         self.assertEqual(camera.roi_height, 512)
@@ -1228,7 +1217,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(on_change_calls, ["changed"])
 
     def test_restart_request_stops_preview_non_blocking_and_defers_restart(self):
-        legacy_main = load_legacy_main_module()
         controller = PreviewControllerSpy()
         starts = []
         blocking_stop_calls = []
@@ -1244,7 +1232,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             update_sim_camera_action_buttons=lambda: None,
         )
 
-        legacy_main.MainWindow.restart_sim_preview_with_current_settings(window)
+        SimMainWindow.restart_sim_preview_with_current_settings(window)
 
         self.assertTrue(window.sim_preview_restart_requested)
         self.assertTrue(window.sim_preview_stop_in_progress)
@@ -1253,7 +1241,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(starts, [])
 
     def test_preview_stopped_status_restarts_once_when_restart_is_pending(self):
-        legacy_main = load_legacy_main_module()
         starts = []
         live_view = mock.Mock()
         window = SimpleNamespace(
@@ -1267,7 +1254,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_preview_window=live_view,
         )
 
-        legacy_main.MainWindow.slot_handle_sim_preview_status(window, "preview_stopped", {})
+        SimMainWindow.slot_handle_sim_preview_status(window, "preview_stopped", {})
 
         self.assertFalse(window.sim_preview_restart_requested)
         self.assertFalse(window.sim_preview_stop_in_progress)
@@ -1275,7 +1262,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(starts, ["start"])
 
     def test_preview_stopped_status_does_not_restart_when_live_request_was_cancelled(self):
-        legacy_main = load_legacy_main_module()
         starts = []
         window = SimpleNamespace(
             sim_preview_active=False,
@@ -1288,14 +1274,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             update_sim_camera_action_buttons=lambda: None,
         )
 
-        legacy_main.MainWindow.slot_handle_sim_preview_status(window, "preview_stopped", {})
+        SimMainWindow.slot_handle_sim_preview_status(window, "preview_stopped", {})
 
         self.assertFalse(window.sim_preview_restart_requested)
         self.assertFalse(window.sim_preview_stop_in_progress)
         self.assertEqual(starts, [])
 
     def test_preview_started_status_starts_poll_timer_and_resets_last_sequence(self):
-        legacy_main = load_legacy_main_module()
         timer = TimerSpy()
         controller = SimpleNamespace(frame_poll_interval_ms=40)
         window = SimpleNamespace(
@@ -1309,7 +1294,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             update_sim_camera_action_buttons=lambda: None,
         )
 
-        legacy_main.MainWindow.slot_handle_sim_preview_status(window, "preview_started", {})
+        SimMainWindow.slot_handle_sim_preview_status(window, "preview_started", {})
 
         self.assertTrue(window.sim_preview_active)
         self.assertFalse(window.sim_preview_restart_requested)
@@ -1318,7 +1303,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(timer.start_calls, [40])
 
     def test_late_preview_started_status_does_not_reactivate_cancelled_view(self):
-        legacy_main = load_legacy_main_module()
         timer = TimerSpy()
         window = SimpleNamespace(
             sim_preview_requested=False,
@@ -1328,14 +1312,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_preview_poll_timer=timer,
         )
 
-        legacy_main.MainWindow.slot_handle_sim_preview_status(window, "preview_started", {})
+        SimMainWindow.slot_handle_sim_preview_status(window, "preview_started", {})
 
         self.assertFalse(window.sim_preview_active)
         self.assertFalse(window.sim_preview_started_confirmed)
         self.assertEqual(timer.start_calls, [])
 
     def test_update_sim_camera_action_buttons_keeps_abort_label_while_live_restart_is_pending(self):
-        legacy_main = load_legacy_main_module()
         live_button = ButtonSpy()
         connection_button = ButtonSpy()
         refresh_button = ButtonSpy()
@@ -1355,12 +1338,11 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
 
-        legacy_main.MainWindow.update_sim_camera_action_buttons(window)
+        SimMainWindow.update_sim_camera_action_buttons(window)
 
         self.assertEqual(live_button.text, "Abort")
 
     def test_live_button_cancels_pending_restart_during_stop_in_progress(self):
-        legacy_main = load_legacy_main_module()
         stop_calls = []
         window = SimpleNamespace(
             sim_camera_connected=True,
@@ -1374,7 +1356,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             start_sim_preview=mock.Mock(),
         )
 
-        legacy_main.MainWindow.btn_sCMOS_live_function(window)
+        SimMainWindow.btn_sCMOS_live_function(window)
 
         self.assertFalse(window.sim_preview_requested)
         self.assertFalse(window.sim_preview_restart_requested)
@@ -1382,7 +1364,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         window.start_sim_preview.assert_not_called()
 
     def test_stop_sim_preview_stops_poll_timer_and_resets_last_sequence(self):
-        legacy_main = load_legacy_main_module()
         timer = TimerSpy()
         controller = PreviewControllerSpy()
         window = SimpleNamespace(
@@ -1398,7 +1379,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_preview_window=mock.Mock(),
         )
 
-        legacy_main.MainWindow.stop_sim_preview(window, wait=False, clear_restart=True)
+        SimMainWindow.stop_sim_preview(window, wait=False, clear_restart=True)
 
         self.assertEqual(timer.stop_calls, 1)
         self.assertEqual(window.sim_last_preview_sequence, -1)
@@ -1407,7 +1388,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         window._clear_sim_preview_display.assert_not_called()
 
     def test_stop_sim_preview_clears_display_only_when_requested(self):
-        legacy_main = load_legacy_main_module()
         controller = PreviewControllerSpy()
         clear_display = mock.Mock()
         window = SimpleNamespace(
@@ -1422,7 +1402,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             update_sim_camera_action_buttons=lambda: None,
         )
 
-        legacy_main.MainWindow.stop_sim_preview(
+        SimMainWindow.stop_sim_preview(
             window,
             wait=False,
             clear_restart=True,
@@ -1431,14 +1411,10 @@ class SimPreviewRestartTests(unittest.TestCase):
 
         clear_display.assert_called_once_with()
 
-    def test_main_window_uses_module_local_default_configuration_path(self):
-        source = (CONTROL_ROOT / "main.py").read_text(encoding="utf-8")
-
-        self.assertIn('default_path = Path(__file__).parent / "lastConfiguration.json"', source)
-        self.assertNotIn('default_path = Path(os.getcwd()) / "lastConfiguration.json"', source)
+    # test_main_window_uses_module_local_default_configuration_path（查微流控 main.py 里
+    # lastConfiguration.json 的默认路径）在 tests/microfluidics/test_sim_preview_restart_integration.py。
 
     def test_trigger_sim_formal_acquisition_snapshots_live_request_and_clears_requested_flag(self):
-        legacy_main = load_legacy_main_module()
         from sim_control.models import AppConfig, CameraConfig
 
         stop_calls = []
@@ -1473,7 +1449,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_preview_restart_timer=timer,
         )
 
-        legacy_main.MainWindow.trigger_sim_formal_acquisition(window, trigger_source="test")
+        SimMainWindow.trigger_sim_formal_acquisition(window, trigger_source="test")
 
         self.assertEqual(timer.stop_calls, 1)
         self.assertTrue(window.sim_resume_preview_after_acquisition)
@@ -1498,7 +1474,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertTrue(start_kwargs["apply_camera_config"])
 
     def test_trigger_sim_raw_9frame_acquisition_disables_reconstruction_and_uses_config_z_scan(self):
-        legacy_main = load_legacy_main_module()
         from sim_control.models import AppConfig
 
         combo = ComboBoxSpy()
@@ -1532,7 +1507,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             ensure_sim_runtime=lambda: None,
             stop_immediate_live_mode=mock.Mock(),
             _immediate_live_active_or_pending=mock.Mock(return_value=False),
-            _select_immediate_ro_none_without_clearing=lambda: legacy_main.MainWindow._select_immediate_ro_none_without_clearing(window),
+            _select_immediate_ro_none_without_clearing=lambda: SimMainWindow._select_immediate_ro_none_without_clearing(window),
             _update_immediate_ro_dropdown_tooltip=mock.Mock(),
             ensure_sim_raw_stack_save_worker=mock.Mock(),
             disconnect_sim_reconstruction_worker_from_controller=mock.Mock(),
@@ -1544,7 +1519,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_preview_restart_timer=TimerSpy(),
         )
 
-        legacy_main.MainWindow.trigger_sim_raw_9frame_acquisition(window, trigger_source="test")
+        SimMainWindow.trigger_sim_raw_9frame_acquisition(window, trigger_source="test")
 
         window.stop_immediate_live_mode.assert_called_once_with(reset_dropdown=False)
         window._immediate_live_active_or_pending.assert_called_once_with()
@@ -1581,7 +1556,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertTrue(app_config.z_scan.enabled)
 
     def test_mcu_z_stack_mode_is_blocked_before_any_hardware_or_preview_side_effect(self):
-        legacy_main = load_legacy_main_module()
         from sim_control.models import AppConfig
 
         app_config = AppConfig()
@@ -1599,8 +1573,8 @@ class SimPreviewRestartTests(unittest.TestCase):
             update_sim_runtime_status_widgets=mock.Mock(),
         )
 
-        with mock.patch.object(legacy_main.qw.QMessageBox, "information") as information:
-            legacy_main.MainWindow.trigger_sim_formal_acquisition(
+        with mock.patch.object(QtWidgets.QMessageBox, "information") as information:
+            SimMainWindow.trigger_sim_formal_acquisition(
                 window,
                 trigger_source="mcu_function_trigger",
                 raw_only=False,
@@ -1618,7 +1592,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         information.assert_called_once()
 
     def test_manual_raw_stack_mode_dispatches_dedicated_zstack_without_normal_batch_routing(self):
-        legacy_main = load_legacy_main_module()
         from sim_control.models import AppConfig
 
         app_config = AppConfig()
@@ -1663,7 +1636,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_preview_restart_timer=TimerSpy(),
         )
 
-        legacy_main.MainWindow.trigger_sim_raw_9frame_acquisition(window, trigger_source="sim9_button")
+        SimMainWindow.trigger_sim_raw_9frame_acquisition(window, trigger_source="sim9_button")
 
         controller.start_single_acquisition.assert_not_called()
         controller.start_z_stack_acquisition.assert_called_once()
@@ -1680,7 +1653,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(window._sim_z_stack_acquisition_pending["layers"], 7)
 
     def test_manual_autofocus_reuses_one_reserved_number_for_diagnostics_and_final_raw_sim9(self):
-        legacy_main = load_legacy_main_module()
         from sim_control.models import AppConfig
 
         app_config = AppConfig()
@@ -1727,7 +1699,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             sim_preview_restart_timer=TimerSpy(),
         )
 
-        legacy_main.MainWindow.trigger_sim_raw_9frame_acquisition(window, trigger_source="sim9_button")
+        SimMainWindow.trigger_sim_raw_9frame_acquisition(window, trigger_source="sim9_button")
 
         start_kwargs = controller.start_single_acquisition.call_args.kwargs
         self.assertTrue(start_kwargs["z_scan_enabled"])
@@ -1743,7 +1715,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         window._reserve_sim_raw_save_path_for_task.assert_not_called()
 
     def test_trigger_sim_formal_acquisition_blocks_when_preview_does_not_stop(self):
-        legacy_main = load_legacy_main_module()
         from sim_control.models import AppConfig
 
         warnings = []
@@ -1777,11 +1748,11 @@ class SimPreviewRestartTests(unittest.TestCase):
         )
 
         with mock.patch.object(
-            legacy_main.qw.QMessageBox,
+            QtWidgets.QMessageBox,
             "warning",
             side_effect=lambda _parent, title, message: warnings.append((title, message)),
         ):
-            legacy_main.MainWindow.trigger_sim_formal_acquisition(window, trigger_source="test")
+            SimMainWindow.trigger_sim_formal_acquisition(window, trigger_source="test")
 
         self.assertFalse(window.sim_acquisition_in_progress)
         self.assertTrue(window.sim_preview_requested)
@@ -1791,7 +1762,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(warnings, [("SIM Preview", "SIM preview is still stopping. Please retry after it stops.")])
 
     def test_trigger_sim_formal_acquisition_blocks_when_slm_is_disconnected(self):
-        legacy_main = load_legacy_main_module()
         from sim_control.models import AppConfig
 
         warning_messages = []
@@ -1819,16 +1789,14 @@ class SimPreviewRestartTests(unittest.TestCase):
             set_sim_camera_controls_enabled=lambda enabled: None,
         )
 
-        with mock.patch.object(legacy_main.qw.QMessageBox, "information", side_effect=lambda _parent, title, message: warning_messages.append((title, message))):
-            legacy_main.MainWindow.trigger_sim_formal_acquisition(window, trigger_source="test")
+        with mock.patch.object(QtWidgets.QMessageBox, "information", side_effect=lambda _parent, title, message: warning_messages.append((title, message))):
+            SimMainWindow.trigger_sim_formal_acquisition(window, trigger_source="test")
 
         self.assertEqual(warning_messages, [("SIM SLM", "Please connect the SLM before starting SIM acquisition.")])
         controller.initialize_hardware.assert_not_called()
         controller.start_single_acquisition.assert_not_called()
 
     def test_slot_handle_sim_acquisition_ready_accepts_summary_payload_without_raw_stack(self):
-        legacy_main = load_legacy_main_module()
-
         summary = {
             "task_id": "task-2",
             "stack_shape": [9, 2, 3],
@@ -1860,7 +1828,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             start_sim_preview=lambda: starts.append("start"),
         )
 
-        legacy_main.MainWindow.slot_handle_sim_acquisition_ready(window, summary)
+        SimMainWindow.slot_handle_sim_acquisition_ready(window, summary)
 
         self.assertFalse(window.sim_acquisition_in_progress)
         self.assertEqual(action_updates, ["updated"])
@@ -1874,8 +1842,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertIn("stage timeout", status_label.setText.call_args.args[0])
 
     def test_zstack_complete_result_restores_ui_routing_and_preview_without_reconstruction(self):
-        legacy_main = load_legacy_main_module()
-
         result = SimpleNamespace(
             task_id="zstack-task-1",
             status="complete",
@@ -1908,8 +1874,8 @@ class SimPreviewRestartTests(unittest.TestCase):
             start_sim_preview=mock.Mock(),
         )
 
-        with mock.patch.object(legacy_main.qw.QMessageBox, "information") as information:
-            legacy_main.MainWindow.slot_handle_sim_z_stack_result(window, result)
+        with mock.patch.object(QtWidgets.QMessageBox, "information") as information:
+            SimMainWindow.slot_handle_sim_z_stack_result(window, result)
 
         self.assertIs(window.sim_last_z_stack_result, result)
         self.assertFalse(window.sim_acquisition_in_progress)
@@ -1927,8 +1893,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertTrue(runtime_payload["return_outcome"]["succeeded"])
 
     def test_zstack_failure_warning_reports_retained_partial_output(self):
-        legacy_main = load_legacy_main_module()
-
         result = SimpleNamespace(
             task_id="zstack-task-failed",
             status="failed",
@@ -1961,8 +1925,8 @@ class SimPreviewRestartTests(unittest.TestCase):
             start_sim_preview=mock.Mock(),
         )
 
-        with mock.patch.object(legacy_main.qw.QMessageBox, "warning") as warning:
-            legacy_main.MainWindow.slot_handle_sim_acquisition_failed(
+        with mock.patch.object(QtWidgets.QMessageBox, "warning") as warning:
+            SimMainWindow.slot_handle_sim_acquisition_failed(
                 window,
                 "zstack-task-failed",
                 "camera failed\ntraceback detail",
@@ -1976,8 +1940,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertIn("stage timeout", display_message)
 
     def test_slot_handle_sim_acquisition_ready_raw_only_does_not_start_reconstruction(self):
-        legacy_main = load_legacy_main_module()
-
         summary = {
             "task_id": "raw-task-2",
             "stack_shape": [9, 2, 3],
@@ -1999,7 +1961,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             _restore_sim_post_acquisition_routing_after_raw_only=lambda: restore_calls.append("restore"),
         )
 
-        legacy_main.MainWindow.slot_handle_sim_acquisition_ready(window, summary)
+        SimMainWindow.slot_handle_sim_acquisition_ready(window, summary)
 
         self.assertFalse(window.sim_acquisition_in_progress)
         self.assertIn("acquisition_complete", status_updates)
@@ -2008,8 +1970,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(restore_calls, ["restore"])
 
     def test_slot_handle_sim_acquisition_ready_late_raw_summary_does_not_override_saved_status(self):
-        legacy_main = load_legacy_main_module()
-
         status_updates = []
         window = SimpleNamespace(
             sim_acquisition_in_progress=True,
@@ -2024,7 +1984,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             _restore_sim_post_acquisition_routing_after_raw_only=mock.Mock(),
         )
 
-        legacy_main.MainWindow.slot_handle_sim_acquisition_ready(
+        SimMainWindow.slot_handle_sim_acquisition_ready(
             window,
             {"task_id": "raw-task-3", "stack_shape": [9, 2, 3], "stack_dtype": "uint16"},
         )
@@ -2034,7 +1994,7 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertNotIn("reconstruction_starting", status_updates)
 
     def test_slm_ro_mismatch_keeps_connection_and_refreshes_reloaded_repertoire(self):
-        legacy_main = load_legacy_main_module()
+        from sim_control.controller import SimAcquisitionController
         from sim_control.models import AppConfig, BackendConfig, CameraConfig
 
         config = AppConfig(
@@ -2046,7 +2006,7 @@ class SimPreviewRestartTests(unittest.TestCase):
         config.selected_running_order = "stale_ro"
         window = QtWidgets.QWidget()
         self.addCleanup(window.close)
-        controller = legacy_main.SimAcquisitionController(config.backend)
+        controller = SimAcquisitionController(config.backend)
         self.addCleanup(controller.shutdown)
         slm = controller.slm_adapter
         # An identifiable board can still lack the requested exposure bucket.
@@ -2075,16 +2035,16 @@ class SimPreviewRestartTests(unittest.TestCase):
             "refresh_immediate_ro_dropdown", "refresh_sim_slm_devices",
             "_on_sim_hardware_command_thread_finished",
         ):
-            setattr(window, name, types.MethodType(getattr(legacy_main.MainWindow, name), window))
+            setattr(window, name, types.MethodType(getattr(SimMainWindow, name), window))
 
         with (
-            mock.patch.object(legacy_main, "save_app_config") as save_config,
-            mock.patch.object(legacy_main.qw.QMessageBox, "warning") as warning,
+            patch_window_global("save_app_config") as save_config,
+            mock.patch.object(QtWidgets.QMessageBox, "warning") as warning,
             mock.patch.object(controller, "reset_all_daq_low", wraps=controller.reset_all_daq_low) as reset_daq,
             mock.patch.object(slm, "disconnect", wraps=slm.disconnect) as disconnect,
         ):
             try:
-                legacy_main.MainWindow.toggle_sim_slm_connection(window)
+                SimMainWindow.toggle_sim_slm_connection(window)
                 self.assertTrue(_wait_for_condition(lambda: window._slm_connect_thread is None))
                 self.assertIsNone(window._slm_connect_worker)
                 self.assertIsNone(window._slm_connect_bridge)
@@ -2136,7 +2096,6 @@ class SimPreviewRestartTests(unittest.TestCase):
                 self.app.processEvents()
 
     def test_refresh_sim_camera_devices_reuses_connected_camera_without_reenumeration(self):
-        legacy_main = load_legacy_main_module()
         connected_info = {
             "index": 0,
             "display": "0: C15440-20UP [S/N: 501679]",
@@ -2161,7 +2120,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             ui=SimpleNamespace(cmb_sCMOS_camera=combo_box),
         )
 
-        legacy_main.MainWindow.refresh_sim_camera_devices(window)
+        SimMainWindow.refresh_sim_camera_devices(window)
 
         window.prefer_real_sim_hardware.assert_called_once_with(save_to_disk=True, probe_camera=False)
         window.sim_acquisition_controller.camera_connection_info.assert_called_once_with()
@@ -2172,7 +2131,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(window.sim_app_config.camera.device_label, connected_info["display"])
 
     def test_sync_sim_camera_controls_from_config_converts_exposure_to_ms(self):
-        legacy_main = load_legacy_main_module()
         exposure_spin = SpinBoxSpy()
         window = SimpleNamespace(
             sim_app_config=SimpleNamespace(
@@ -2194,18 +2152,17 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.sync_sim_camera_controls_from_config(window)
+        SimMainWindow.sync_sim_camera_controls_from_config(window)
 
         self.assertEqual(exposure_spin.value(), 10)
 
     def test_sync_sim_camera_controls_from_config_blocks_spinbox_signals_during_programmatic_updates(self):
-        legacy_main = load_legacy_main_module()
         roi_x_spin = SignalBlockingSpinBoxSpy()
         roi_y_spin = SignalBlockingSpinBoxSpy()
         exposure_spin = SignalBlockingSpinBoxSpy()
@@ -2231,13 +2188,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.sync_sim_camera_controls_from_config(window)
+        SimMainWindow.sync_sim_camera_controls_from_config(window)
 
         self.assertEqual(roi_x_spin.block_signals_calls, [True, False])
         self.assertEqual(roi_y_spin.block_signals_calls, [True, False])
@@ -2248,7 +2205,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(bit_depth_combo.block_signals_calls, [True, False])
 
     def test_sync_sim_camera_config_from_ui_converts_exposure_ms_to_us(self):
-        legacy_main = load_legacy_main_module()
         camera = SimpleNamespace(
             roi_x=0,
             roi_y=0,
@@ -2274,13 +2230,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.sync_sim_camera_config_from_ui(window, save_to_disk=False)
+        SimMainWindow.sync_sim_camera_config_from_ui(window, save_to_disk=False)
 
         self.assertEqual(camera.roi_width, 1152)
         self.assertEqual(camera.roi_height, 1152)
@@ -2288,7 +2244,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(camera.bit_depth, 12)
 
     def test_sync_sim_camera_controls_from_config_updates_bit_depth_combo(self):
-        legacy_main = load_legacy_main_module()
         bit_depth_combo = ComboBoxSpy(text="16-bit")
         bit_depth_combo.items = ["12-bit", "16-bit"]
         window = SimpleNamespace(
@@ -2311,18 +2266,17 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.sync_sim_camera_controls_from_config(window)
+        SimMainWindow.sync_sim_camera_controls_from_config(window)
 
         self.assertEqual(bit_depth_combo.currentText(), "12-bit")
 
     def test_refresh_sim_camera_bit_depth_choices_includes_user_facing_values_and_fallbacks_to_16_bit(self):
-        legacy_main = load_legacy_main_module()
         camera = SimpleNamespace(bit_depth=10)
         bit_depth_combo = ComboBoxSpy(text="16-bit")
         window = SimpleNamespace(
@@ -2331,14 +2285,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             refresh_sim_settings_summary=lambda: None,
         )
 
-        legacy_main.MainWindow.refresh_sim_camera_bit_depth_choices(window, [12, 16])
+        SimMainWindow.refresh_sim_camera_bit_depth_choices(window, [12, 16])
 
         self.assertEqual(bit_depth_combo.items, ["8-bit", "12-bit", "16-bit"])
         self.assertEqual(bit_depth_combo.currentText(), "16-bit")
         self.assertEqual(camera.bit_depth, 16)
 
     def test_apply_sim_camera_runtime_capabilities_refreshes_flash_roi_presets(self):
-        legacy_main = load_legacy_main_module()
         camera = SimpleNamespace(
             roi_x=0,
             roi_y=0,
@@ -2364,13 +2317,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.apply_sim_camera_runtime_capabilities(
+        SimMainWindow.apply_sim_camera_runtime_capabilities(
             window,
             {
                 "applied_roi": {"x": 0, "y": 0, "width": 2048, "height": 2048},
@@ -2392,7 +2345,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertFalse(roi_y_spin.isEnabled())
 
     def test_connect_button_persists_applied_flash_roi_from_runtime_payload(self):
-        legacy_main = load_legacy_main_module()
         camera = SimpleNamespace(
             roi_x=0,
             roi_y=0,
@@ -2441,23 +2393,23 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
         window.sync_sim_camera_config_from_ui = (
-            lambda save_to_disk=True: legacy_main.MainWindow.sync_sim_camera_config_from_ui(
+            lambda save_to_disk=True: SimMainWindow.sync_sim_camera_config_from_ui(
                 window,
                 save_to_disk=save_to_disk,
             )
         )
 
         with (
-            mock.patch.object(legacy_main, "save_app_config") as save_mock,
-            mock.patch.object(legacy_main.MainWindow, "start_sim_stage_position_polling") as start_z_poll,
+            patch_window_global("save_app_config") as save_mock,
+            mock.patch.object(SimMainWindow, "start_sim_stage_position_polling") as start_z_poll,
         ):
-            legacy_main.MainWindow.btn_sCMOS_connection_function(window)
+            SimMainWindow.btn_sCMOS_connection_function(window)
             from PyQt5.QtTest import QTest
             QTest.qWait(200)
 
@@ -2469,7 +2421,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         start_z_poll.assert_called_once_with(window)
 
     def test_slot_handle_sim_acquisition_status_refreshes_summary_from_runtime_timing(self):
-        legacy_main = load_legacy_main_module()
         refresh_calls = []
         window = SimpleNamespace(
             sim_current_task_id="",
@@ -2477,7 +2428,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             refresh_sim_settings_summary=lambda: refresh_calls.append("refreshed"),
         )
 
-        legacy_main.MainWindow.slot_handle_sim_acquisition_status(
+        SimMainWindow.slot_handle_sim_acquisition_status(
             window,
             "camera_config_applied",
             {
@@ -2493,11 +2444,10 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(refresh_calls, ["refreshed"])
 
     def test_slot_handle_sim_acquisition_status_logs_camera_timing_fallback_warning(self):
-        legacy_main = load_legacy_main_module()
         window = SimpleNamespace(sim_current_task_id="")
 
         with mock.patch("builtins.print") as print_mock:
-            legacy_main.MainWindow.slot_handle_sim_acquisition_status(
+            SimMainWindow.slot_handle_sim_acquisition_status(
                 window,
                 "camera_timing_fallback_warning",
                 {"message": "TIMING_READOUTTIME is unavailable."},
@@ -2508,7 +2458,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertIn("TIMING_READOUTTIME", printed)
 
     def test_formal_return_failure_status_is_forwarded_to_zscan_warning(self):
-        legacy_main = load_legacy_main_module()
         status_label = mock.Mock()
         runtime_updates = []
         window = SimpleNamespace(
@@ -2519,7 +2468,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
 
-        legacy_main.MainWindow.slot_handle_sim_acquisition_status(
+        SimMainWindow.slot_handle_sim_acquisition_status(
             window,
             "z_scan_return_failed",
             {
@@ -2536,7 +2485,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertIn("stage timeout", window._zscan_last_return_failure_message)
 
     def test_sync_sim_camera_controls_from_config_resets_full_frame_origin_and_disables_roi_inputs(self):
-        legacy_main = load_legacy_main_module()
         roi_x_spin = SignalBlockingSpinBoxSpy(value=270, maximum=2304, enabled=True)
         roi_y_spin = SignalBlockingSpinBoxSpy(value=245, maximum=2304, enabled=True)
         combo_box = ComboBoxSpy(enabled=True)
@@ -2551,15 +2499,15 @@ class SimPreviewRestartTests(unittest.TestCase):
                 spb_sCMOS_exposureTime=SignalBlockingSpinBoxSpy(),
             ),
         )
-        window.normalize_sim_camera_config = lambda: legacy_main.MainWindow.normalize_sim_camera_config(window)
+        window.normalize_sim_camera_config = lambda: SimMainWindow.normalize_sim_camera_config(window)
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.sync_sim_camera_controls_from_config(window)
+        SimMainWindow.sync_sim_camera_controls_from_config(window)
 
         self.assertEqual(window.sim_app_config.camera.roi_x, 0)
         self.assertEqual(window.sim_app_config.camera.roi_y, 0)
@@ -2571,7 +2519,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertFalse(roi_y_spin.isEnabled())
 
     def test_sync_sim_camera_controls_from_config_aligns_partial_frame_origin_to_four_pixel_grid(self):
-        legacy_main = load_legacy_main_module()
         roi_x_spin = SignalBlockingSpinBoxSpy(value=270, maximum=2304, enabled=True)
         roi_y_spin = SignalBlockingSpinBoxSpy(value=245, maximum=2304, enabled=True)
         combo_box = ComboBoxSpy(enabled=True)
@@ -2587,13 +2534,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.sync_sim_camera_controls_from_config(window)
+        SimMainWindow.sync_sim_camera_controls_from_config(window)
 
         self.assertEqual(window.sim_app_config.camera.roi_x, 268)
         self.assertEqual(window.sim_app_config.camera.roi_y, 244)
@@ -2605,7 +2552,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertTrue(roi_y_spin.isEnabled())
 
     def test_sync_sim_camera_config_from_ui_clamps_partial_frame_origin_and_keeps_inputs_enabled(self):
-        legacy_main = load_legacy_main_module()
         camera = SimpleNamespace(
             roi_x=0,
             roi_y=0,
@@ -2632,13 +2578,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.sync_sim_camera_config_from_ui(window, save_to_disk=False)
+        SimMainWindow.sync_sim_camera_config_from_ui(window, save_to_disk=False)
 
         self.assertEqual(camera.roi_width, 1152)
         self.assertEqual(camera.roi_height, 1152)
@@ -2652,7 +2598,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertTrue(roi_y_spin.isEnabled())
 
     def test_sync_sim_camera_config_from_ui_for_full_frame_forces_zero_origin(self):
-        legacy_main = load_legacy_main_module()
         camera = SimpleNamespace(
             roi_x=120,
             roi_y=80,
@@ -2679,13 +2624,13 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
 
-        legacy_main.MainWindow.sync_sim_camera_config_from_ui(window, save_to_disk=False)
+        SimMainWindow.sync_sim_camera_config_from_ui(window, save_to_disk=False)
 
         self.assertEqual(camera.roi_width, 2304)
         self.assertEqual(camera.roi_height, 2304)
@@ -2699,7 +2644,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertFalse(roi_y_spin.isEnabled())
 
     def test_connect_button_normalizes_full_frame_origin_before_apply_camera_config(self):
-        legacy_main = load_legacy_main_module()
         camera = SimpleNamespace(
             roi_x=270,
             roi_y=245,
@@ -2735,19 +2679,19 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
         window.sync_sim_camera_config_from_ui = (
-            lambda save_to_disk=True: legacy_main.MainWindow.sync_sim_camera_config_from_ui(
+            lambda save_to_disk=True: SimMainWindow.sync_sim_camera_config_from_ui(
                 window,
                 save_to_disk=save_to_disk,
             )
         )
 
-        legacy_main.MainWindow.btn_sCMOS_connection_function(window)
+        SimMainWindow.btn_sCMOS_connection_function(window)
         from PyQt5.QtTest import QTest
         QTest.qWait(200)
 
@@ -2761,7 +2705,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         self.assertEqual(applied_camera.roi_y, 0)
 
     def test_connect_button_disconnects_camera_when_apply_camera_config_fails(self):
-        legacy_main = load_legacy_main_module()
         camera = SimpleNamespace(
             roi_x=270,
             roi_y=245,
@@ -2798,20 +2741,20 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
         )
         window.sync_sim_camera_roi_position_controls = (
-            lambda controls_enabled=None: legacy_main.MainWindow.sync_sim_camera_roi_position_controls(
+            lambda controls_enabled=None: SimMainWindow.sync_sim_camera_roi_position_controls(
                 window,
                 controls_enabled=controls_enabled,
             )
         )
         window.sync_sim_camera_config_from_ui = (
-            lambda save_to_disk=True: legacy_main.MainWindow.sync_sim_camera_config_from_ui(
+            lambda save_to_disk=True: SimMainWindow.sync_sim_camera_config_from_ui(
                 window,
                 save_to_disk=save_to_disk,
             )
         )
 
-        with mock.patch.object(legacy_main.qw.QMessageBox, "warning"):
-            legacy_main.MainWindow.btn_sCMOS_connection_function(window)
+        with mock.patch.object(QtWidgets.QMessageBox, "warning"):
+            SimMainWindow.btn_sCMOS_connection_function(window)
             from PyQt5.QtTest import QTest
             QTest.qWait(200)
 
@@ -3022,7 +2965,6 @@ class SimPreviewPollingTests(unittest.TestCase):
             cls.app = QtWidgets.QApplication([])
 
     def test_poll_latest_sim_preview_frame_sends_only_the_latest_raw_snapshot(self):
-        legacy_main = load_legacy_main_module()
         from sim_control.preview import SimPreviewController
 
         controller = SimPreviewController(SimpleNamespace(preview_active=False))
@@ -3040,8 +2982,8 @@ class SimPreviewPollingTests(unittest.TestCase):
             controller._worker.publish_preview_frame(np.array([[2]], dtype=np.uint16), fps=2)
             controller._worker.publish_preview_frame(latest_frame, fps=3)
 
-            legacy_main.MainWindow.poll_latest_sim_preview_frame(window)
-            legacy_main.MainWindow.poll_latest_sim_preview_frame(window)
+            SimMainWindow.poll_latest_sim_preview_frame(window)
+            SimMainWindow.poll_latest_sim_preview_frame(window)
 
             self.assertEqual(window.sim_last_preview_sequence, 3)
             live_view.set_frame.assert_called_once()
@@ -3052,7 +2994,6 @@ class SimPreviewPollingTests(unittest.TestCase):
             self.assertTrue(controller.shutdown(wait=True))
 
     def test_minimized_preview_leaves_the_latest_frame_available(self):
-        legacy_main = load_legacy_main_module()
         live_view = mock.Mock()
         live_view.isVisible.return_value = True
         live_view.isMinimized.return_value = True
@@ -3062,41 +3003,23 @@ class SimPreviewPollingTests(unittest.TestCase):
             sim_preview_window=live_view,
         )
 
-        legacy_main.MainWindow.poll_latest_sim_preview_frame(window)
+        SimMainWindow.poll_latest_sim_preview_frame(window)
 
         controller.take_latest_frame.assert_not_called()
         live_view.set_frame.assert_not_called()
 
     def test_clear_sim_preview_releases_the_display_frame(self):
-        legacy_main = load_legacy_main_module()
         live_view = mock.Mock()
         window = SimpleNamespace(sim_preview_window=live_view, sim_last_preview_sequence=8)
 
-        legacy_main.MainWindow._clear_sim_preview_display(window)
+        SimMainWindow._clear_sim_preview_display(window)
 
         self.assertEqual(window.sim_last_preview_sequence, -1)
         live_view.clear_frame.assert_called_once_with()
 
-    def test_sim_camera_gray_max_is_absent_from_settings_and_worker_payload(self):
-        legacy_main = load_legacy_main_module()
-        self.assertNotIn(
-            "spb_sCMOS_displayGray_max",
-            inspect.getsource(legacy_main.MainWindow.collect_current_settings),
-        )
-        self.assertNotIn(
-            "spb_sCMOS_displayGray_max",
-            inspect.getsource(legacy_main.MainWindow.load_configure_settings),
-        )
-        parameter_source = inspect.getsource(legacy_main.MainWindow.update_image_processing_para)
-        self.assertNotIn('sCMOS_para["displayGray_max"]', parameter_source)
-
-    def test_legacy_sim_roi_preview_uses_uint16_full_range(self):
-        from sCMOSCameraThread import ImageProcessor
-
-        frame = np.array([[0, 32768, 65535]], dtype=np.uint16)
-        displayed = ImageProcessor.convert_16bit_to_8bit(None, frame)
-
-        np.testing.assert_array_equal(displayed, np.array([[0, 127, 255]], dtype=np.uint8))
+    # test_sim_camera_gray_max_is_absent_from_settings_and_worker_payload（查微流控参数文件方法和
+    # 高速相机参数）与 test_legacy_sim_roi_preview_uses_uint16_full_range（微流控旧 sCMOS 线程）
+    # 在 tests/microfluidics/test_sim_preview_restart_integration.py。
 
 
 class SimCameraSpinBoxCommitTests(unittest.TestCase):
@@ -3137,7 +3060,6 @@ class SimCameraSpinBoxCommitTests(unittest.TestCase):
                 self.assertEqual(spinbox.value(), expected)
 
     def test_configure_sim_camera_spinboxes_disables_keyboard_tracking(self):
-        legacy_main = load_legacy_main_module()
         window = SimpleNamespace(
             ui=SimpleNamespace(
                 spb_sCMOS_ROI_X=QtWidgets.QSpinBox(),
@@ -3146,8 +3068,8 @@ class SimCameraSpinBoxCommitTests(unittest.TestCase):
             ),
         )
 
-        configurator = getattr(legacy_main.MainWindow, "configure_sim_camera_spinboxes", None)
-        self.assertTrue(callable(configurator), "MainWindow should expose a SIM spinbox configurator.")
+        configurator = getattr(SimMainWindow, "configure_sim_camera_spinboxes", None)
+        self.assertTrue(callable(configurator), "SimMainWindow should expose a SIM spinbox configurator.")
 
         configurator(window)
 
@@ -3158,7 +3080,6 @@ class SimCameraSpinBoxCommitTests(unittest.TestCase):
         self.assertEqual(window.ui.spb_sCMOS_ROI_Y.singleStep(), 4)
 
     def test_configured_sim_spinboxes_commit_only_after_enter_or_focus_loss(self):
-        legacy_main = load_legacy_main_module()
         parent = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(parent)
         roi_x_spin = QtWidgets.QSpinBox()
@@ -3177,8 +3098,8 @@ class SimCameraSpinBoxCommitTests(unittest.TestCase):
             ),
         )
 
-        configurator = getattr(legacy_main.MainWindow, "configure_sim_camera_spinboxes", None)
-        self.assertTrue(callable(configurator), "MainWindow should expose a SIM spinbox configurator.")
+        configurator = getattr(SimMainWindow, "configure_sim_camera_spinboxes", None)
+        self.assertTrue(callable(configurator), "SimMainWindow should expose a SIM spinbox configurator.")
         configurator(window)
 
         roi_x_events = []
@@ -3562,12 +3483,12 @@ class DaqTestRunnerTests(unittest.TestCase):
 class SimRawStackSavedDialogTests(unittest.TestCase):
     """SIM9 帧采集（raw-only）保存完成后弹出信息框的行为测试。
 
-    覆盖 ``control_wangbo/main.py`` 的 ``slot_handle_sim_raw_stack_saved``：9 帧成功
+    覆盖 ``sim_control/main_window/acquisition.py`` 的 ``slot_handle_sim_raw_stack_saved``：9 帧成功
     落盘后用自定义 ``QDialog`` 弹「SIM9 帧采集」完成框，正文含图像格式（尺寸+
     位深）、曝光、波长、总耗时与保存路径；正文用 RichText 分别指定中文
     ``Microsoft YaHei``、英文/数字/路径 ``Arial``，并保持保存路径逻辑行不换行；
     缓存摘要 task_id 不匹配时降级为只显示路径；保存失败路径仍只走静态
-    ``warning``。用 ``MainWindow.__new__`` 构造无 ``__init__`` 实例，并
+    ``warning``。用 ``SimMainWindow.__new__`` 构造无 ``__init__`` 实例，并
     patch ``QDialog.exec_`` 避免真实阻塞，无需硬件。
     """
 
@@ -3575,46 +3496,46 @@ class SimRawStackSavedDialogTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
-    def _make_window(self, main_module):
-        window = main_module.MainWindow.__new__(main_module.MainWindow)
+    def _make_window(self):
+        window = SimMainWindow.__new__(SimMainWindow)
         window.sim_raw_stack_save_finished_task_ids = set()
         window.update_sim_runtime_status_widgets = mock.Mock()
         window.sim_runtime_status_labels = {}
         return window
 
-    def _assert_dialog_widths(self, main_module, dialog, text_label, message_lines):
-        chinese_font = main_module.QFont("Microsoft YaHei", 13)
-        ascii_font = main_module.QFont("Arial", 13)
+    def _assert_dialog_widths(self, dialog, text_label, message_lines):
+        chinese_font = QtGui.QFont("Microsoft YaHei", 13)
+        ascii_font = QtGui.QFont("Arial", 13)
         longest_px = max(
-            main_module.MainWindow._measure_sim_dialog_line_width(
+            SimMainWindow._measure_sim_dialog_line_width(
                 line, chinese_font, ascii_font
             )
             for line in message_lines
         )
         icon_size = dialog.style().pixelMetric(
-            main_module.qw.QStyle.PM_MessageBoxIconSize, None, dialog
+            QtWidgets.QStyle.PM_MessageBoxIconSize, None, dialog
         )
         self.assertGreaterEqual(text_label.minimumWidth(), longest_px + 96)
         self.assertGreaterEqual(dialog.minimumWidth(), longest_px + icon_size + 96 + 80)
 
-    def _assert_dialog_fonts(self, main_module, dialog, text_label):
+    def _assert_dialog_fonts(self, dialog, text_label):
         self.assertEqual(dialog.font().family(), "Microsoft YaHei")
         self.assertEqual(dialog.font().pointSize(), 13)
         self.assertEqual(text_label.font().family(), "Microsoft YaHei")
         self.assertEqual(text_label.font().pointSize(), 13)
-        button_box = dialog.findChild(main_module.qw.QDialogButtonBox)
+        button_box = dialog.findChild(QtWidgets.QDialogButtonBox)
         self.assertIsNotNone(button_box)
         self.assertEqual(button_box.font().family(), "Arial")
         self.assertEqual(button_box.font().pointSize(), 13)
-        ok_button = button_box.button(main_module.qw.QDialogButtonBox.Ok)
+        ok_button = button_box.button(QtWidgets.QDialogButtonBox.Ok)
         self.assertIsNotNone(ok_button)
         self.assertEqual(ok_button.font().family(), "Arial")
         self.assertEqual(ok_button.font().pointSize(), 13)
 
-    def _assert_message_label_html(self, main_module, text_label):
-        self.assertEqual(text_label.textFormat(), main_module.Qt.RichText)
+    def _assert_message_label_html(self, text_label):
+        self.assertEqual(text_label.textFormat(), QtCore.Qt.RichText)
         self.assertFalse(text_label.wordWrap())
-        self.assertTrue(text_label.textInteractionFlags() & main_module.Qt.TextSelectableByMouse)
+        self.assertTrue(text_label.textInteractionFlags() & QtCore.Qt.TextSelectableByMouse)
         html_message = text_label.text()
         self.assertIn("white-space: nowrap", html_message)
         self.assertIn("font-family:'Microsoft YaHei'", html_message)
@@ -3623,8 +3544,7 @@ class SimRawStackSavedDialogTests(unittest.TestCase):
         return html_message
 
     def test_raw_stack_saved_shows_completion_dialog_with_all_details(self):
-        main_module = load_legacy_main_module()
-        window = self._make_window(main_module)
+        window = self._make_window()
         window.sim_last_raw_acquisition_summary = {
             "task_id": "task-1",
             "stack_shape": [9, 2048, 2048],
@@ -3640,21 +3560,21 @@ class SimRawStackSavedDialogTests(unittest.TestCase):
             executed_dialogs.append(dialog)
             return 0
 
-        with mock.patch.object(main_module.qw.QDialog, "exec_", new=_capture_exec):
-            main_module.MainWindow.slot_handle_sim_raw_stack_saved(window, "task-1", saved_path)
+        with mock.patch.object(QtWidgets.QDialog, "exec_", new=_capture_exec):
+            SimMainWindow.slot_handle_sim_raw_stack_saved(window, "task-1", saved_path)
 
         self.assertEqual(len(executed_dialogs), 1)
         dialog = executed_dialogs[0]
         self.assertEqual(dialog.windowTitle(), "SIM9 帧采集")
-        text_label = dialog.findChild(main_module.qw.QLabel, "sim_raw_stack_saved_message_label")
+        text_label = dialog.findChild(QtWidgets.QLabel, "sim_raw_stack_saved_message_label")
         self.assertIsNotNone(text_label)
         message = text_label.property("sim_plain_text")
         self.assertIsInstance(message, str)
         message_lines = message.split("\n")
         # 自定义 dialog 不再使用 QMessageBox 内部布局；正文 label 自己禁止换行并撑宽。
-        self._assert_message_label_html(main_module, text_label)
-        self._assert_dialog_widths(main_module, dialog, text_label, message_lines)
-        self._assert_dialog_fonts(main_module, dialog, text_label)
+        self._assert_message_label_html(text_label)
+        self._assert_dialog_widths(dialog, text_label, message_lines)
+        self._assert_dialog_fonts(dialog, text_label)
         # 总耗时已移到第一行
         self.assertIn("总耗时:", message_lines[0])
         self.assertIn("SIM9 帧采集已完成", message)
@@ -3665,8 +3585,7 @@ class SimRawStackSavedDialogTests(unittest.TestCase):
         self.assertEqual(message_lines[-1], f"保存路径: {saved_path}")
 
     def test_raw_stack_saved_dialog_omits_details_when_task_id_mismatch(self):
-        main_module = load_legacy_main_module()
-        window = self._make_window(main_module)
+        window = self._make_window()
         # 缓存摘要属于另一个 task：保存完成仍弹窗，但降级为只显示路径、不含明细。
         window.sim_last_raw_acquisition_summary = {
             "task_id": "other-task",
@@ -3683,19 +3602,19 @@ class SimRawStackSavedDialogTests(unittest.TestCase):
             executed_dialogs.append(dialog)
             return 0
 
-        with mock.patch.object(main_module.qw.QDialog, "exec_", new=_capture_exec):
-            main_module.MainWindow.slot_handle_sim_raw_stack_saved(window, "task-1", saved_path)
+        with mock.patch.object(QtWidgets.QDialog, "exec_", new=_capture_exec):
+            SimMainWindow.slot_handle_sim_raw_stack_saved(window, "task-1", saved_path)
 
         self.assertEqual(len(executed_dialogs), 1)
         dialog = executed_dialogs[0]
-        text_label = dialog.findChild(main_module.qw.QLabel, "sim_raw_stack_saved_message_label")
+        text_label = dialog.findChild(QtWidgets.QLabel, "sim_raw_stack_saved_message_label")
         self.assertIsNotNone(text_label)
         message = text_label.property("sim_plain_text")
         self.assertIsInstance(message, str)
         message_lines = message.split("\n")
-        self._assert_message_label_html(main_module, text_label)
-        self._assert_dialog_widths(main_module, dialog, text_label, message_lines)
-        self._assert_dialog_fonts(main_module, dialog, text_label)
+        self._assert_message_label_html(text_label)
+        self._assert_dialog_widths(dialog, text_label, message_lines)
+        self._assert_dialog_fonts(dialog, text_label)
         self.assertIn(saved_path, message)
         self.assertEqual(message_lines[-1], f"保存路径: {saved_path}")
         self.assertNotIn("图像格式", message)
@@ -3704,10 +3623,9 @@ class SimRawStackSavedDialogTests(unittest.TestCase):
         self.assertNotIn("总耗时", message)
 
     def test_raw_stack_save_failed_uses_static_warning(self):
-        main_module = load_legacy_main_module()
-        window = self._make_window(main_module)
-        with mock.patch("control_wangbo.main.qw.QMessageBox") as MsgBox:
-            main_module.MainWindow.slot_handle_sim_raw_stack_save_failed(window, "task-1", "disk full")
+        window = self._make_window()
+        with mock.patch.object(QtWidgets, "QMessageBox") as MsgBox:
+            SimMainWindow.slot_handle_sim_raw_stack_save_failed(window, "task-1", "disk full")
 
         MsgBox.warning.assert_called_once()
         # 失败走静态 warning，不实例化完成框

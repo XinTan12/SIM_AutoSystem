@@ -1,9 +1,13 @@
+"""宽场采集：控制器的宽场采集流程，以及共用 SIM 主界面 ``SimMainWindow`` 上的宽场按钮。
+
+只测 SIM，放在 ``tests/`` 根目录，不导入微流控主窗口。宽场按钮在微流控两列布局滚动区里的
+可见性检查在 ``tests/microfluidics/test_widefield_cellsorting_integration.py``。
+"""
+
 from __future__ import annotations
 
 import csv
-import importlib
 import json
-import sys
 import time
 import types
 from pathlib import Path
@@ -13,12 +17,12 @@ import pytest
 import tifffile
 from PyQt5 import QtCore, QtTest, QtWidgets
 
-from .test_ui_regressions import load_windows_gui_fonts
-
 from sim_control.adapters import HardwareError
 from sim_control.controller import SimAcquisitionController
+from sim_control.main_window import SimMainWindow
 from sim_control.models import AppConfig, BackendConfig, CameraConfig, SimTaskConfig, ZScanConfig
 from sim_control.z_position_records import ZPositionAsyncWriter
+from tests.sim_main_window_support import load_windows_gui_fonts
 
 
 @pytest.fixture(scope="module")
@@ -286,16 +290,9 @@ def test_controller_publishes_cleanup_fault_before_widefield_only_retry(app, con
 
 def test_widefield_button_layout_wiring_and_interlock(app, monkeypatch):
     load_windows_gui_fonts()
-    control_root = Path(__file__).resolve().parents[2] / "systems" / "microfluidics" / "control_wangbo"
-    monkeypatch.syspath_prepend(str(control_root))
-    for name in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):
-        if name not in sys.modules:
-            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    main = importlib.import_module("control_wangbo.main")
-    ui_type = importlib.import_module("control_wangbo.CellSorting_ui").Ui_Single_Cell_Sorting
     host = QtWidgets.QWidget()
-    host.ui = ui_type()
-    main.setup_scrollable_cellsorting_ui(host, host.ui)
+    # 和 SimMainWindow 一样建窗口内容：SIM 面板（Ui_panel_sim）放进可滚动区域，host.ui.panel_sim 是面板。
+    SimMainWindow._build_content(host)
     host.sim_app_config = AppConfig()
     host.sim_acquisition_controller = types.SimpleNamespace(is_busy=False, widefield_cleanup_pending=False)
     host.sim_camera_connected = host.sim_slm_connected = True
@@ -305,10 +302,11 @@ def test_widefield_button_layout_wiring_and_interlock(app, monkeypatch):
     host.on_immediate_ro_changed = mock.Mock()
     host._update_immediate_ro_dropdown_tooltip = mock.Mock()
     trigger = mock.Mock()
-    monkeypatch.setattr(main.MainWindow, "trigger_widefield_acquisition", trigger)
+    # 按钮接线是 ``SimMainWindow.trigger_widefield_acquisition(self)`` 的显式调用，所以补在 SimMainWindow 上。
+    monkeypatch.setattr(SimMainWindow, "trigger_widefield_acquisition", trigger)
     try:
-        main.MainWindow._build_sim_immediate_and_acquire_controls(host)
-        main.MainWindow._update_widefield_button(host)
+        SimMainWindow._build_sim_immediate_and_acquire_controls(host)
+        SimMainWindow._update_widefield_button(host)
         button = host.ui.btn_widefield_acquire
         assert host.ui.panel_sim.isAncestorOf(button)
         assert button.parentWidget() is host.ui.btn_sim9_acquire.parentWidget()
@@ -317,13 +315,13 @@ def test_widefield_button_layout_wiring_and_interlock(app, monkeypatch):
         trigger.assert_called_once_with(host)
 
         host.sim_acquisition_in_progress = True
-        main.MainWindow._update_widefield_button(host)
+        SimMainWindow._update_widefield_button(host)
         assert not button.isEnabled()
         host.sim_acquisition_in_progress = False
         host.sim_acquisition_controller.widefield_cleanup_pending = True
-        main.MainWindow._update_widefield_button(host)
+        SimMainWindow._update_widefield_button(host)
         assert button.isEnabled() and button.text() == "重试关光"
-        assert main.MainWindow._sim_runtime_busy(host)
+        assert SimMainWindow._sim_runtime_busy(host)
 
         host.resize(900, 600)
         host.show()
@@ -333,22 +331,16 @@ def test_widefield_button_layout_wiring_and_interlock(app, monkeypatch):
         assert QtCore.QRect(button.mapTo(panel, QtCore.QPoint()), button.size()).bottom() < (
             configuration.mapTo(panel, QtCore.QPoint()).y()
         )
-        assert host.cellsorting_scroll_area.horizontalScrollBar().maximum() == 0
-        host.cellsorting_scroll_area.ensureWidgetVisible(button)
-        assert button.visibleRegion().boundingRect() == button.rect()
+        # 微流控两列布局滚动区（cellsorting_scroll_area）的两条检查（无横向滚动、滚动后完整可见）
+        # 拆到了 tests/microfluidics/test_widefield_cellsorting_integration.py。
     finally:
         host.close()
 
 
 @pytest.mark.parametrize("z_scan_enabled", [False, True])
 def test_gui_waits_for_preview_and_uses_click_time_snapshot(app, monkeypatch, tmp_path, z_scan_enabled):
-    control_root = Path(__file__).resolve().parents[2] / "systems" / "microfluidics" / "control_wangbo"
-    monkeypatch.syspath_prepend(str(control_root))
-    for name in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):
-        if name not in sys.modules:
-            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    main = importlib.import_module("control_wangbo.main")
-    window = main.MainWindow
+    # 被测的都是 SIM 方法，用 SimpleNamespace 当 self 直接调 SimMainWindow 上的函数。
+    window = SimMainWindow
     config = AppConfig(
         camera=CameraConfig(exposure_us=1375, roi_width=512, roi_height=256),
         z_scan=ZScanConfig(enabled=z_scan_enabled, step_um=0.15),
