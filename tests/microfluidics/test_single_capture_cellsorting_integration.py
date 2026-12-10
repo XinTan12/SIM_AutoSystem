@@ -114,6 +114,10 @@ def window(app, main, monkeypatch, tmp_path):
             monkeypatch.setattr(main.MainWindow, name, mock.Mock())
         monkeypatch.setattr(SimMainWindow, "_refresh_initial_sim_devices", mock.Mock())
         monkeypatch.setattr(QtWidgets.QMessageBox, "warning", mock.Mock())
+        # ROI 记录目录按 main.py 的 __file__ 定位：指到临时目录，不在源码目录里建当天的文件夹。
+        control_dir = tmp_path / "control_wangbo"
+        control_dir.mkdir()
+        monkeypatch.setattr(main, "__file__", str(control_dir / "main.py"))
         window = main.MainWindow()
         window.ensure_sim_runtime()
         window.sim_stage_position_timer.stop()

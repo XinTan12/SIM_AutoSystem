@@ -191,6 +191,8 @@ def sim_bit_depth_from_label(label, default=SIM_BIT_DEPTH_DEFAULT):
     return int(digits)
 
 
+# _ConnectWorker 和 _GuiCallbackBridge 名字带下划线，但微流控 main.py 的高速相机枚举也从这里导入它们，
+# 是跨包共用的接口：改名或改签名时同步改 systems/microfluidics/control_wangbo/main.py。
 class _ConnectWorker(QObject):
     """One-shot hardware-connect worker; runs ``fn()`` in a QThread and reports back.
 

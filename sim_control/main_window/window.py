@@ -2,7 +2,8 @@
 
 从微流控主窗口 ``control_wangbo/main.py`` 抽出：SIM 的方法原样搬到同目录的混入类里，
 窗口生命周期（构造、接线、关闭、心跳）在这里，系统专用的部分走钩子。微流控主窗口
-``MainWindow(SimMainWindow)`` 覆盖钩子加上微流控那一列；FLM 直接用这个类。
+``MainWindow(SimMainWindow)`` 覆盖钩子加上微流控那一列。FLM 到第二步才改为直接用这个类，
+第一步仍借用微流控主窗口；第一步里单独构造的 ``SimMainWindow`` 只给测试用（参数文件的几个方法是空实现）。
 """
 
 from __future__ import annotations
