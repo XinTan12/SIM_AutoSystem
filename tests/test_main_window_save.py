@@ -323,6 +323,7 @@ class SaveLinkedTargetTests(SaveTestBase):
             world.wait_idle()
             self.assertEqual(world.levels(), ["warning"], world.messages)
             self.assertIn("flm", world.texts()[0])
+            self.assertIn("本机配置", world.texts()[0], "按路径命中的两条提示措辞一致")
             self.assertIn(str(link), world.texts()[0], "给用户看的提示仍写他选的路径")
         self.assertTrue(repointed["now"], "确实走到了拿锁那一步")
         self.assertFalse(foreign.exists(), "另一套系统的本机配置不能被写出")
@@ -358,6 +359,27 @@ class SaveOwnConfigTests(SaveTestBase):
             world.wait_idle()
             self.assertEqual(world.levels(), ["information"])
             self.assertIn("连同之后的改动", world.texts()[0])
+
+    def test_failing_to_register_the_write_outcome_says_unconfirmed_not_failed(self):
+        # 快照已经交给写盘线程，只是登记结局出错：不能说“保存失败”，也不能让这次 Save 一直挂着。
+        with load_world(self.root) as world:
+            window = world.window
+
+            def boom(_self, version, callback):
+                raise RuntimeError("登记坏了")
+
+            with mock.patch.object(SimMainWindow, "_watch_config_write", boom):
+                world.save(world.config_path)
+                world.wait_idle()
+            self.assertEqual(world.levels(), ["warning"], world.messages)
+            text = world.texts()[0]
+            self.assertIn("无法确认", text)
+            self.assertIn("登记坏了", text)
+            self.assertNotIn("保存失败", text)
+            self.assertFalse(window._save_pending)
+            world.save(world.config_path)
+            world.wait_idle()
+            self.assertEqual(world.levels(), ["warning", "information"], world.messages)
 
     def test_write_failure_is_reported(self):
         fail = threading.Event()

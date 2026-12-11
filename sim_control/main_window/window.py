@@ -79,7 +79,7 @@ def load_window_style(root_object_name: str) -> str:
 class _CloseFinalSave:
     """关窗最终保存阶段的状态：最终快照的版本、结局和写失败弹窗的状态。
 
-    ``version`` 为 None 表示最终快照没有交给写盘线程（生成快照出错，或写盘线程已封口、已停止）。
+    ``version`` 为 None 表示最终快照没有交给写盘线程（生成快照出错、提交出错，或写盘线程已封口、已停止）。
     ``outcome`` 是 None（还在等）、``"written"``（写成了）或 ``"failed"``（写失败，``reason`` 是原因）。
     ``discarding`` 为真表示用户选了“不保存，直接关闭”，只等写盘线程退出。
     """

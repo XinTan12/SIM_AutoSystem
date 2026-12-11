@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,11 +70,13 @@ def plan_startup(
 
     ``config_path`` 是启动流程拿锁之后固定下来的真实路径（``ConfigLock.path``）：给了就读它、
     新建也建在它那里，``StartupPlan.config_path`` 也是它，免得符号链接在弹窗期间被改指而锁住 A、读写 B；
-    不给就按登记表的路径（默认行为不变）。给用户看的提示仍写登记表里的相对路径。
+    不给就按登记表的路径（默认行为不变）。给用户看的提示仍写登记表里的相对路径；拒绝文字里的配置路径
+    也写登记表路径（用户知道的那个，不是链接解析后的真实路径）。
     """
     root = Path(repo_root) if repo_root is not None else REPO_ROOT
+    registered_path = system.config_path_in(root)
     if config_path is None:
-        config_path = system.config_path_in(root)
+        config_path = registered_path
     config_relpath = system.config_relpath.as_posix()
 
     try:
@@ -81,8 +84,10 @@ def plan_startup(
             config_path, system=system.key, check_system_settings=check_system_settings
         )
     except StrictConfigError as exc:
-        if exc.kind == "missing" and not _path_exists(config_path):
+        # 新建要求两处都没有东西：锁记下的路径，和登记表路径（后者上有断开的符号链接等也算有，照旧拒绝）。
+        if exc.kind == "missing" and not _path_exists(config_path) and not _path_exists(registered_path):
             return _plan_create(system, root, config_path, config_relpath)
+        exc.path = os.fspath(registered_path)  # 拒绝文字写登记表路径，与独立采集 GUI 的做法一致
         return StartupPlan(system=system, config_path=config_path, refusal=_refusal_text(system, exc))
 
     confirmations: list[str] = []
@@ -174,7 +179,11 @@ def _refusal_text(system: SystemInfo, error: StrictConfigError) -> str:
 
 
 def _path_exists(path: Path) -> bool:
-    """路径上有没有东西（含断开的符号链接）；连文件信息都查不了时按“有”处理，不当作不存在。"""
+    """路径上有没有东西（含断开的符号链接）；连文件信息都查不了时按“有”处理，不当作不存在。
+
+    ``plan_startup`` 判断“可以新建”时对锁记下的路径和登记表路径各查一次：链接断开时锁记下的是链接目标
+    （不存在），登记表路径本身却是个链接，不能因此当作“没有配置”而新建。
+    """
     try:
         return path.exists() or path.is_symlink()
     except OSError:

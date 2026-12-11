@@ -236,7 +236,17 @@ class SettingsMixin:
                     self._save_pending = False
                     self._settings_op = None
 
-            SimMainWindow._watch_config_write(self, version, done)
+            try:
+                SimMainWindow._watch_config_write(self, version, done)
+            except Exception as exc:
+                # 快照已经交给写盘线程，只是登记等结局出错：不是“保存失败”，文件多半会写成，只是这里无从确认。
+                logger.exception("Save 登记写盘结局出错")
+                self._save_pending = False
+                self._settings_op = None
+                SimMainWindow._show_settings_message(
+                    self, "warning", SAVE_TITLE,
+                    f"配置已交给写盘线程，但无法确认是否写成（{exc}）；关窗时会再写一次，也可以再点一次 Save。",
+                )
             return
         own_system = str(getattr(self.sim_app_config, "system", "") or "")
         # 先按路径拒绝：目标就是另一套系统的本机配置（文件还不存在、损坏或带 BOM 时内容判断看不出来）。
@@ -252,6 +262,7 @@ class SettingsMixin:
         # 快照是深拷贝：``save_app_config`` 会改传进去那个对象的 config_path，运行中配置的路径不变。
         snapshot = SimMainWindow._build_sim_config_snapshot(self)
         other_system: str | None = None
+        other_by_path = False
         try:
             with acquire_config_lock(path) as lock:
                 # 按文件里已有的 system 判断身份要在拿到互斥量之后读：拿锁之前读，另一个程序可能在
@@ -265,6 +276,7 @@ class SettingsMixin:
                     (name for name, foreign_path in foreign_paths.items() if locked == _normalized_path(foreign_path)),
                     None,
                 )
+                other_by_path = other_system is not None
                 if other_system is None:
                     existing = SimMainWindow._existing_config_system(lock.path)
                     if existing is not None and existing != own_system:
@@ -276,9 +288,11 @@ class SettingsMixin:
             SimMainWindow._show_settings_message(self, "warning", SAVE_TITLE, exc.message)
             return
         if other_system is not None:
+            # 按路径命中的（锁外、锁内）写“本机配置”，按文件内容判断的写“配置”。
+            what = "本机配置" if other_by_path else "配置"
             SimMainWindow._show_settings_message(
                 self, "warning", SAVE_TITLE,
-                f"{path} 是另一套系统（{other_system}）的配置，不能覆盖。请换一个文件名。",
+                f"{path} 是另一套系统（{other_system}）的{what}，不能覆盖。请换一个文件名。",
             )
             return
         SimMainWindow._show_settings_message(self, "information", SAVE_TITLE, f"已导出到：{path}")
@@ -786,7 +800,8 @@ class SettingsMixin:
             )
         except Exception as exc:
             logger.exception("Load 登记写盘结局出错")
-            SimMainWindow._load_report(self, session, "unwritten", str(exc))
+            # 最终快照已经交给写盘线程，只是登记等结局出错：不能说“没有交给写盘线程”。
+            SimMainWindow._load_report(self, session, "unconfirmed", str(exc))
 
     def _load_report(self, session: _LoadSession, outcome: str, detail: str) -> None:
         """把硬件结果和写盘结局合成一个提示；提示之后这次 Load 才算结束。"""
@@ -814,6 +829,15 @@ class SettingsMixin:
                         f"设置已加载到界面，但配置文件写入失败：{detail}。设置已在界面上生效，",
                         "关窗时会再写一次，也可以再点一次 Save。",
                         *(["另外有问题：", *problems] if problems else []),
+                    ]
+                )
+            elif outcome == "unconfirmed":
+                text = "".join(
+                    [
+                        "已加载，但有问题：" if problems else "已加载。",
+                        *problems,
+                        f"最终配置已交给写盘线程，但无法确认是否写成（{detail}）；",
+                        "关窗时会再写一次，也可以再点一次 Save。",
                     ]
                 )
             else:

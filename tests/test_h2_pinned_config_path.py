@@ -228,6 +228,67 @@ class PlanStartupPinnedPathTests(unittest.TestCase):
         self.assertEqual(config.system, "flm")
         self.assertFalse((self.root / FLM_CONFIG).exists())
 
+    def test_registered_path_with_something_on_it_is_refused_even_if_the_pinned_target_is_missing(self):
+        """登记表路径上有东西（如断开的符号链接）、锁记下的目标不存在：照旧拒绝，不新建（第 3 轮复审）。"""
+        registered = self.root / FLM_CONFIG
+        registered.parent.mkdir(parents=True)
+        registered.write_text("{}", encoding="utf-8")
+        pinned = self.root / "elsewhere" / "missing.json"
+        before = sorted(self.root.rglob("*"))
+
+        plan = startup.plan_startup(FLM, repo_root=self.root, config_path=pinned)
+
+        self.assertIsNotNone(plan.refusal)
+        self.assertFalse(plan.needs_create)
+        self.assertIsNone(plan.config)
+        self.assertEqual(sorted(self.root.rglob("*")), before, "plan_startup 不能写任何东西")
+        self.assertFalse(pinned.exists())
+        with self.assertRaises(ValueError):
+            startup.apply_startup_plan(plan)
+        self.assertFalse(pinned.exists(), "拒绝之后不该新建文件")
+
+    def test_dangling_registered_symlink_is_refused_not_recreated(self):
+        registered = self.root / FLM_CONFIG
+        registered.parent.mkdir(parents=True)
+        missing_target = self.root / "gone" / "cfg.json"
+        try:
+            os.symlink(missing_target, registered)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"这里建不了符号链接：{exc}")
+
+        plan = startup.plan_startup(FLM, repo_root=self.root, config_path=missing_target)
+
+        self.assertIsNotNone(plan.refusal)
+        self.assertFalse(plan.needs_create)
+        self.assertFalse(missing_target.exists())
+
+    def test_refusal_names_the_registered_path_not_the_pinned_one(self):
+        pinned = self.root / "elsewhere" / "pinned.json"
+        pinned.parent.mkdir(parents=True)
+        bad = payload("flm", 647)
+        del bad["camera"]  # 内容不合格
+        pinned.write_text(json.dumps(bad), encoding="utf-8")
+        registered = self.root / FLM_CONFIG
+
+        plan = startup.plan_startup(FLM, repo_root=self.root, config_path=pinned)
+
+        self.assertIsNotNone(plan.refusal)
+        self.assertIn(str(registered), plan.refusal)
+        self.assertNotIn("pinned.json", plan.refusal)
+        self.assertEqual(plan.config_path, pinned, "读写仍用固定路径")
+
+    def test_refusal_for_too_old_version_also_names_the_registered_path(self):
+        pinned = self.root / "elsewhere" / "pinned.json"
+        pinned.parent.mkdir(parents=True)
+        old = payload("flm", 647)
+        old["config_version"] = 23
+        pinned.write_text(json.dumps(old), encoding="utf-8")
+
+        plan = startup.plan_startup(FLM, repo_root=self.root, config_path=pinned)
+
+        self.assertIn(str(self.root / FLM_CONFIG), plan.refusal)
+        self.assertNotIn("pinned.json", plan.refusal)
+
     def test_default_behavior_without_config_path_is_unchanged(self):
         registered = self.root / FLM_CONFIG
         registered.parent.mkdir(parents=True)

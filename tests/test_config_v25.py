@@ -1122,7 +1122,8 @@ def test_save_fails_at_once_on_non_transient_replace_error(tmp_path, monkeypatch
 
 
 # ---------------------------------------------------------------------------
-# 原子写：配置文件是符号链接时，替换的是真实文件、链接不变（锁名、读取、替换共用同一个真实目标）
+# 原子写：底层写入不解析链接。路径在拿锁时已固定成真实路径（``ConfigLock.path``），这里写的就是给定路径；
+# 给定路径是符号链接（运行期间被移走并换成链接）时明确报错，不跟随、不替换
 # ---------------------------------------------------------------------------
 
 
@@ -1134,40 +1135,47 @@ def _try_file_symlink(link: Path, real: Path) -> None:
         pytest.skip(f"建不了文件符号链接：{exc}")
 
 
-def test_save_through_a_real_symlink_updates_the_real_file_and_keeps_the_link(tmp_path):
+def test_save_with_a_pinned_real_path_keeps_the_link_and_a_link_path_is_refused(tmp_path):
+    # 启动流程先 realpath（拿锁时固定）再写：链接仍是链接，真实文件被更新；直接对链接路径写则报错。
     real_dir = tmp_path / "real_dir"
     real_dir.mkdir()
     real = real_dir / "real.json"
-    _write_old_config(real)
+    old_bytes = _write_old_config(real)
     link_dir = tmp_path / "link_dir"
     link_dir.mkdir()
     link = link_dir / "link.json"
     _try_file_symlink(link, real)
 
-    save_app_config(AppConfig(save=SaveSettings(next_number=77)), link)
+    save_app_config(AppConfig(save=SaveSettings(next_number=77)), Path(os.path.realpath(link)))
 
     assert link.is_symlink(), "链接被替换成了普通文件，之后按链接路径启动会拿到另一把锁"
     assert load_app_config(real).save.next_number == 77
     assert sorted(p.name for p in real_dir.iterdir()) == ["real.json"]
     assert sorted(p.name for p in link_dir.iterdir()) == ["link.json"]
 
+    updated_bytes = real.read_bytes()
+    assert updated_bytes != old_bytes
+    with pytest.raises(config_store.ConfigTargetLinkError):
+        save_app_config(AppConfig(save=SaveSettings(next_number=99)), link)
+    assert link.is_symlink()
+    assert real.read_bytes() == updated_bytes
+    assert sorted(p.name for p in real_dir.iterdir()) == ["real.json"]
+    assert sorted(p.name for p in link_dir.iterdir()) == ["link.json"]
 
-def test_save_resolves_link_to_real_target_without_symlink_privilege(tmp_path, monkeypatch):
-    # 不依赖建符号链接的特权：让 os.path.realpath 把“链接路径”映射到真实路径，断言临时文件建在真实目录、
-    # 替换的是真实文件，链接路径本身没有被当成替换目标。
-    real_dir = tmp_path / "real_dir"
-    real_dir.mkdir()
-    real = real_dir / "real.json"
-    old_bytes = _write_old_config(real)
-    link = tmp_path / "link_dir" / "link.json"
-    link.parent.mkdir()
-    real_realpath = os.path.realpath
 
-    def fake_realpath(path, *args, **kwargs):
-        if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(link)):
-            return os.fspath(real)
-        return real_realpath(path, *args, **kwargs)
+def _forbid_realpath(monkeypatch) -> None:
+    def realpath_must_not_be_called(path, *args, **kwargs):
+        raise AssertionError(f"底层写入不应再解析链接：os.path.realpath({path!r})")
 
+    monkeypatch.setattr(config_store.os.path, "realpath", realpath_must_not_be_called)
+
+
+def test_save_writes_the_given_path_and_never_calls_realpath(tmp_path, monkeypatch):
+    # 新契约：save_app_config 不调用 realpath，写的就是给定路径（临时文件建在它的目录，替换到它本身）。
+    target_dir = tmp_path / "pinned_dir"
+    target_dir.mkdir()
+    target = target_dir / "pinned.json"
+    old_bytes = _write_old_config(target)
     real_replace = os.replace
     replace_calls = []
 
@@ -1175,18 +1183,56 @@ def test_save_resolves_link_to_real_target_without_symlink_privilege(tmp_path, m
         replace_calls.append((Path(source), Path(destination)))
         return real_replace(source, destination)
 
-    monkeypatch.setattr(config_store.os.path, "realpath", fake_realpath)
+    _forbid_realpath(monkeypatch)
     monkeypatch.setattr(config_store.os, "replace", recording_replace)
 
-    save_app_config(AppConfig(save=SaveSettings(next_number=88)), link)
+    returned = save_app_config(AppConfig(save=SaveSettings(next_number=88)), target)
 
-    assert real.read_bytes() != old_bytes
-    assert load_app_config(real).save.next_number == 88
-    assert replace_calls
-    assert set(replace_calls) == {(real_dir / _temp_name(real), real)}
-    assert not link.exists(), "链接路径被当成了写入目标"
+    assert returned == target
+    assert target.read_bytes() != old_bytes
+    assert load_app_config(target).save.next_number == 88
+    assert replace_calls == [(target_dir / _temp_name(target), target)]
+    assert sorted(p.name for p in target_dir.iterdir()) == ["pinned.json"]
+
+
+def test_save_to_a_link_path_raises_and_touches_nothing(tmp_path, monkeypatch):
+    # 不依赖建符号链接的特权：islink 把“链接路径”判成链接、realpath 若被调用会指向另一个文件 B。
+    # 持 A 的锁写 B 的场景：必须报 ConfigTargetLinkError，A 处不出现新文件，B 的字节不变，没有临时文件。
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    real = real_dir / "real.json"
+    old_bytes = _write_old_config(real)
+    link_dir = tmp_path / "link_dir"
+    link_dir.mkdir()
+    link = link_dir / "link.json"
+    real_islink = os.path.islink
+
+    def fake_islink(path):
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(link)):
+            return True
+        return real_islink(path)
+
+    replace_calls = []
+    _forbid_realpath(monkeypatch)
+    monkeypatch.setattr(config_store.os.path, "islink", fake_islink)
+    monkeypatch.setattr(config_store.os, "replace", lambda source, destination: replace_calls.append(destination))
+
+    config = AppConfig(save=SaveSettings(next_number=55))
+    with pytest.raises(config_store.ConfigTargetLinkError) as caught:
+        save_app_config(config, link)
+
+    assert isinstance(caught.value, OSError)
+    message = str(caught.value)
+    assert "符号链接" in message
+    assert "拿锁时固定" in message
+    assert "不跟随" in message
+    assert "移动" in message
+    assert str(link) in message
+    assert real.read_bytes() == old_bytes
+    assert not link.exists() and not os.path.lexists(link), "链接路径处出现了新文件"
+    assert replace_calls == []
     assert sorted(p.name for p in real_dir.iterdir()) == ["real.json"]
-    assert sorted(p.name for p in link.parent.iterdir()) == []
+    assert sorted(p.name for p in link_dir.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------

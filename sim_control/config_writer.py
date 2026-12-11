@@ -24,7 +24,7 @@
       ``submit`` 和属性读取不会被卡住。信号也在锁外发。
     - 信号从后台 Python 线程发出，靠 Qt 的自动连接排队到界面线程的接收者。
     - 原子写（临时文件 + ``os.replace``）由 ``config_store.save_app_config`` 负责，这里只管什么时候写、
-      写哪一份。
+      写哪一份。写的路径是调用方交来的拿锁时固定路径，不解析链接；它变成符号链接时发 ``failed``。
 """
 
 from __future__ import annotations
@@ -70,13 +70,15 @@ class ConfigWriter(QObject):
         save_func: Callable[[AppConfig, Path], object] | None = None,
         parent: QObject | None = None,
     ) -> None:
-        """目标路径在构造时固定成 ``realpath``（不是 ``abspath``）；``save_func`` 默认
-        ``config_store.save_app_config``，调用方式 ``save_func(快照, 路径)``。构造时就启动后台线程。
+        """目标路径就是调用方交来的、拿锁时固定下来的真实路径（``ConfigLock.path``），这里只做
+        ``os.path.abspath`` 的字面规范化，不再解析链接：互斥量按 ``realpath`` 命名，若构造时或每次写时再解析，
+        运行期间被移走并换成链接的路径会让写盘线程持 A 的锁写到 B。固定路径变成符号链接时底层写入抛
+        ``ConfigTargetLinkError``，照写失败的路子发 ``failed(版本, 原因)``，原因里说明链接情况。
 
-        配置互斥量按 ``realpath`` 命名，读取和原子替换也都落在真实文件上：路径是符号链接时，
-        写盘线程整个生命周期都写链接指向的同一个真实文件，不会把链接本身替换成普通文件。"""
+        ``save_func`` 默认 ``config_store.save_app_config``，调用方式 ``save_func(快照, 路径)``。构造时就启动
+        后台线程。"""
         super().__init__(parent)
-        self._path = Path(os.path.realpath(os.fspath(path)))
+        self._path = Path(os.path.abspath(os.fspath(path)))
         self._save_func = save_func if save_func is not None else config_store.save_app_config
         self._cond = threading.Condition()
         # 以下状态都在 self._cond 的锁里读写。

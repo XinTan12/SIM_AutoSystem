@@ -419,6 +419,18 @@ class LoadReportWordingTests(unittest.TestCase):
         self.assertEqual(level, "warning")
         self.assertEqual(text, "已加载，但有问题：处理硬件结果时出错：bug。配置文件没有写入（最终配置没有交给写盘线程）。")
 
+    def test_unconfirmed_outcome_says_the_snapshot_was_handed_over(self):
+        level, text = self.report("unconfirmed", "登记坏了", ["处理硬件结果时出错：bug"])
+        self.assertEqual(level, "warning")
+        self.assertEqual(
+            text,
+            "已加载，但有问题：处理硬件结果时出错：bug。"
+            "最终配置已交给写盘线程，但无法确认是否写成（登记坏了）；关窗时会再写一次，也可以再点一次 Save。",
+        )
+        level, text = self.report("unconfirmed", "登记坏了", [])
+        self.assertEqual(level, "warning")
+        self.assertTrue(text.startswith("已加载。最终配置已交给写盘线程"), text)
+
     def test_failed_write_keeps_its_own_wording_and_separates_the_problems(self):
         level, text = self.report("failed", "磁盘已满", ["处理硬件结果时出错：bug"])
         self.assertEqual(level, "warning")

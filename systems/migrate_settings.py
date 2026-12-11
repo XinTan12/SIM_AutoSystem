@@ -245,6 +245,16 @@ def _same_file(first: Path, second: Path) -> bool:
         return False
 
 
+def _check_not_a_backup(actual: Path, shown: Path, backups: Sequence[tuple[str, Path]]) -> None:
+    """``actual`` 不能与任何一份备份是同一个文件，否则写入会覆盖备份本身；``shown`` 是给用户看的目标路径。"""
+    for option, backup in backups:
+        if _same_file(actual, backup):
+            raise _Refused(
+                f"目标配置与 {option} 指定的备份是同一个文件：{backup}",
+                "写入会覆盖备份本身；请先把备份复制到仓库外再运行。",
+            )
+
+
 def _snapshot(path: Path) -> tuple:
     """目标文件当前的状态：``("absent",)``、``("bytes", 内容)`` 或 ``("error", 说明)``；用来前后比较。"""
     try:
@@ -504,7 +514,15 @@ def _write_target(
     check: Callable[[dict], list[str]] | None,
     input_func: Callable[[str], str],
     console: _Console,
+    *,
+    previewed_identity: str,
+    backups: Sequence[tuple[str, Path]],
 ) -> int:
+    """拿锁、核对、写入、读回。
+
+    ``previewed_identity`` 是预览时目标的路径身份（``normcase(realpath)``），``backups`` 是两份备份（选项名, 路径）：
+    拿锁之后先确认锁住的仍是预览时那个文件、也不是任何一份备份，提问之后写之前再复查备份。
+    """
     try:
         lock = acquire_config_lock(target)
     except ConfigLockError as exc:
@@ -515,6 +533,13 @@ def _write_target(
     # 给用户看的仍是命令行里的原路径 ``target``。
     pinned = lock.path
     try:
+        # 预览之后、拿锁之前，目标链接可能被改指别处（包括备份）：路径身份必须与预览时一致，两份备份也要用锁住的路径复查。
+        if os.path.normcase(os.fspath(pinned)) != previewed_identity:
+            raise _Refused(
+                "目标在预览之后被改指或替换，为避免写到别的文件，已中止；请重新运行本命令。",
+                f"预览时是 {previewed_identity}，现在锁住的是 {os.path.normcase(os.fspath(pinned))}。",
+            )
+        _check_not_a_backup(pinned, target, backups)
         changed = (
             "拿到锁之后重新读目标，发现它与预览时不同（有人改动了目标）。为避免覆盖别人的改动，已中止；请重新运行本命令。"
         )
@@ -523,6 +548,7 @@ def _write_target(
         if not _ask(input_func, f"确认写入 {target}？(y/N) "):
             console.say("没有确认，已停止；没有写入任何文件。")
             raise _Declined
+        _check_not_a_backup(pinned, target, backups)  # 提问期间目标也可能被换成备份的链接
         # 提问期间目标也可能被改动：写之前再核对一次。
         if _snapshot(pinned) != snapshot:
             raise _Refused(changed.replace("拿到锁之后重新读目标，发现它", "确认之后重新读目标，发现它"))
@@ -583,12 +609,9 @@ def _migrate(
     target = info.config_path_in(repo_root)
     console.say("")
     console.say(f"目标配置：{target}")
-    for option, backup in (("--config", config_path), ("--last", last_path)):
-        if _same_file(target, backup):
-            raise _Refused(
-                f"目标配置与 {option} 指定的备份是同一个文件：{backup}",
-                "写入会覆盖备份本身；请先把备份复制到仓库外再运行。",
-            )
+    backups = (("--config", config_path), ("--last", last_path))
+    _check_not_a_backup(target, target, backups)
+    previewed_identity = os.path.normcase(os.path.realpath(target))  # 拿锁之后要核对：锁住的仍是这个文件
     snapshot = _snapshot(target)
     if snapshot[0] == "error" and snapshot[1] == "路径是一个目录":
         raise _Refused(f"目标路径是一个目录，不是文件：{target}")
@@ -607,7 +630,10 @@ def _migrate(
         console.say("")
         console.say("以上只是预览：没有写入、新建任何文件或目录。核对无误后，在同一命令后加 --write 写入。")
         return 0
-    return _write_target(info, target, snapshot, result, payload, check, input_func, console)
+    return _write_target(
+        info, target, snapshot, result, payload, check, input_func, console,
+        previewed_identity=previewed_identity, backups=backups,
+    )
 
 
 def main(

@@ -120,6 +120,36 @@ class LoadFinalSnapshotNotSubmittedTests(G1Base):
         self.run_case(lambda _self: None)
 
 
+class LoadWriteOutcomeUnconfirmedTests(G1Base):
+    """最终快照已经交给写盘线程、但登记写盘结局出错：提示说“无法确认”，不能说“没有交给写盘线程”。"""
+
+    def test_registering_the_write_outcome_fails_after_the_final_snapshot_was_submitted(self):
+        config = candidate_config()
+        path = write_config_file(self.root / "candidate.json", config)
+        with load_world(self.root) as world:
+            window = world.window
+
+            def boom(_self, version, callback):
+                raise RuntimeError("登记坏了")
+
+            with mock.patch.object(SimMainWindow, "_watch_config_write", boom):
+                world.load(path)
+                world.wait_idle()
+            self.assertEqual(world.levels(), ["warning"], world.messages)
+            text = world.texts()[0]
+            self.assertIn("无法确认", text)
+            self.assertIn("登记坏了", text)
+            self.assertIn("关窗时会再写一次", text)
+            self.assertNotIn("没有写入", text)
+            # Load 已结束：写盘线程恢复，之后能再 Save 并拿到“已写入”。
+            self.assertFalse(window._config_writer.paused)
+            self.assertIsNone(window._load_session)
+            world.save(world.config_path)
+            world.wait_idle()
+            self.assertEqual(world.levels(), ["warning", "information"], world.messages)
+            self.assertIn("已写入", world.texts()[1])
+
+
 class CloseFinalSnapshotRefusedTests(G1Base):
     def test_writer_refusing_the_final_snapshot_discards_the_stale_queued_snapshot(self):
         with load_world(self.root) as world:
@@ -400,6 +430,8 @@ class SaveIdentityReadInsideTheLockTests(G1Base):
             self.assertFalse(target.exists())
             self.assertEqual(world.levels(), ["warning"], world.messages)
             self.assertIn("someone-else", world.texts()[0])
+            self.assertIn("的配置，不能覆盖", world.texts()[0], "按文件内容判断的措辞")
+            self.assertNotIn("本机配置", world.texts()[0])
 
 
 if __name__ == "__main__":

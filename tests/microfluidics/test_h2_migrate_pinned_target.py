@@ -142,3 +142,120 @@ def test_overwrite_replaces_the_locked_target_and_leaves_the_swapped_one(backups
     assert target_b.read_bytes() == bytes_b, "B 被写了"
     assert link.read_bytes() == link_bytes, "链接路径本身被当成了写入目标"
 
+
+# ---------------------------------------------------------------------------
+# 第 3 轮 blocking 第 1 条：拿锁后确认目标仍是预览时那个文件、复查两份备份
+# ---------------------------------------------------------------------------
+
+
+def _assert_nothing_written(outcome, config: Path, bytes_config: bytes) -> None:
+    assert outcome.code == 2, outcome.out + outcome.err
+    assert config.read_bytes() == bytes_config, "备份被改了"
+    assert "已写入" not in outcome.out
+    assert "备份文件没有被改动" not in outcome.out
+
+
+def test_target_repointed_to_the_config_backup_before_the_lock_is_refused(
+    backups, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """预览时目标是 A（字节与备份 B 相同）；拿锁时链接改指 B：路径身份变了，必须拒绝。"""
+    config, last = backups
+    repo = tmp_path / "repo"
+    link = target_of(repo)
+    target_a = tmp_path / "real_a" / "cfg.json"
+    bytes_b = config.read_bytes()
+    target_a.parent.mkdir(parents=True)
+    target_a.write_bytes(bytes_b)
+    link.parent.mkdir(parents=True)
+    link.write_bytes(bytes_b)  # 预览读的是链接路径本身，内容与 A、B 一致
+    realpath = FlippingRealpath(link, target_a, config)
+    real_acquire = migrate_settings.acquire_config_lock
+    saves: list[Path] = []
+
+    def acquire(path):
+        realpath.flipped = True  # 预览之后、拿锁之前，链接改指 B
+        return real_acquire(path)
+
+    def save(*args, **kwargs):
+        saves.append(Path(args[1]))
+        raise AssertionError("不该写任何文件")
+
+    monkeypatch.setattr(os.path, "realpath", realpath)
+    monkeypatch.setattr(migrate_settings, "acquire_config_lock", acquire)
+    monkeypatch.setattr(migrate_settings, "save_app_config", save)
+
+    outcome = run(repo, config, last, "--overwrite", "--write", answers=())  # 提问前就该拒绝
+
+    _assert_nothing_written(outcome, config, bytes_b)
+    assert target_a.read_bytes() == bytes_b
+    assert saves == []
+    assert "预览之后" in outcome.err and "重新运行" in outcome.err
+
+
+def _hardlink_target_to_backup(target: Path, backup: Path) -> None:
+    try:
+        target.unlink()
+        os.link(backup, target)
+    except (OSError, NotImplementedError, AttributeError) as exc:
+        pytest.skip(f"这里建不了硬链接：{exc}")
+
+
+def test_hardlink_to_the_config_backup_made_before_the_lock_is_refused(
+    backups, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """路径身份和字节都没变，只有 ``_same_file``（samefile）能发现目标已是备份的硬链接。"""
+    config, last = backups
+    repo = tmp_path / "repo"
+    target = target_of(repo)
+    bytes_b = config.read_bytes()
+    target.parent.mkdir(parents=True)
+    target.write_bytes(bytes_b)
+    real_acquire = migrate_settings.acquire_config_lock
+
+    def acquire(path):
+        _hardlink_target_to_backup(Path(path), config)  # 预览之后、拿锁之前
+        return real_acquire(path)
+
+    monkeypatch.setattr(migrate_settings, "acquire_config_lock", acquire)
+
+    outcome = run(repo, config, last, "--overwrite", "--write", answers=())
+
+    _assert_nothing_written(outcome, config, bytes_b)
+    assert "备份" in outcome.err
+
+
+def test_hardlink_to_the_last_backup_made_before_the_lock_is_refused(
+    backups, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, last = backups
+    repo = tmp_path / "repo"
+    target = target_of(repo)
+    bytes_last = last.read_bytes()
+    target.parent.mkdir(parents=True)
+    target.write_bytes(bytes_last)
+    real_acquire = migrate_settings.acquire_config_lock
+
+    def acquire(path):
+        _hardlink_target_to_backup(Path(path), last)
+        return real_acquire(path)
+
+    monkeypatch.setattr(migrate_settings, "acquire_config_lock", acquire)
+
+    outcome = run(repo, config, last, "--overwrite", "--write", answers=())
+
+    _assert_nothing_written(outcome, last, bytes_last)
+
+
+def test_hardlink_to_a_backup_made_while_waiting_for_the_answer_is_refused(backups, tmp_path: Path) -> None:
+    """提问期间目标被换成备份的硬链接：写之前再复查一次备份。"""
+    config, last = backups
+    repo = tmp_path / "repo"
+    target = target_of(repo)
+    bytes_b = config.read_bytes()
+    target.parent.mkdir(parents=True)
+    target.write_bytes(bytes_b)
+    ask = Answers("y", hook=lambda: _hardlink_target_to_backup(target, config))
+
+    outcome = run(repo, config, last, "--overwrite", "--write", answers=ask)
+
+    _assert_nothing_written(outcome, config, bytes_b)

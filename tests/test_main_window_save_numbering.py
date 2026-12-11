@@ -427,6 +427,92 @@ class SaveNumberingWindowTests(unittest.TestCase):
             self.assertEqual(state.inflight[0], state.current_request, "在途记录换成了新请求")
             hold.set()
 
+    def test_gate_rescans_a_first_scan_stuck_in_checking_once_it_is_older_than_the_age_limit(self):
+        # 启动、Load 或换文件夹发起的第一次扫描卡在失效的网络盘上时，状态一直是“核对中”；
+        # 超过年龄上限后门槛要再发一次新请求（状态仍是“核对中”），不能一直等旧调用返回。
+        window, _save, _dialogs = self.window()
+        hold_old = threading.Event()
+        hold_new = threading.Event()
+        scans = []
+
+        def scan(path):
+            index = len(scans)
+            scans.append(path)
+            if index == 0:
+                hold_old.wait(10)
+                return ScanResult("unreadable", None, "旧调用迟到的结果")
+            hold_new.wait(10)
+            return ScanResult("ok", None, "")
+
+        clock = [1000.0]
+        self.addCleanup(hold_old.set)
+        self.addCleanup(hold_new.set)
+        with patch_window_global("scan_folder_max_number", side_effect=scan), \
+                patch_window_global("_monotonic", side_effect=lambda: clock[0]):
+            SimMainWindow._apply_sim_save_settings(window, save_settings(self.root / "stuck"), reason="t")
+            self.assertTrue(wait_for_qt_condition(lambda: len(scans) == 1))
+            state = window._sim_save_state
+            old_request = state.current_request
+            self.assertEqual(state.check, "checking")
+            counter = state.request_counter
+            # 没超龄：不发新请求，提示不变。
+            clock[0] = 1000.0 + SAVE_SCAN_INFLIGHT_MAX_AGE_S - 1
+            with mock.patch("builtins.print"):
+                self.assertFalse(SimMainWindow._sim_save_folder_gate(window, manual=True, what="测试采集"))
+            self.assertEqual(state.request_counter, counter)
+            self.assertIn("正在核对", window.ui.lbl_main_zscan_status.text())
+            # 手动改起始号（代次变、请求号不变），仍未超龄：不发。
+            window.ui.spb_main_savePath_startNumber.setValue(3)
+            self.assertEqual(state.request_counter, counter)
+            with mock.patch("builtins.print"):
+                SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
+            self.assertEqual(state.request_counter, counter)
+            # 超龄：发一次新请求，状态仍是“核对中”，提示文字不变；旧请求号作废。
+            clock[0] = 1000.0 + SAVE_SCAN_INFLIGHT_MAX_AGE_S + 1
+            window.ui.lbl_main_zscan_status.setText("")
+            with mock.patch("builtins.print"):
+                self.assertFalse(SimMainWindow._sim_save_folder_gate(window, manual=True, what="测试采集"))
+            self.assertEqual(state.request_counter, counter + 1)
+            self.assertEqual(state.check, "checking")
+            self.assertIn("正在核对", window.ui.lbl_main_zscan_status.text())
+            self.assertTrue(wait_for_qt_condition(lambda: len(scans) == 2))
+            new_request = state.current_request
+            self.assertNotEqual(new_request, old_request)
+            self.assertEqual(state.inflight[0], new_request)
+            # 新请求还没回来、也未超龄：再触发不重复发。
+            with mock.patch("builtins.print"):
+                SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
+            self.assertEqual(state.request_counter, counter + 1)
+            self.assertEqual(len(scans), 2)
+            # 新请求的结果回来：被采纳。
+            hold_new.set()
+            self.assertTrue(wait_for_qt_condition(lambda: state.check == "ok"))
+            # 旧请求的结果迟到（若被采纳会把状态改成读不了）：被丢弃。
+            hold_old.set()
+            self.assertTrue(wait_for_qt_condition(
+                lambda: not any(t.name == f"sim-save-scan-{old_request}" for t in threading.enumerate())
+            ))
+            self.app.processEvents()
+            self.assertEqual(state.check, "ok")
+            self.assertEqual(state.reason, "")
+            self.assertTrue(SimMainWindow._sim_save_folder_gate(window, manual=True, what="测试采集"))
+
+    def test_gate_does_not_rescan_a_stuck_scan_that_belongs_to_another_folder_or_request(self):
+        # “核对中”的重扫只认请求号、文件夹和年龄：在途记录不是当前请求号或文件夹的，不当作这次的在途扫描去重扫判断。
+        window, _save, _dialogs = self.window()
+        release = self.hold_scan_checking(window)
+        state = window._sim_save_state
+        clock = [state.inflight[3] + SAVE_SCAN_INFLIGHT_MAX_AGE_S + 10]
+        with patch_window_global("_monotonic", side_effect=lambda: clock[0]):
+            self.assertTrue(SimMainWindow._sim_save_scan_inflight_is_stale(window))
+            state.inflight = (state.inflight[0], state.inflight[1] + "_other", *state.inflight[2:])
+            self.assertFalse(SimMainWindow._sim_save_scan_inflight_is_stale(window))
+            state.inflight = (state.inflight[0] + 99, state.folder, *state.inflight[2:])
+            self.assertFalse(SimMainWindow._sim_save_scan_inflight_is_stale(window))
+            state.inflight = None
+            self.assertFalse(SimMainWindow._sim_save_scan_inflight_is_stale(window))
+        release.set()
+
     def test_thread_that_cannot_start_leaves_no_inflight_record_and_the_gate_scans_again(self):
         window, _save, _dialogs = self.window()
         scans = []

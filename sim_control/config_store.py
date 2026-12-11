@@ -9,7 +9,8 @@
           ``read_config_json`` / ``parse_v25_payload`` / ``check_raw_app_config`` /
           ``normalize_integral_floats`` 也给旧格式识别和迁移命令用。
         - ``save_app_config(config, path)``：把 ``AppConfig`` 原子地写回 JSON（同目录临时文件 +
-          fsync + ``os.replace``，失败时目标文件不变）。
+          fsync + ``os.replace``，失败时目标文件不变）。写的就是调用方给的固定路径，不解析链接；
+          路径是符号链接时抛 ``ConfigTargetLinkError``。
         - ``app_config_from_dict`` / ``app_config_to_dict``：纯转换函数，
           便于测试与界面层不依赖文件系统。
         - ``_MIGRATIONS`` 串联版本迁移（v0→v1→v2→v3），让旧配置不会因为字段
@@ -1197,6 +1198,11 @@ def save_app_config(config: AppConfig, path: str | Path | None = None) -> Path:
         优先使用显式 ``path`` 参数；其次使用 ``config.config_path``；最后回落
         到 ``default_config_path()``（设了覆盖就是覆盖路径，否则 ``DEFAULT_CONFIG_PATH``）。
 
+    路径约定：
+        调用方负责传入固定好的真实路径（拿锁时的 ``ConfigLock.path``），这里写的就是这个路径，不再解析
+        链接。经链接打开的配置因此写回真实文件、链接本身不被替换；路径在运行期间变成符号链接时抛
+        ``ConfigTargetLinkError``（``OSError`` 子类），不写任何东西。
+
     副作用：
         - 创建目标目录（``mkdir(parents=True, exist_ok=True)``）。
         - 修改 ``config.config_path`` 字段，反映本次保存位置。
@@ -1256,6 +1262,10 @@ def _replace_with_retry(source: Path, target: Path) -> None:
         time.sleep(delay_s)
 
 
+class ConfigTargetLinkError(OSError):
+    """要写的配置路径现在是符号链接：拿锁时固定的目标在运行期间被换成了链接，拒绝写入。"""
+
+
 def _write_json_atomically(target: Path, payload: dict) -> None:
     """把 ``payload`` 原子地写成 ``target``：同目录临时文件 → flush + fsync → ``os.replace``。
 
@@ -1264,12 +1274,17 @@ def _write_json_atomically(target: Path, payload: dict) -> None:
     ``_replace_with_retry`` 退避重试。任何一步失败（含中断、重试用完）都先删临时文件再重新抛出，
     目标文件不被碰到；删临时文件本身失败只记日志，抛出的仍是原来的异常。
 
-    ``target`` 是符号链接时跟到真实文件：互斥量按 ``os.path.realpath`` 命名（``config_lock``），读取也跟链接，
-    所以锁、读取和替换必须共用同一个真实目标。若直接替换链接本身，链接会变成普通文件、真实文件不再更新，
-    之后用同一条路径启动的程序按 realpath 得到另一个锁，两个程序就能同时写。因此临时文件建在真实目标
-    所在目录，``os.replace`` 到真实目标，链接保持不变。
+    ``target`` 必须是调用方固定好的真实路径（拿锁时的 ``ConfigLock.path``），这里写的就是它：只做
+    ``os.path.abspath`` 的字面规范化，不跟随链接。互斥量按 ``realpath`` 命名，若底层再解析一次，运行期间
+    被移走并换成链接的路径会让调用方持 A 的锁写到 B。所以 ``target`` 现在是符号链接时抛
+    ``ConfigTargetLinkError``（``OSError`` 子类），不建临时文件、不动任何文件，也不把链接换成普通文件。
     """
-    target = Path(os.path.realpath(target))
+    target = Path(os.path.abspath(os.fspath(target)))
+    if os.path.islink(target):
+        raise ConfigTargetLinkError(
+            f"配置文件路径 {target} 现在是符号链接。程序只写拿锁时固定下来的那个文件，"
+            "不跟随链接写到别处，也不把链接换成普通文件；请检查它是否在程序运行期间被移动或换成了链接。"
+        )
     temp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
         with temp_path.open("w", encoding="utf-8") as handle:

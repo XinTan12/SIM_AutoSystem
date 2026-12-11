@@ -60,7 +60,8 @@ class SaveLocationState:
     - ``inflight``：还没回来的那次扫描的 ``(请求号, 文件夹, 编号代次, 开始时刻)``（开始时刻是
       ``time.monotonic()``）；线程 ``start()`` 成功后才记，结果被认领或关窗作废后清空。
       门槛的重扫只在没有同文件夹、同代次、且没超过 ``SAVE_SCAN_INFLIGHT_MAX_AGE_S`` 的在途扫描时才发新请求，
-      免得新请求号把上一次作废；超龄的在途扫描（卡在失效的网络盘上）不再被复用。
+      免得新请求号把上一次作废；超龄的在途扫描（卡在失效的网络盘上）不再被复用。核对中的首次扫描超龄时，
+      门槛也会再发一次（只看请求号、文件夹和年龄，不看代次）。
     - ``reserved_max``：每个文件夹（按 ``_save_folder_key``）本次运行预留过的最大号。SIM9 原图交给写图
       线程后文件可能还没写出来，扫描看不到，靠它补上。
     """
@@ -488,13 +489,29 @@ class SavePathMixin:
             and _monotonic() - inflight[3] <= SAVE_SCAN_INFLIGHT_MAX_AGE_S
         )
 
+    def _sim_save_scan_inflight_is_stale(self) -> bool:
+        """“核对中”时的在途扫描是不是已经卡死：请求号是当前的、文件夹相同、并且超过年龄上限。
+
+        这里故意不看编号代次：手动改起始号只让代次加一、请求号不变，在途那次扫描不再改号，但核对状态照收，
+        不需要另发扫描；代次不同不能当作重扫的理由。
+        """
+        state = getattr(self, "_sim_save_state", None)
+        inflight = None if state is None else state.inflight
+        return (
+            inflight is not None
+            and inflight[0] == state.current_request
+            and inflight[1] == state.folder
+            and _monotonic() - inflight[3] > SAVE_SCAN_INFLIGHT_MAX_AGE_S
+        )
+
     def _sim_save_folder_gate(self, *, manual: bool, what: str) -> bool:
         """会存图的采集入口在动硬件和界面状态之前调用：保存文件夹核对中或读不了时返回 False。
 
         已按规则提示：打印一行；手动操作另在状态标签上写原因。读不了时顺带重新扫描一次，插回硬盘或
         改好权限之后再触发就能通过；同一文件夹、同一编号代次已有扫描在途时直接复用它，不发新请求
-        （新请求号会把在途的作废，连续触发时门槛可能一直不开）。关窗开始后一律返回 False（不提示）。没有保存位置状态的假对象
-        （测试）直接放行。
+        （新请求号会把在途的作废，连续触发时门槛可能一直不开）。核对中时，在途扫描若已超过年龄上限
+        （首次扫描卡在失效的网络盘上），也再发一次新请求（状态仍是“核对中”，提示不变）。关窗开始后一律返回 False
+        （不提示）。没有保存位置状态的假对象（测试）直接放行。
         """
         state = getattr(self, "_sim_save_state", None)
         if state is None:
@@ -509,6 +526,8 @@ class SavePathMixin:
                 SimMainWindow._begin_sim_save_scan(self, mark_checking=False, reason="gate_retry")
         else:
             message = "正在核对保存文件夹里的已有编号，请稍后再试。"
+            if SimMainWindow._sim_save_scan_inflight_is_stale(self):
+                SimMainWindow._begin_sim_save_scan(self, mark_checking=True, reason="gate_stale_retry")
         print(f"{what}：{message}")
         if manual:
             SimMainWindow._report_sim_status(self, message)

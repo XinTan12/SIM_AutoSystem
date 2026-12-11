@@ -20,7 +20,7 @@ import pytest
 from PyQt5 import sip
 from PyQt5.QtWidgets import QApplication
 
-from sim_control import config_writer
+from sim_control import config_store, config_writer
 from sim_control.config_store import load_app_config
 from sim_control.config_writer import ConfigWriter
 from sim_control.models import AppConfig
@@ -164,29 +164,79 @@ def test_initial_state(make_writer):
     assert writer.is_stopped is False
 
 
-def test_target_path_is_fixed_to_realpath_at_construction(app, make_writer, tmp_path, monkeypatch):
-    # 配置互斥量按 realpath 命名：写盘线程要整个生命周期都写同一个真实文件，不能写链接路径（那样第一次
-    # 保存就会把链接换成普通文件）。不依赖建符号链接的特权：让 realpath 把链接路径映射到真实路径。
-    real = tmp_path / "real_dir" / "real.json"
-    link = tmp_path / "link_dir" / "link.json"
-    real_realpath = os.path.realpath
+def test_target_path_is_kept_as_given_and_realpath_is_never_called(app, make_writer, tmp_path, monkeypatch):
+    # 新契约：调用方交来的就是拿锁时固定的路径，写盘线程不再解析链接（免得持 A 的锁写 B），整个生命周期
+    # 写的都是这同一个路径。用一调用就抛 AssertionError 的 realpath 替身钉住。
+    pinned = tmp_path / "real_dir" / "real.json"
 
-    def fake_realpath(path, *args, **kwargs):
-        if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(link)):
-            return os.fspath(real)
-        return real_realpath(path, *args, **kwargs)
+    def realpath_must_not_be_called(path, *args, **kwargs):
+        raise AssertionError(f"写盘线程不应再解析链接：os.path.realpath({path!r})")
 
-    monkeypatch.setattr(config_writer.os.path, "realpath", fake_realpath)
+    monkeypatch.setattr(config_writer.os.path, "realpath", realpath_must_not_be_called)
     fake = FakeSave()
-    writer = make_writer(fake, path=link)
-    monkeypatch.undo()  # 构造时就固定了：之后即使 realpath 不再映射，写的也是同一个真实文件
+    writer = make_writer(fake, path=pinned)
 
     assert writer.submit(snap("s1")) == 1
     until(app, lambda: fake.calls == ["s1"])
-    assert fake.paths == [real]
     assert writer.submit(snap("s2")) == 2
     until(app, lambda: fake.calls == ["s1", "s2"])
-    assert fake.paths == [real, real]
+    assert fake.paths == [pinned, pinned]
+
+
+def test_relative_path_is_made_absolute_literally(app, make_writer, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    fake = FakeSave()
+    writer = make_writer(fake, path="rel_dir/rel.json")
+
+    assert writer.submit(snap("s1")) == 1
+    until(app, lambda: fake.calls == ["s1"])
+    assert fake.paths == [Path(os.path.abspath(tmp_path / "rel_dir" / "rel.json"))]
+
+
+def test_target_turned_into_a_link_fails_without_writing_through_it(app, make_writer, tmp_path, monkeypatch):
+    # codex 第 3 轮的场景：窗口运行期间把锁定的配置 A 移到 B，并在 A 处留一个指向 B 的链接。
+    # 本机建不了符号链接，用 islink / realpath 替身：islink(A) 为真、realpath(A) 指向 B。
+    # 下一次保存必须报“符号链接”的 failed，B 的字节不变，A 处没有新文件，没有残留临时文件。
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    b_path = real_dir / "b.json"
+    b_path.write_bytes(b'{"old": true}')
+    a_dir = tmp_path / "a_dir"
+    a_dir.mkdir()
+    a_path = a_dir / "a.json"
+    real_islink = os.path.islink
+    real_realpath = os.path.realpath
+
+    def fake_islink(path):
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(a_path)):
+            return True
+        return real_islink(path)
+
+    def fake_realpath(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(a_path)):
+            return os.fspath(b_path)
+        return real_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(config_store.os.path, "islink", fake_islink)
+    monkeypatch.setattr(config_store.os.path, "realpath", fake_realpath)
+    writer = make_writer(path=a_path)  # 默认 save_func 就是真的 save_app_config
+    recorder = Recorder(writer)
+
+    assert writer.submit(snap("s1")) == 1
+    until(app, lambda: recorder.failed == [1])
+    settle(app, 0.1)
+
+    failed_event = [event for event in recorder.events if event[0] == "failed"][0]
+    assert "符号链接" in failed_event[2]
+    assert "不跟随" in failed_event[2]
+    assert str(a_path) in failed_event[2]
+    assert recorder.written == []
+    assert b_path.read_bytes() == b'{"old": true}'
+    assert not os.path.lexists(a_path), "链接路径处出现了新文件"
+    assert sorted(p.name for p in real_dir.iterdir()) == ["b.json"]
+    assert sorted(p.name for p in a_dir.iterdir()) == []
+    assert writer.written_version == 0
+    assert writer.has_pending is True  # 失败的快照留着等 submit 或 retry
 
 
 def test_slow_disk_does_not_block_submit_and_only_latest_is_written(app, make_writer, tmp_path):
