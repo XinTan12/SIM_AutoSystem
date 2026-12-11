@@ -60,6 +60,7 @@ from sim_control.config_store import (
     app_config_to_dict,
     load_app_config_strict,
     parse_v25_payload,
+    read_pinned_bytes,
     save_app_config,
 )
 from sim_control.legacy_settings import (
@@ -255,11 +256,21 @@ def _check_not_a_backup(actual: Path, shown: Path, backups: Sequence[tuple[str, 
             )
 
 
-def _snapshot(path: Path) -> tuple:
-    """目标文件当前的状态：``("absent",)``、``("bytes", 内容)`` 或 ``("error", 说明)``；用来前后比较。"""
+def _snapshot(path: Path, *, pinned: bool = False) -> tuple:
+    """目标文件当前的状态：``("absent",)``、``("bytes", 内容)`` 或 ``("error", 说明)``；用来前后比较。
+
+    ``pinned=True`` 用于拿锁之后的核对：``path`` 是锁住的固定路径，用 ``read_pinned_bytes`` 读，不跟随末级符号链接；
+    现在是链接就返回 ``("error", ...)``，与预览时的快照不等，走“与预览时不同”的拒绝。预览时读的是登记表路径，
+    允许是链接，不传 ``pinned``。
+    """
     try:
         if path.is_dir():
             return ("error", "路径是一个目录")
+        if pinned:
+            try:
+                return ("bytes", read_pinned_bytes(path))
+            except FileNotFoundError:
+                return ("absent",)
         if not path.exists():
             return ("absent",)
         return ("bytes", path.read_bytes())
@@ -543,21 +554,21 @@ def _write_target(
         changed = (
             "拿到锁之后重新读目标，发现它与预览时不同（有人改动了目标）。为避免覆盖别人的改动，已中止；请重新运行本命令。"
         )
-        if _snapshot(pinned) != snapshot:
+        if _snapshot(pinned, pinned=True) != snapshot:
             raise _Refused(changed)
         if not _ask(input_func, f"确认写入 {target}？(y/N) "):
             console.say("没有确认，已停止；没有写入任何文件。")
             raise _Declined
         _check_not_a_backup(pinned, target, backups)  # 提问期间目标也可能被换成备份的链接
         # 提问期间目标也可能被改动：写之前再核对一次。
-        if _snapshot(pinned) != snapshot:
+        if _snapshot(pinned, pinned=True) != snapshot:
             raise _Refused(changed.replace("拿到锁之后重新读目标，发现它", "确认之后重新读目标，发现它"))
         try:
             save_app_config(result, pinned)
         except Exception as exc:  # 写不进去（权限、占用重试用完等）：目标保持原样
             raise _Refused(f"写入 {target} 失败：{type(exc).__name__}: {exc}", "目标文件保持原样。") from exc
         try:
-            loaded = load_app_config_strict(pinned, system=info.key, check_system_settings=check)
+            loaded = load_app_config_strict(pinned, system=info.key, check_system_settings=check, pinned=True)
         except StrictConfigError as exc:
             raise _Refused(f"写入后读回核对没有通过，{target} 的内容不可信：", str(exc), written=True) from exc
         if json.loads(json.dumps(app_config_to_dict(loaded))) != payload:

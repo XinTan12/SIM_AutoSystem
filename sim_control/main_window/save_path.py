@@ -55,19 +55,24 @@ class SaveLocationState:
 
     - ``folder``：当前保存文件夹（已规范成绝对路径的文字）；只在启动、Load、浏览选定时改变。
     - ``generation``：编号代次；手动改起始号、启动和 Load 都加一，扫描结果只有代次对得上才改“下一个号”。
+    - ``scan_generation``：最近一次“正式”扫描（启动、Load、换文件夹）用的编号代次；手动改起始号只加
+      ``generation``、不动它。门槛的重扫（读不了时的 ``gate_retry``、核对中超龄的 ``gate_stale_retry``）换新请求号，
+      但沿用它：这样手动改过号之后，重扫的结果只更新核对状态，不会因为文件夹里有更大的号把手选的号改掉。
     - ``check`` / ``reason``：核对状态（核对中、已核对、读不了）和读不了的原因。
     - ``current_request``：当前请求号；0 表示没有，扫描结果的请求号不是它就整个丢弃。
-    - ``inflight``：还没回来的那次扫描的 ``(请求号, 文件夹, 编号代次, 开始时刻)``（开始时刻是
+    - ``inflight``：还没回来的那次扫描的 ``(请求号, 文件夹, 这次扫描用的编号代次, 开始时刻)``（开始时刻是
       ``time.monotonic()``）；线程 ``start()`` 成功后才记，结果被认领或关窗作废后清空。
-      门槛的重扫只在没有同文件夹、同代次、且没超过 ``SAVE_SCAN_INFLIGHT_MAX_AGE_S`` 的在途扫描时才发新请求，
-      免得新请求号把上一次作废；超龄的在途扫描（卡在失效的网络盘上）不再被复用。核对中的首次扫描超龄时，
-      门槛也会再发一次（只看请求号、文件夹和年龄，不看代次）。
+      门槛的重扫只在没有同文件夹、同扫描代次（与 ``scan_generation`` 比，重扫带的就是它）、且没超过
+      ``SAVE_SCAN_INFLIGHT_MAX_AGE_S`` 的在途扫描时才发新请求，免得新请求号把上一次作废；超龄的在途扫描
+      （卡在失效的网络盘上）不再被复用。核对中的首次扫描超龄时，门槛也会再发一次（只看请求号、文件夹和年龄，
+      不看代次）。
     - ``reserved_max``：每个文件夹（按 ``_save_folder_key``）本次运行预留过的最大号。SIM9 原图交给写图
       线程后文件可能还没写出来，扫描看不到，靠它补上。
     """
 
     folder: str = ""
     generation: int = 0
+    scan_generation: int = 0
     check: str = SAVE_CHECK_CHECKING
     reason: str = ""
     current_request: int = 0
@@ -406,7 +411,13 @@ class SavePathMixin:
         """给当前保存文件夹发起一次后台扫描，核对状态置为“核对中”，返回请求号（没有状态时返回 0）。"""
         return SimMainWindow._begin_sim_save_scan(self, mark_checking=True, reason=reason)
 
-    def _begin_sim_save_scan(self, *, mark_checking: bool, reason: str) -> int:
+    def _begin_sim_save_scan(self, *, mark_checking: bool, reason: str, generation: int | None = None) -> int:
+        """发起一次后台扫描，返回请求号（没有状态时返回 0）。
+
+        ``generation`` 不给：这是一次“正式”扫描（启动、Load、换文件夹），用当前编号代次，并记为 ``scan_generation``。
+        给了：这是门槛的重扫，换新请求号但沿用被重扫那次的编号代次（``scan_generation``），不动 ``scan_generation``；
+        手动改过起始号后，结果的代次与当前 ``generation`` 对不上，只更新核对状态、不改号。
+        """
         state = getattr(self, "_sim_save_state", None)
         if state is None:
             return 0
@@ -417,7 +428,9 @@ class SavePathMixin:
             state.check = SAVE_CHECK_CHECKING
             state.reason = ""
         folder = state.folder
-        generation = state.generation
+        if generation is None:
+            generation = state.generation
+            state.scan_generation = generation
         signal = self.signal_sim_save_scan_finished
 
         def worker() -> None:
@@ -441,7 +454,7 @@ class SavePathMixin:
             return request_id
         # start() 成功之后才记在途：本函数在界面线程里跑，扫描结果经排队信号回到界面线程才被认领，
         # 所以这里先 start()、后记录不会和结果的认领（清 inflight）发生竞态。
-        state.inflight = (request_id, state.folder, state.generation, _monotonic())
+        state.inflight = (request_id, state.folder, generation, _monotonic())
         return request_id
 
     def _cancel_sim_save_folder_scans(self) -> None:
@@ -478,14 +491,18 @@ class SavePathMixin:
                 print(f"SIM save numbering persistence failed: {exc}")
 
     def _sim_save_scan_inflight_for_current_location(self) -> bool:
-        """有没有一次还没回来、且文件夹和编号代次都与当前一致的扫描（它的请求号也还是当前的，也没超过年龄上限）。"""
+        """有没有一次还没回来、且文件夹和扫描代次（``scan_generation``）都与当前一致的扫描（它的请求号也还是当前的，也没超过年龄上限）。
+
+        门槛的重扫带的是 ``scan_generation``，所以这里与它比而不是与 ``generation`` 比；手动改起始号之后
+        ``generation`` 变了，在途的重扫仍然算同一次，不会因为每次触发都重发而被作废。
+        """
         state = getattr(self, "_sim_save_state", None)
         inflight = None if state is None else state.inflight
         return (
             inflight is not None
             and inflight[0] == state.current_request
             and inflight[1] == state.folder
-            and inflight[2] == state.generation
+            and inflight[2] == state.scan_generation
             and _monotonic() - inflight[3] <= SAVE_SCAN_INFLIGHT_MAX_AGE_S
         )
 
@@ -508,9 +525,10 @@ class SavePathMixin:
         """会存图的采集入口在动硬件和界面状态之前调用：保存文件夹核对中或读不了时返回 False。
 
         已按规则提示：打印一行；手动操作另在状态标签上写原因。读不了时顺带重新扫描一次，插回硬盘或
-        改好权限之后再触发就能通过；同一文件夹、同一编号代次已有扫描在途时直接复用它，不发新请求
+        改好权限之后再触发就能通过；同一文件夹、同一扫描代次已有扫描在途时直接复用它，不发新请求
         （新请求号会把在途的作废，连续触发时门槛可能一直不开）。核对中时，在途扫描若已超过年龄上限
-        （首次扫描卡在失效的网络盘上），也再发一次新请求（状态仍是“核对中”，提示不变）。关窗开始后一律返回 False
+        （首次扫描卡在失效的网络盘上），也再发一次新请求（状态仍是“核对中”，提示不变）。两种重扫都沿用
+        ``scan_generation``：手动改过起始号之后，重扫只更新核对状态，不把手选的号改掉。关窗开始后一律返回 False
         （不提示）。没有保存位置状态的假对象（测试）直接放行。
         """
         state = getattr(self, "_sim_save_state", None)
@@ -523,11 +541,15 @@ class SavePathMixin:
         if state.check == SAVE_CHECK_UNREADABLE:
             message = f"保存文件夹读不了：{state.reason}。请检查后重新选择文件夹或换一个。"
             if not SimMainWindow._sim_save_scan_inflight_for_current_location(self):
-                SimMainWindow._begin_sim_save_scan(self, mark_checking=False, reason="gate_retry")
+                SimMainWindow._begin_sim_save_scan(
+                    self, mark_checking=False, reason="gate_retry", generation=state.scan_generation,
+                )
         else:
             message = "正在核对保存文件夹里的已有编号，请稍后再试。"
             if SimMainWindow._sim_save_scan_inflight_is_stale(self):
-                SimMainWindow._begin_sim_save_scan(self, mark_checking=True, reason="gate_stale_retry")
+                SimMainWindow._begin_sim_save_scan(
+                    self, mark_checking=True, reason="gate_stale_retry", generation=state.scan_generation,
+                )
         print(f"{what}：{message}")
         if manual:
             SimMainWindow._report_sim_status(self, message)

@@ -268,6 +268,65 @@ class SimAcquisitionAppCliTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(held, [1], "锁应当按真实文件的名字持有")
 
+    def test_lock_function_gets_the_argument_as_given_and_read_and_window_use_the_lock_path(self):
+        # 第 4 轮 blocking 1：入口不再自己 realpath，路径只由拿锁函数解析一次；严格读取（pinned）和建窗都用 ``lock.path``。
+        real = self._write(self.temp_root / "real" / "sim_control_config.json", valid_payload("flm", red_laser_nm=647))
+        link = self.temp_root / "link" / "sim_control_config.json"
+        link.parent.mkdir()
+        link.write_text("not the real config", encoding="utf-8")
+        real_realpath = os.path.realpath
+        resolved: list[str] = []
+
+        def fake_realpath(path, *args, **kwargs):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(link)):
+                resolved.append(os.fspath(path))
+                # codex 的场景：第一次得到 A，第二次得到 B；入口若自己解析一次再交给拿锁函数，三者就会不一致
+                return os.fspath(real) if len(resolved) == 1 else os.fspath(self.temp_root / "elsewhere.json")
+            return real_realpath(path, *args, **kwargs)
+
+        lock_args: list[str] = []
+        read_calls: list[tuple[str, dict]] = []
+        real_acquire = sim_acquisition_app.acquire_config_lock
+        real_load = sim_acquisition_app.load_app_config_strict
+
+        def spy_acquire(path, *args, **kwargs):
+            lock_args.append(os.fspath(path))
+            return real_acquire(path, *args, **kwargs)
+
+        def spy_load(path, *args, **kwargs):
+            read_calls.append((os.fspath(path), dict(kwargs)))
+            return real_load(path, *args, **kwargs)
+
+        with mock.patch.object(config_lock.os.path, "realpath", fake_realpath), \
+                mock.patch.object(sim_acquisition_app, "acquire_config_lock", spy_acquire), \
+                mock.patch.object(sim_acquisition_app, "load_app_config_strict", spy_load):
+            result, stderr = self._run_main("--config", str(link))
+
+        self.assertEqual((result, stderr), (0, ""))
+        self.assertEqual(lock_args, [str(link)], "拿锁函数收到的应当是 --config 原样")
+        self.assertEqual(resolved, [str(link)], "链接路径只该被解析一次")
+        self.assertEqual(len(read_calls), 1)
+        self.assertEqual(read_calls[0][0], str(real), "严格读取用锁记下的路径")
+        self.assertTrue(read_calls[0][1].get("pinned"), "固定路径读取要求不跟随链接")
+        self.window_cls.assert_called_once_with(config_path=str(real), config=mock.ANY)
+
+    def test_pinned_strict_read_failure_on_a_link_is_reported_with_the_given_path(self):
+        # 拿锁之后固定路径变成了链接：严格读取（pinned）抛 link，入口报错退出，提示里写用户传入的路径，不建窗。
+        config_path = self._write(self.temp_root / "sim_control_config.json", valid_payload())
+        def load_sees_a_link(path, *args, **kwargs):
+            raise sim_acquisition_app.StrictConfigError("link", ["路径现在是符号链接"], os.fspath(path))
+
+        with mock.patch.object(sim_acquisition_app, "load_app_config_strict", load_sees_a_link):
+            result, stderr = self._run_main("--config", str(config_path))
+
+        self.assertEqual(result, 2)
+        self.assertIn(str(config_path), stderr)
+        self.assertIn("符号链接", stderr)
+        self.assertIn("链接", stderr.splitlines()[-1], "要有针对链接的提示，不是通用的“改好配置文件”")
+        self.assertNotIn("改好这份配置文件", stderr)
+        self.assertEqual(self.mutexes.open_handles(config_path), 0)
+        self._assert_no_qt_objects_created()
+
     def test_any_well_formed_system_is_accepted(self):
         for system in ("microfluidics", "flm", "another_rig"):
             with self.subTest(system=system):

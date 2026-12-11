@@ -66,6 +66,7 @@ from numbers import Real
 import os
 from pathlib import Path
 import re
+import stat
 import time
 import types
 import typing
@@ -1238,6 +1239,9 @@ _REPLACE_RETRY_DELAYS_S = (0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3,
 def _replace_with_retry(source: Path, target: Path) -> None:
     """``os.replace``，容忍 Windows 上短暂的文件占用（WinError 5/32）；其他错误立即抛出。"""
     for delay_s in (*_REPLACE_RETRY_DELAYS_S, None):
+        # 每次替换前都复查：开头那次检查之后、临时文件落盘或上一次重试等待期间，目标可能被换成符号链接，
+        # 这时 ``os.replace`` 会把链接换掉。复查与替换之间仍有极短的空隙，Windows 上没有不跟随链接的替换原语。
+        _refuse_link_target(target)
         try:
             os.replace(source, target)
             return
@@ -1263,7 +1267,44 @@ def _replace_with_retry(source: Path, target: Path) -> None:
 
 
 class ConfigTargetLinkError(OSError):
-    """要写的配置路径现在是符号链接：拿锁时固定的目标在运行期间被换成了链接，拒绝写入。"""
+    """固定的配置路径现在是符号链接：拿锁时固定的目标在运行期间被换成了链接，拒绝读取或写入。"""
+
+
+def _refuse_link_target(target: Path) -> None:
+    """``target`` 现在是符号链接就抛 ``ConfigTargetLinkError``（写入用）。"""
+    if os.path.islink(target):
+        raise ConfigTargetLinkError(
+            f"配置文件路径 {target} 现在是符号链接。程序只写拿锁时固定下来的那个文件，"
+            "不跟随链接写到别处，也不把链接换成普通文件；请检查它是否在程序运行期间被移动或换成了链接。"
+        )
+
+
+def read_pinned_bytes(path: str | os.PathLike[str]) -> bytes:
+    """读拿锁时固定下来的配置路径的字节，不跟随末级符号链接。
+
+    只做 ``islink`` 再 ``open`` 中间有空隙：检查之后、打开之前路径可能被换成链接，``open`` 会跟过去读到
+    别的文件。所以先 ``os.lstat``（不跟随链接）：是符号链接就抛 ``ConfigTargetLinkError``；再打开，
+    用 ``os.fstat`` 取实际打开的文件，与打开前 ``lstat`` 的 ``(st_dev, st_ino)`` 比较，不同说明打开前一刻
+    路径被换过，同样抛 ``ConfigTargetLinkError``。路径不存在时照常抛 ``FileNotFoundError``，其他读不了的情况
+    抛对应的 ``OSError``。
+
+    只管末级部件：上级目录若是链接，拿锁时解析出的真实路径里已经没有。
+    """
+    location = os.fspath(path)
+    before = os.lstat(location)
+    if stat.S_ISLNK(before.st_mode):
+        raise ConfigTargetLinkError(
+            f"配置文件路径 {location} 现在是符号链接。程序只读拿锁时固定下来的那个文件，"
+            "不跟随链接读到别处；请检查它是否在程序运行期间被移动或换成了链接。"
+        )
+    with open(location, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise ConfigTargetLinkError(
+                f"配置文件路径 {location} 在检查之后、打开之前被换成了另一个文件（可能是符号链接）。"
+                "程序只读拿锁时固定下来的那个文件，没有读取；请检查它是否在程序运行期间被移动或换成了链接。"
+            )
+        return handle.read()
 
 
 def _write_json_atomically(target: Path, payload: dict) -> None:
@@ -1277,14 +1318,12 @@ def _write_json_atomically(target: Path, payload: dict) -> None:
     ``target`` 必须是调用方固定好的真实路径（拿锁时的 ``ConfigLock.path``），这里写的就是它：只做
     ``os.path.abspath`` 的字面规范化，不跟随链接。互斥量按 ``realpath`` 命名，若底层再解析一次，运行期间
     被移走并换成链接的路径会让调用方持 A 的锁写到 B。所以 ``target`` 现在是符号链接时抛
-    ``ConfigTargetLinkError``（``OSError`` 子类），不建临时文件、不动任何文件，也不把链接换成普通文件。
+    ``ConfigTargetLinkError``（``OSError`` 子类），不建临时文件、不动任何文件，也不把链接换成普通文件；
+    之后每次 ``os.replace`` 之前（含 Windows 占用重试的每一次）都复查一次，临时文件落盘期间或重试等待期间
+    出现的链接同样抛错，失败处理会删掉临时文件。
     """
     target = Path(os.path.abspath(os.fspath(target)))
-    if os.path.islink(target):
-        raise ConfigTargetLinkError(
-            f"配置文件路径 {target} 现在是符号链接。程序只写拿锁时固定下来的那个文件，"
-            "不跟随链接写到别处，也不把链接换成普通文件；请检查它是否在程序运行期间被移动或换成了链接。"
-        )
+    _refuse_link_target(target)
     temp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
         with temp_path.open("w", encoding="utf-8") as handle:
@@ -1319,6 +1358,7 @@ _MIGRATION_COMMAND = "python -m systems.migrate_settings"
 # ``StrictConfigError.kind`` → 提示里的中文标题。
 _STRICT_KIND_TITLES = {
     "missing": "配置文件不存在",
+    "link": "配置文件路径现在是符号链接",
     "bom": "配置文件开头有 BOM",
     "not_json": "配置文件读不了或不是合法的 JSON",
     "not_object": "配置的顶层不是 JSON 对象",
@@ -1340,7 +1380,8 @@ class StrictConfigError(ValueError):
     """严格读取拒绝一份配置。
 
     属性：
-        kind: 哪一条没过：``missing``（文件不存在）、``bom``、``not_json``（读不了、不是 UTF-8
+        kind: 哪一条没过：``missing``（文件不存在）、``link``（只在 ``pinned=True`` 时：固定路径现在是符号链接，
+            不是 ``missing``，调用方不能因此提议新建）、``bom``、``not_json``（读不了、不是 UTF-8
             或不是合法 JSON）、``not_object``、``bad_version``、``too_old``、``too_new``、
             ``bad_system``、``system_mismatch``、``missing_keys``、``bad_fields``、``bad_save``、
             ``bad_system_settings``、``parse_failed``、``bad_daq``。
@@ -1675,8 +1716,18 @@ def _drop_unknown_raw_keys(hint: object, value: object) -> None:
                 _drop_unknown_raw_keys(member, value)
 
 
-def read_config_json(path: str | Path) -> dict:
+# 固定路径读取时发现是符号链接（或打开前被换过）的原因文字；不带路径（标题里已有，且路径可能是解析后的真实路径）。
+_PINNED_LINK_REASON = (
+    "配置文件路径现在是符号链接（或在读取前被换成了别的文件）。程序只读拿锁时固定下来的那个文件，"
+    "不跟随链接读到别处；请检查它是否在程序运行期间被移动或换成了链接。"
+)
+
+
+def read_config_json(path: str | Path, *, pinned: bool = False) -> dict:
     """严格读取第 1–2 条：文件存在、开头没有 BOM、是 UTF-8 的 JSON 对象；返回读到的字典。
+
+    ``pinned=True`` 表示 ``path`` 是拿锁时固定下来的真实路径：用 ``read_pinned_bytes`` 读，不跟随末级符号链接；
+    现在是链接（含断开的链接）抛 ``link``，不归为 ``missing``。默认 ``False`` 读用户选的文件，照旧允许链接。
 
     只读，不新建任何文件或目录。不合格时抛 ``StrictConfigError``：不存在或不是文件 → ``missing``；
     有 BOM → ``bom``；读不了（权限等）、不是 UTF-8、JSON 解析失败 → ``not_json``；顶层不是对象 →
@@ -1685,6 +1736,13 @@ def read_config_json(path: str | Path) -> dict:
     """
     config_path = Path(path)
     location = str(config_path)
+    if pinned:
+        try:
+            pinned_is_link = stat.S_ISLNK(os.lstat(config_path).st_mode)
+        except OSError:  # 不存在或查不了：交给下面照常判断
+            pinned_is_link = False
+        if pinned_is_link:
+            raise StrictConfigError("link", [_PINNED_LINK_REASON], location)
     try:
         is_file = config_path.is_file()
         exists = is_file or config_path.exists()
@@ -1697,7 +1755,9 @@ def read_config_json(path: str | Path) -> dict:
             reason = f"找不到配置文件：{config_path}（严格读取不会新建配置）"
         raise StrictConfigError("missing", [reason], location)
     try:
-        data = config_path.read_bytes()
+        data = read_pinned_bytes(config_path) if pinned else config_path.read_bytes()
+    except ConfigTargetLinkError as exc:
+        raise StrictConfigError("link", [_PINNED_LINK_REASON], location) from exc
     except OSError as exc:
         raise StrictConfigError("not_json", [f"读不了配置文件：{exc}"], location) from exc
     for bom, label in _FORBIDDEN_BOMS:
@@ -1842,14 +1902,18 @@ def load_app_config_strict(
     *,
     system: str | None = None,
     check_system_settings: Callable[[dict], list[str]] | None = None,
+    pinned: bool = False,
 ) -> AppConfig:
     """严格读取一份本系统的正式配置：``read_config_json`` + ``parse_v25_payload``。
+
+    ``pinned=True`` 表示 ``path`` 是拿锁时固定的真实路径：不跟随末级符号链接，是链接抛 ``kind == "link"``
+    （见 ``read_config_json``）。默认 ``False`` 行为不变。
 
     不新建、不改写任何文件（与 ``load_app_config`` 不同，文件不存在时不会写默认配置）。不合格时抛
     ``StrictConfigError``，``path`` 是这份文件；通过时返回的 ``AppConfig.config_path`` 是实际读取的路径。
     """
     config_path = Path(path)
-    raw = read_config_json(config_path)
+    raw = read_config_json(config_path, pinned=pinned)
     try:
         config = parse_v25_payload(raw, system=system, check_system_settings=check_system_settings)
     except StrictConfigError as exc:

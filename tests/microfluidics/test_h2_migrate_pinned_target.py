@@ -72,9 +72,9 @@ def swapped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         events.append(("lock", Path(path)))
         return lock
 
-    def snapshot(path):
+    def snapshot(path, **kwargs):
         events.append(("snapshot", Path(path)))
-        return real_snapshot(path)
+        return real_snapshot(path, **kwargs)
 
     def load(path, *args, **kwargs):
         events.append(("load", Path(path)))

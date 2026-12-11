@@ -113,6 +113,8 @@ def _strict_failure_hint(error: StrictConfigError) -> str:
         )
     if error.kind == "too_new":
         return "请先更新代码再打开这份配置。"
+    if error.kind == "link":
+        return "配置文件路径在启动过程中变成了符号链接，为避免读写到别处，已拒绝启动；请确认它没有被移动或替换后再启动。"
     return "请照上面的原因改好这份配置文件后再启动。"
 
 
@@ -136,21 +138,21 @@ def main() -> int:
         hint = RETIRED_CONFIG_MESSAGE if _is_retired_config_path(args.config) else MISSING_CONFIG_MESSAGE
         print(f"--config 指向的配置文件不存在：{args.config}\n{hint}", file=sys.stderr)
         return 2
-    # 3) 只解析一次路径：互斥量按 realpath 命名，之后每次保存（``save_app_config(self.config, self.config.config_path)``）
-    #    也跟着 ``config_path`` 走。若拿锁用 realpath、保存却继续用链接路径，程序运行中链接被改指向别的文件时，
-    #    写入就会落到一个没锁的文件上。所以拿锁、严格读取、``SimControlWindow(config_path=...)`` 都用这个结果；
-    #    给用户看的提示（不存在、旧位置、没通过检查）仍写他传入的路径 ``args.config``。
-    config_path = os.path.realpath(args.config)
-    # 拿这份配置的互斥量：已有主界面、别的独立 GUI 或迁移命令在用就拒绝（同样在创建 Qt 对象之前）。
+    # 3) 路径只在拿锁时解析一次：互斥量按 realpath 命名，拿锁函数把解析结果记在 ``config_lock.path``。入口不再
+    #    自己先解析一次再交给它（两次解析可能得到不同结果，窗口就会绑定 A 而持有 B 的锁）：直接把 ``args.config``
+    #    交给拿锁函数，之后严格读取（固定路径，不跟随末级链接）和 ``SimControlWindow(config_path=...)`` 都用
+    #    ``config_lock.path``；每次保存（``save_app_config(self.config, self.config.config_path)``）也跟着
+    #    ``config_path`` 走，写入到的就是锁住的文件。给用户看的提示（不存在、旧位置、没通过检查）仍写他传入的路径 ``args.config``。
     try:
-        config_lock = acquire_config_lock(config_path)
+        config_lock = acquire_config_lock(args.config)
     except ConfigLockError as exc:
         print(exc.message, file=sys.stderr)
         return 2
+    config_path = os.fspath(config_lock.path)
     try:
         # 4) 严格读取：不指定系统（只要求 ``system`` 合法），没有系统专用参数检查；不合格就说明原因和怎么办。
         try:
-            config = load_app_config_strict(config_path)
+            config = load_app_config_strict(config_path, pinned=True)
         except StrictConfigError as exc:
             exc.path = args.config  # 提示里写用户传入的路径，不写解析后的真实路径
             print(f"{exc}\n{_strict_failure_hint(exc)}", file=sys.stderr)

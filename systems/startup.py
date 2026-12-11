@@ -80,14 +80,15 @@ def plan_startup(
     config_relpath = system.config_relpath.as_posix()
 
     try:
+        # 读的是拿锁时固定下来的路径：不跟随末级符号链接（``pinned=True``），现在是链接就拒绝。
         config = load_app_config_strict(
-            config_path, system=system.key, check_system_settings=check_system_settings
+            config_path, system=system.key, check_system_settings=check_system_settings, pinned=True
         )
     except StrictConfigError as exc:
         # 新建要求两处都没有东西：锁记下的路径，和登记表路径（后者上有断开的符号链接等也算有，照旧拒绝）。
         if exc.kind == "missing" and not _path_exists(config_path) and not _path_exists(registered_path):
             return _plan_create(system, root, config_path, config_relpath)
-        exc.path = os.fspath(registered_path)  # 拒绝文字写登记表路径，与独立采集 GUI 的做法一致
+        _show_registered_path(exc, config_path, registered_path)
         return StartupPlan(system=system, config_path=config_path, refusal=_refusal_text(system, exc))
 
     confirmations: list[str] = []
@@ -132,7 +133,28 @@ def apply_startup_plan(
     else:
         new_config = AppConfig(system=system.key, red_laser_nm=system.red_laser_nm)
     save_app_config(new_config, target)
-    return load_app_config_strict(target, system=system.key, check_system_settings=check_system_settings)
+    # 刚写出的是普通文件，读回时是链接（或被换成了别的文件）一定不对：固定路径读取，不跟随链接。
+    return load_app_config_strict(
+        target, system=system.key, check_system_settings=check_system_settings, pinned=True
+    )
+
+
+def _show_registered_path(exc: StrictConfigError, config_path: Path, registered_path: Path) -> None:
+    """把拒绝原因里的路径改成登记表路径：用户知道的是它，不是链接解析后的真实路径（与独立采集 GUI 一致）。
+
+    登记表路径上有东西（例如断开的符号链接）、锁记下的目标却不存在时，严格读取只会说“找不到配置文件：<解析后的
+    路径>”；这里换成一句说清两者关系的话。其余原因里若带着固定路径，也换成登记表路径。
+    """
+    shown = os.fspath(registered_path)
+    pinned_text = os.fspath(config_path)
+    if exc.kind == "missing" and not _path_exists(config_path):
+        exc.reasons = [
+            f"登记表路径 {shown} 上有东西（例如断开的符号链接），但它指向的文件不存在；"
+            "没有新建配置，请修好这个链接或删掉它之后再启动。"
+        ]
+    elif pinned_text != shown:
+        exc.reasons = [reason.replace(pinned_text, shown) for reason in exc.reasons]
+    exc.path = shown
 
 
 def _plan_create(system: SystemInfo, root: Path, config_path: Path, config_relpath: str) -> StartupPlan:
@@ -169,6 +191,11 @@ def _refusal_text(system: SystemInfo, error: StrictConfigError) -> str:
         )
     if error.kind == "too_new":
         return f"{head}\n\n请先更新代码（git pull）后再启动，不要用旧程序改写这份配置。"
+    if error.kind == "link":
+        return (
+            f"{head}\n\n启动过程中这份配置的路径变成了符号链接。为避免读写到别处，已拒绝启动；"
+            "请确认它没有被移动或替换，再重新启动。"
+        )
     if error.kind == "system_mismatch":
         return (
             f"{head}\n\n"

@@ -361,7 +361,10 @@ class SaveNumberingWindowTests(unittest.TestCase):
             self.assertEqual(len(scans), 2)
             self.assertTrue(SimMainWindow._sim_save_folder_gate(window, manual=True, what="测试采集"))
 
-    def test_gate_retry_starts_a_new_scan_when_the_one_in_flight_is_for_an_older_generation(self):
+    def test_gate_retry_reuses_the_scan_in_flight_after_a_manual_start_number_change_but_not_one_of_another_scan_generation(self):
+        # 重扫沿用被重扫那次的编号代次（scan_generation），所以手动改起始号（只让 generation 加一）之后，
+        # 在途的重扫仍是“同一代次”，连续触发门槛不重复发请求；在途记录若来自别的扫描代次才重发。
+        # 旧写法拿在途代次与 generation 比，手动改号后每次触发都重发、作废在途那次，这里改成与 scan_generation 比。
         window, _save, _dialogs = self.window()
         hold = threading.Event()
         scans = []
@@ -383,11 +386,119 @@ class SaveNumberingWindowTests(unittest.TestCase):
                 SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
             self.assertTrue(wait_for_qt_condition(lambda: len(scans) == 2))
             counter = state.request_counter
-            state.generation += 1      # 手动改了起始号：在途那份已经不是当前代次的
+            window.ui.spb_main_savePath_startNumber.setValue(3)      # 手动改了起始号：只有 generation 加一
+            self.assertNotEqual(state.generation, state.scan_generation)
+            for _ in range(3):
+                with mock.patch("builtins.print"):
+                    SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
+            self.assertEqual(state.request_counter, counter, "手动改号后在途的重扫仍被复用，不重复发请求")
+            state.scan_generation += 1      # 在途记录来自别的扫描代次：不能当作这次的在途扫描
             with mock.patch("builtins.print"):
                 SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
             self.assertEqual(state.request_counter, counter + 1)
             hold.set()
+
+    # ---- 重扫沿用被重扫那次的编号代次：手动设的号不被重扫的最大号改掉 ----
+
+    def stuck_first_scan_window(self, *, max_number_on_retry, manual_number=None):
+        """首次扫描卡住（核对中），可选手动改起始号，超龄后触发门槛重扫；返回 (window, state, 释放函数, 时钟)。"""
+        window, _save, _dialogs = self.window()
+        hold_old = threading.Event()
+        scans = []
+
+        def scan(path):
+            index = len(scans)
+            scans.append(path)
+            if index == 0:
+                hold_old.wait(10)
+                return ScanResult("unreadable", None, "旧调用迟到的结果")
+            return ScanResult("ok", max_number_on_retry, "")
+
+        clock = [1000.0]
+        self.addCleanup(hold_old.set)
+        patchers = (
+            patch_window_global("scan_folder_max_number", side_effect=scan),
+            patch_window_global("_monotonic", side_effect=lambda: clock[0]),
+        )
+        for patcher in patchers:
+            patcher.__enter__()
+            self.addCleanup(patcher.__exit__, None, None, None)
+        SimMainWindow._apply_sim_save_settings(window, save_settings(self.root / "stuck"), reason="t")
+        self.assertTrue(wait_for_qt_condition(lambda: len(scans) == 1))
+        state = window._sim_save_state
+        if manual_number is not None:
+            window.ui.spb_main_savePath_startNumber.setValue(manual_number)
+        clock[0] = 1000.0 + SAVE_SCAN_INFLIGHT_MAX_AGE_S + 1
+        return window, state, scans
+
+    def test_stale_gate_rescan_keeps_the_manually_set_number_when_the_folder_has_a_higher_max(self):
+        window, state, scans = self.stuck_first_scan_window(max_number_on_retry=100, manual_number=3)
+        self.assertEqual(window.sim_save_next_number, 3)
+        version = window._config_writer.latest_version
+        with mock.patch("builtins.print"):
+            self.assertFalse(SimMainWindow._sim_save_folder_gate(window, manual=False, what="x"))
+        self.assertTrue(wait_for_qt_condition(lambda: state.check == "ok"))
+        self.assertEqual(len(scans), 2)
+        self.assertEqual(window.sim_save_next_number, 3, "重扫沿用旧扫描的编号代次，手动设的号不被改掉")
+        self.assertEqual(window._config_writer.latest_version, version, "没有为改号提交配置快照")
+        self.assertTrue(SimMainWindow._sim_save_folder_gate(window, manual=False, what="x"))
+
+    def test_stale_gate_rescan_still_raises_the_number_when_nobody_changed_it_by_hand(self):
+        window, state, _scans = self.stuck_first_scan_window(max_number_on_retry=100)
+        with mock.patch("builtins.print"):
+            SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
+        self.assertTrue(wait_for_qt_condition(lambda: state.check == "ok"))
+        self.assertEqual(window.sim_save_next_number, 101)
+
+    def unreadable_window(self, *, max_number_on_retry):
+        """首次扫描读不了；之后的扫描返回 ok 和给定最大号（可被门槛重扫）。返回 (window, state, scans)。"""
+        window, _save, _dialogs = self.window()
+        scans = []
+
+        def scan(path):
+            scans.append(path)
+            if len(scans) == 1:
+                return ScanResult("unreadable", None, "盘符不在")
+            return ScanResult("ok", max_number_on_retry, "")
+
+        patcher = patch_window_global("scan_folder_max_number", side_effect=scan)
+        patcher.__enter__()
+        self.addCleanup(patcher.__exit__, None, None, None)
+        SimMainWindow._apply_sim_save_settings(window, save_settings(self.root / "Z"), reason="t")
+        wait_scan_done(window)
+        state = window._sim_save_state
+        self.assertEqual(state.check, "unreadable")
+        return window, state, scans
+
+    def test_unreadable_gate_retry_keeps_the_manually_set_number_when_the_folder_has_a_higher_max(self):
+        window, state, scans = self.unreadable_window(max_number_on_retry=100)
+        window.ui.spb_main_savePath_startNumber.setValue(3)
+        version = window._config_writer.latest_version
+        with mock.patch("builtins.print"):
+            self.assertFalse(SimMainWindow._sim_save_folder_gate(window, manual=False, what="x"))
+        self.assertTrue(wait_for_qt_condition(lambda: state.check == "ok"))
+        self.assertEqual(len(scans), 2)
+        self.assertEqual(window.sim_save_next_number, 3, "修好后的重试也保住手选的号")
+        self.assertEqual(window._config_writer.latest_version, version)
+        self.assertTrue(SimMainWindow._sim_save_folder_gate(window, manual=False, what="x"))
+
+    def test_unreadable_gate_retry_still_raises_the_number_when_nobody_changed_it_by_hand(self):
+        window, state, _scans = self.unreadable_window(max_number_on_retry=100)
+        with mock.patch("builtins.print"):
+            SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
+        self.assertTrue(wait_for_qt_condition(lambda: state.check == "ok"))
+        self.assertEqual(window.sim_save_next_number, 101)
+
+    def test_formal_scan_after_a_manual_change_starts_a_new_number_generation(self):
+        # 手动改号只让 generation 加一、不动 scan_generation；启动、Load、换文件夹发起的正式扫描才把两者对齐。
+        window, _save, _dialogs = self.window()
+        state = window._sim_save_state
+        self.assertEqual(state.scan_generation, state.generation)
+        window.ui.spb_main_savePath_startNumber.setValue(7)
+        self.assertEqual(state.generation, state.scan_generation + 1)
+        SimMainWindow._apply_sim_save_settings(window, save_settings(self.root / "data", next_number=7), reason="t")
+        self.assertEqual(state.scan_generation, state.generation)
+        self.assertEqual(state.inflight[2], state.generation)
 
     def test_gate_retry_reuses_a_young_scan_but_replaces_one_older_than_the_age_limit(self):
         # 扫描线程卡在失效的网络盘上时，盘恢复以后不能只等那次旧调用返回：在途扫描超过年龄上限，

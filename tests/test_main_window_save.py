@@ -430,5 +430,52 @@ class SaveOwnConfigTests(SaveTestBase):
             self.assertEqual(world.levels()[-1], "information")
 
 
+class SaveLockedPathBecameLinkTests(SaveTestBase):
+    """锁里的固定路径（``lock.path``）变成了符号链接（第 4 轮）：读身份不跟随链接，写入报错并说明链接。
+
+    本机建不了符号链接：``os.lstat`` 对该路径返回带 ``S_IFLNK`` 的结果、``os.path.islink`` 返回真。
+    文件内容是另一套系统的配置——若读身份时跟随了链接，会误报“另一套系统”；实际应报保存失败并说明链接，
+    任何文件都不写。
+    """
+
+    def test_link_is_reported_as_a_save_failure_not_as_another_system(self):
+        import stat
+
+        target = self.root / "pinned.json"
+        write_payload(target, v25_payload(candidate_config(system="flm", red_laser_nm=647)))
+        before = target.read_bytes()
+        real_lstat = os.lstat
+        real_islink = os.path.islink
+
+        def same(path) -> bool:
+            return os.path.normcase(os.fspath(path)) == os.path.normcase(str(target))
+
+        def fake_lstat(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if not same(path):
+                return result
+            return os.stat_result(
+                (
+                    stat.S_IFLNK | 0o777, result.st_ino, result.st_dev, result.st_nlink, result.st_uid,
+                    result.st_gid, result.st_size, int(result.st_atime), int(result.st_mtime), int(result.st_ctime),
+                )
+            )
+
+        def fake_islink(path):
+            return True if same(path) else real_islink(path)
+
+        with load_world(self.root) as world, mock.patch.object(os, "lstat", fake_lstat), mock.patch.object(
+            os.path, "islink", fake_islink,
+        ):
+            world.save(target)
+            world.wait_idle()
+            self.assertEqual(world.levels(), ["critical"], world.messages)
+            self.assertIn("保存失败", world.texts()[0])
+            self.assertIn("符号链接", world.texts()[0])
+            self.assertNotIn("另一套系统", world.texts()[0])
+        self.assertEqual(target.read_bytes(), before, "任何文件都不能被写")
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir() if p.name.endswith(".tmp")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

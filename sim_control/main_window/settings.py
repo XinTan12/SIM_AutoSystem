@@ -49,7 +49,7 @@ from pathlib import Path
 import PyQt5.QtWidgets as qw
 
 from sim_control.config_lock import ConfigLockError, acquire_config_lock
-from sim_control.config_store import save_app_config
+from sim_control.config_store import read_pinned_bytes, save_app_config
 from sim_control.legacy_settings import (
     LegacyCameraValues,
     SettingsCandidate,
@@ -241,12 +241,15 @@ class SettingsMixin:
             except Exception as exc:
                 # 快照已经交给写盘线程，只是登记等结局出错：不是“保存失败”，文件多半会写成，只是这里无从确认。
                 logger.exception("Save 登记写盘结局出错")
-                self._save_pending = False
-                self._settings_op = None
+                # 与 Load 和 done() 一致：提示弹完才算这次 Save 结束，提示期间再点 Save/Load 仍被拒绝。
+                # 弹窗本身出错时异常交给 ``btn_saveConfigureSettings_function`` 的兜底（它先清 ``_save_pending``，
+                # 弹完“保存失败”后由它的 ``finally`` 清 ``_settings_op``）。
                 SimMainWindow._show_settings_message(
                     self, "warning", SAVE_TITLE,
                     f"配置已交给写盘线程，但无法确认是否写成（{exc}）；关窗时会再写一次，也可以再点一次 Save。",
                 )
+                self._save_pending = False
+                self._settings_op = None
             return
         own_system = str(getattr(self.sim_app_config, "system", "") or "")
         # 先按路径拒绝：目标就是另一套系统的本机配置（文件还不存在、损坏或带 BOM 时内容判断看不出来）。
@@ -299,9 +302,14 @@ class SettingsMixin:
 
     @staticmethod
     def _existing_config_system(path) -> str | None:
-        """目标文件已存在、能读成顶层带 ``system`` 字符串的 JSON 时返回这个 system，否则返回 None。"""
+        """目标文件已存在、能读成顶层带 ``system`` 字符串的 JSON 时返回这个 system，否则返回 None。
+
+        只在 Save 导出的锁里、以 ``lock.path``（拿锁时固定下来的路径）调用：用 ``read_pinned_bytes`` 读，不跟随
+        末级符号链接。现在是链接（``ConfigTargetLinkError`` 是 ``OSError``）也返回 None，之后写入会因为
+        链接抛错，Save 报“保存失败”并说明链接，不会误读链接另一头的身份。
+        """
         try:
-            raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            raw = json.loads(read_pinned_bytes(path).decode("utf-8-sig"))
         except (OSError, ValueError):
             return None
         system = raw.get("system") if isinstance(raw, dict) else None

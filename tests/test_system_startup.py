@@ -390,7 +390,7 @@ class StrictReadArgumentsTests(StartupTestCase):
 
         self.assertIsNone(plan.refusal)
         strict.assert_called_once_with(
-            self.root / FLM_CONFIG, system="flm", check_system_settings=kernel_check
+            self.root / FLM_CONFIG, system="flm", check_system_settings=kernel_check, pinned=True
         )
 
 

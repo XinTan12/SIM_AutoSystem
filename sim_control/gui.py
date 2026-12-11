@@ -894,8 +894,11 @@ class SimControlWindow(QMainWindow):
 
         文件缺失、版本不对或内容不合格时 ``load_app_config_strict`` 抛 ``StrictConfigError``，
         经 ``_catch_to_error`` 报到错误标签；此时 ``self.config`` 和控件都不变，也不新建文件。
+        固定路径现在是符号链接时同样报错（``kind == "link"``），不跟随链接。
         """
-        config = load_app_config_strict(self.config.config_path or default_config_path())
+        # 窗口绑定的是拿锁时固定下来的路径：读它不跟随末级链接（``pinned=True``），变成链接就报错，免得在只持 A 锁时
+        # 加载并应用别处的配置。
+        config = load_app_config_strict(self.config.config_path or default_config_path(), pinned=True)
         self.config = config
         self.config.selected_running_order = ""
         self.controller.red_laser_nm = int(self.config.red_laser_nm)

@@ -204,3 +204,43 @@ def test_load_config_with_roi_width_beyond_32_bit_reports_error_and_keeps_config
     assert window.lbl_current_error.text() != NO_ERROR_TEXT
     assert window.config is original_config
     assert window.spin_roi_width.value() == original_width
+
+
+def test_load_config_refuses_a_pinned_path_that_became_a_symlink(tmp_path, windows, monkeypatch):
+    """窗口绑定的固定路径变成符号链接：Load Config 不跟随链接去读别处，报错，``window.config`` 和控件不变。
+
+    本机建不了符号链接：``os.lstat`` 对该路径返回带 ``S_IFLNK`` 的结果；磁盘上仍是一份合法配置，
+    所以没有“不跟随”的话，Load 会读成功。
+    """
+    import os
+    import stat
+
+    path = tmp_path / "sim_config.json"
+    _write_v25(path)
+    window = _build_window(path, windows)
+    original_config = window.config
+    original_width = window.spin_roi_width.value()
+    window.spin_roi_width.setValue(original_width - 2)  # 控件上的未保存改动：Load 失败时不能被盖掉
+    edited_width = window.spin_roi_width.value()
+
+    real_lstat = os.lstat
+
+    def fake_lstat(target, *args, **kwargs):
+        result = real_lstat(target, *args, **kwargs)
+        if os.path.normcase(os.fspath(target)) != os.path.normcase(str(path)):
+            return result
+        return os.stat_result(
+            (
+                stat.S_IFLNK | 0o777, result.st_ino, result.st_dev, result.st_nlink, result.st_uid,
+                result.st_gid, result.st_size, int(result.st_atime), int(result.st_mtime), int(result.st_ctime),
+            )
+        )
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+
+    window._load_config_from_disk()
+
+    assert window.lbl_current_error.text() != NO_ERROR_TEXT
+    assert "符号链接" in window.lbl_current_error.text()
+    assert window.config is original_config
+    assert window.spin_roi_width.value() == edited_width
