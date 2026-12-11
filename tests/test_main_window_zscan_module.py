@@ -447,6 +447,34 @@ class MainWindowZScanModuleTests(unittest.TestCase):
         finally:
             host.close()
 
+    def test_init_fills_32_bit_extreme_num_steps_without_overflow(self):
+        # QSpinBox.setValue 只收 32 位有符号整数：num_steps + 1 超出时 PyQt 会抛 OverflowError（在 Qt 夹到
+        # 控件范围之前），所以回填前要先夹到刚设好的控件范围。
+        for direction, expected_range, expected_value in (
+            ("positive_z", (2, 1001), 1001),
+            ("center", (1, 500), 500),
+        ):
+            for num_steps in (2_147_483_647, 2_147_483_646):
+                with self.subTest(direction=direction, num_steps=num_steps):
+                    z_scan = ZScanConfig(direction=direction, num_steps=num_steps)
+                    host = _ZScanHost(app_config=AppConfig(z_scan=z_scan))
+                    try:
+                        host.setup_sim_zscan_module()
+                        layers = host.ui.spb_main_zscan_num_steps
+                        self.assertEqual((layers.minimum(), layers.maximum()), expected_range)
+                        self.assertEqual(layers.value(), expected_value)
+                    finally:
+                        host.close()
+
+    def test_init_fills_32_bit_minimum_num_steps_without_overflow(self):
+        z_scan = ZScanConfig(direction="positive_z", num_steps=-2_147_483_648)
+        host = _ZScanHost(app_config=AppConfig(z_scan=z_scan))
+        try:
+            host.setup_sim_zscan_module()
+            self.assertEqual(host.ui.spb_main_zscan_num_steps.value(), 2)
+        finally:
+            host.close()
+
     def test_center_init_displays_single_side_layers_and_center_range(self):
         z_scan = ZScanConfig(direction="center", num_steps=10)
         host = _ZScanHost(app_config=AppConfig(z_scan=z_scan))

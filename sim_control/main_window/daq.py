@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 DAQ_UNSYNCED_REASON = "DAQ 线位还没有同步到硬件控制，请点 Refresh 重试"
 DAQ_CONTROLS_UNSYNCED_TEXT = "DAQ 控件没有同步成功，请点 Refresh 重试"
+DAQ_RESYNC_IN_PROGRESS_TEXT = "DAQ 线位正在同步，请稍候。"
 
 
 # 方法体里用 ``SimMainWindow.xxx(self, ...)`` 显式调用同一窗口的方法（搬家前写作
@@ -43,6 +44,9 @@ class DaqMixin:
     #   - “controller 未同步”：补同步（``_daq_resync_pending``）排队中或在途（``_daq_resync_inflight``），或失败
     #     （``_daq_controller_desynced``）；会按 controller 当前线位出光或输出 TTL 的入口都拒绝。新建 controller 时
     #     赋配置线位失败（``runtime.py``）也进入这个状态。
+    #     补同步没做完（含命令线程引用还没清空）期间，DAQ 线位和设备下拉框也锁住：补同步冻结的是登记时的配置，
+    #     这时改配置，补同步成功后会让 controller 与配置不一致；成功回调还要核对当前配置才解除（见
+    #     ``_on_daq_resync_result``）。
     # 退出：Refresh 重试成功；或之后某次 Load 收尾时线位已经一致（见 ``settings.py``）。
     # 状态属性都用 ``getattr`` 取默认值：测试里当 ``self`` 用的假对象没有这些属性。
 
@@ -74,10 +78,11 @@ class DaqMixin:
         return bool(isinstance(session, _LoadSession) and session.waiting)
 
     def _daq_controls_locked(self) -> bool:
-        """DAQ 控件现在不接受用户改动：等硬件结果，或控件没同步成功。"""
+        """DAQ 控件现在不接受用户改动：等硬件结果、控件没同步成功，或补同步还没做完。"""
         return bool(
             SimMainWindow._daq_waiting_for_load(self)
             or getattr(self, "_daq_controls_unsynced", False) is True
+            or SimMainWindow._daq_resync_in_progress(self)
         )
 
     def _daq_controller_unsynced(self) -> bool:
@@ -99,6 +104,9 @@ class DaqMixin:
 
     def _refill_main_daq_controls_from_config(self, *, mark_unsynced: bool) -> bool:
         """在防回环守卫下用配置重填 DAQ 控件；出错返回 False（``mark_unsynced`` 时进“DAQ 控件未同步”）。"""
+        if SimMainWindow._daq_resync_in_progress(self):
+            # 重填会按“已锁住”把测试按钮禁用；补同步做完时要再放开（``_advance_pending_daq_resync``）。
+            self._daq_resync_refilled = True
         previous_loading = bool(getattr(self, "_loading_configure_settings", False))
         self._loading_configure_settings = True
         try:
@@ -170,6 +178,14 @@ class DaqMixin:
             SimMainWindow._load_try_finish(self)
         except Exception:
             logger.exception("Load 收尾出错")
+        if getattr(self, "_daq_resync_refilled", False) is True and not SimMainWindow._daq_resync_in_progress(self):
+            # 补同步期间有过被还原的改动（重填时测试按钮因锁住被禁用）：补同步做完，按当前状态重算测试项和按钮。
+            self._daq_resync_refilled = False
+            if not getattr(self, "_sim_stage_position_closing", False):
+                try:
+                    self._refresh_main_daq_test_targets()
+                except Exception:
+                    logger.exception("补同步后刷新 DAQ 测试项出错")
         # Refresh 重试：补同步做完（命令线程引用也清空了）才退出“DAQ 未同步”状态。
         if getattr(self, "_daq_resync_exit_when_done", False) is True and not SimMainWindow._daq_resync_in_progress(self):
             self._daq_resync_exit_when_done = False
@@ -200,7 +216,7 @@ class DaqMixin:
             except Exception as exc:
                 SimMainWindow._on_daq_resync_result(self, False, str(exc))
                 return
-            SimMainWindow._on_daq_resync_result(self, True, "")
+            SimMainWindow._on_daq_resync_result(self, True, "", applied=daq, applied_controller=controller)
             return
         self._daq_resync_inflight = True
 
@@ -209,7 +225,7 @@ class DaqMixin:
 
         def on_success(_result):
             self._daq_resync_inflight = False
-            SimMainWindow._on_daq_resync_result(self, True, "")
+            SimMainWindow._on_daq_resync_result(self, True, "", applied=daq, applied_controller=controller)
 
         def on_error(message):
             self._daq_resync_inflight = False
@@ -229,12 +245,32 @@ class DaqMixin:
         if getattr(self, "_daq_resync_inflight", False) is True:
             self._daq_resync_thread = getattr(self, "_sim_hardware_command_thread", None)
 
-    def _on_daq_resync_result(self, ok: bool, message: str) -> None:
-        """补同步的结局：成功清掉“controller 未同步”，失败进入（或留在）“DAQ 未同步”。"""
+    def _daq_resync_matches_config(self, applied, applied_controller) -> bool:
+        """补同步成功之后：当前 controller 的线位是否等于当前配置的 DAQ 段。
+
+        没有 controller 时算一致（新建的会拿配置里的线位）。补同步冻结的是登记时的线位：这期间配置被别处改过、
+        或 controller 被换掉，两边就可能不一致。``applied`` 就是刚应用成功的那份、``applied_controller`` 是应用到
+        的 controller：两者都还是当前的，就不必再读 controller 自己的线位。
+        """
+        current = getattr(self, "sim_acquisition_controller", None)
+        if current is None:
+            return True
+        config_daq = self.sim_app_config.daq
+        if applied is not None and current is applied_controller and applied == config_daq:
+            return True
+        return getattr(current, "daq_config", None) == config_daq
+
+    def _on_daq_resync_result(self, ok: bool, message: str, *, applied=None, applied_controller=None) -> None:
+        """补同步的结局：成功且当前 controller 与当前配置一致才清掉“controller 未同步”，不一致就用当前配置
+        再登记一次补同步；失败进入（或留在）“DAQ 未同步”。"""
         self._daq_controller_desynced = not ok
         if not ok:
             self._daq_resync_exit_when_done = False
         if getattr(self, "_sim_stage_position_closing", False):
+            return
+        if ok and not SimMainWindow._daq_resync_matches_config(self, applied, applied_controller):
+            self._daq_controller_desynced = True
+            SimMainWindow._register_daq_resync(self, self.sim_app_config.daq)
             return
         if not ok:
             logger.warning("DAQ 线位同步给 controller 失败：%s", message)
@@ -254,7 +290,7 @@ class DaqMixin:
                 label.setText(text)
 
         if SimMainWindow._daq_resync_in_progress(self):
-            say("DAQ 线位正在同步，请稍候。")
+            say(DAQ_RESYNC_IN_PROGRESS_TEXT)
             return
         if SimMainWindow._sim_runtime_busy(self):
             say("SIM 硬件正忙，请稍后再点 Refresh。")
@@ -431,6 +467,11 @@ class DaqMixin:
             return
         if SimMainWindow._daq_waiting_for_load(self):
             return
+        if SimMainWindow._daq_resync_in_progress(self):
+            label = getattr(getattr(self, "ui", None), "lbl_main_daq_status", None)
+            if label is not None:
+                label.setText(DAQ_RESYNC_IN_PROGRESS_TEXT)
+            return
         if getattr(self, "_daq_controls_unsynced", False) is True or SimMainWindow._daq_controller_unsynced(self):
             SimMainWindow._retry_daq_sync(self)
             return
@@ -482,7 +523,7 @@ class DaqMixin:
         if SimMainWindow._manual_capture_owns_hardware(self):
             return
         if getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._daq_controls_locked(self):
-            # 设备下拉框改值的路径：关窗后、等 Load 硬件结果、控件没同步成功时都只从配置重填。
+            # 设备下拉框改值的路径：关窗后、等 Load 硬件结果、控件没同步成功、补同步没做完时都只从配置重填。
             SimMainWindow._refill_main_daq_controls_from_config(self, mark_unsynced=False)
             return
         if SimMainWindow._sim_alignment_engaged(self):
@@ -618,7 +659,7 @@ class DaqMixin:
         if not getattr(self, "_daq_module_wired", False):
             return
         if getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._daq_controls_locked(self):
-            # 关窗后、等 Load 的硬件结果、DAQ 控件没同步成功：改动一律还原成配置里的值，不写配置、不派发命令。
+            # 关窗后、等 Load 的硬件结果、DAQ 控件没同步成功、补同步没做完：改动一律还原成配置里的值，不写配置、不派发命令。
             SimMainWindow._refill_main_daq_controls_from_config(self, mark_unsynced=False)
             return
         if SimMainWindow._sim_alignment_engaged(self):
@@ -708,9 +749,13 @@ class DaqMixin:
         if getattr(self, "_sim_stage_position_closing", False):
             return
         if SimMainWindow._daq_controls_locked(self):
-            self.ui.lbl_main_daq_status.setText(
-                "DAQ 线位正在加载，请稍后再测试。" if SimMainWindow._daq_waiting_for_load(self) else DAQ_CONTROLS_UNSYNCED_TEXT
-            )
+            if SimMainWindow._daq_waiting_for_load(self):
+                text = "DAQ 线位正在加载，请稍后再测试。"
+            elif getattr(self, "_daq_controls_unsynced", False) is True:
+                text = DAQ_CONTROLS_UNSYNCED_TEXT
+            else:
+                text = DAQ_RESYNC_IN_PROGRESS_TEXT
+            self.ui.lbl_main_daq_status.setText(text)
             return
         if SimMainWindow._block_during_sim_alignment(self):
             return

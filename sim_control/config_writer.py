@@ -70,10 +70,13 @@ class ConfigWriter(QObject):
         save_func: Callable[[AppConfig, Path], object] | None = None,
         parent: QObject | None = None,
     ) -> None:
-        """目标路径在构造时固定（转成绝对路径）；``save_func`` 默认 ``config_store.save_app_config``，
-        调用方式 ``save_func(快照, 路径)``。构造时就启动后台线程。"""
+        """目标路径在构造时固定成 ``realpath``（不是 ``abspath``）；``save_func`` 默认
+        ``config_store.save_app_config``，调用方式 ``save_func(快照, 路径)``。构造时就启动后台线程。
+
+        配置互斥量按 ``realpath`` 命名，读取和原子替换也都落在真实文件上：路径是符号链接时，
+        写盘线程整个生命周期都写链接指向的同一个真实文件，不会把链接本身替换成普通文件。"""
         super().__init__(parent)
-        self._path = Path(os.path.abspath(os.fspath(path)))
+        self._path = Path(os.path.realpath(os.fspath(path)))
         self._save_func = save_func if save_func is not None else config_store.save_app_config
         self._cond = threading.Condition()
         # 以下状态都在 self._cond 的锁里读写。

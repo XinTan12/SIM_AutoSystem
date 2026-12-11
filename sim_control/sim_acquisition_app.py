@@ -40,6 +40,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 
@@ -135,17 +136,23 @@ def main() -> int:
         hint = RETIRED_CONFIG_MESSAGE if _is_retired_config_path(args.config) else MISSING_CONFIG_MESSAGE
         print(f"--config 指向的配置文件不存在：{args.config}\n{hint}", file=sys.stderr)
         return 2
-    # 3) 拿这份配置的互斥量：已有主界面、别的独立 GUI 或迁移命令在用就拒绝（同样在创建 Qt 对象之前）。
+    # 3) 只解析一次路径：互斥量按 realpath 命名，之后每次保存（``save_app_config(self.config, self.config.config_path)``）
+    #    也跟着 ``config_path`` 走。若拿锁用 realpath、保存却继续用链接路径，程序运行中链接被改指向别的文件时，
+    #    写入就会落到一个没锁的文件上。所以拿锁、严格读取、``SimControlWindow(config_path=...)`` 都用这个结果；
+    #    给用户看的提示（不存在、旧位置、没通过检查）仍写他传入的路径 ``args.config``。
+    config_path = os.path.realpath(args.config)
+    # 拿这份配置的互斥量：已有主界面、别的独立 GUI 或迁移命令在用就拒绝（同样在创建 Qt 对象之前）。
     try:
-        config_lock = acquire_config_lock(args.config)
+        config_lock = acquire_config_lock(config_path)
     except ConfigLockError as exc:
         print(exc.message, file=sys.stderr)
         return 2
     try:
         # 4) 严格读取：不指定系统（只要求 ``system`` 合法），没有系统专用参数检查；不合格就说明原因和怎么办。
         try:
-            config = load_app_config_strict(args.config)
+            config = load_app_config_strict(config_path)
         except StrictConfigError as exc:
+            exc.path = args.config  # 提示里写用户传入的路径，不写解析后的真实路径
             print(f"{exc}\n{_strict_failure_hint(exc)}", file=sys.stderr)
             return 2
         # 5) 与集成主界面入口一致：High-DPI 属性必须先于 QApplication 创建。
@@ -153,7 +160,7 @@ def main() -> int:
         QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
         # 6) 创建 QApplication 后立即实例化主窗口，把已读到的配置交给它。
         app = QApplication(sys.argv)
-        window = SimControlWindow(config_path=args.config, config=config)
+        window = SimControlWindow(config_path=config_path, config=config)
         window.show()
         # 7) 进入 Qt 事件循环；返回值通常是 0（正常退出）或非 0（异常退出）。
         return app.exec_()

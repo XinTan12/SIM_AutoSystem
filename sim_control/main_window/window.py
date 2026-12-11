@@ -923,6 +923,8 @@ class SimMainWindow(
                 state.version = None
                 state.outcome = "failed"
                 state.reason = "配置写盘线程已封口或已停止，最终配置没有交给它。"
+                # 与生成失败一样：暂停期间排着的旧快照可能带着没确认的线位，恢复写盘前先丢掉。
+                writer.discard_pending()
             else:
                 state.version = version
                 state.outcome = None

@@ -248,17 +248,19 @@ class SettingsMixin:
                     f"{path} 是另一套系统（{foreign_system}）的本机配置，不能覆盖。请换一个文件名。",
                 )
                 return
-        other_system = SimMainWindow._existing_config_system(path)
-        if other_system is not None and other_system != own_system:
-            SimMainWindow._show_settings_message(
-                self, "warning", SAVE_TITLE,
-                f"{path} 是另一套系统（{other_system}）的配置，不能覆盖。请换一个文件名。",
-            )
-            return
         # 快照是深拷贝：``save_app_config`` 会改传进去那个对象的 config_path，运行中配置的路径不变。
         snapshot = SimMainWindow._build_sim_config_snapshot(self)
         try:
             with acquire_config_lock(path):
+                # 按文件里已有的 system 判断身份要在拿到互斥量之后读：拿锁之前读，另一个程序可能在
+                # 读和写之间写入再放锁，这次导出就会基于过时的身份覆盖它。
+                other_system = SimMainWindow._existing_config_system(path)
+                if other_system is not None and other_system != own_system:
+                    SimMainWindow._show_settings_message(
+                        self, "warning", SAVE_TITLE,
+                        f"{path} 是另一套系统（{other_system}）的配置，不能覆盖。请换一个文件名。",
+                    )
+                    return
                 save_app_config(snapshot, path)
         except ConfigLockError as exc:
             SimMainWindow._show_settings_message(self, "warning", SAVE_TITLE, exc.message)
@@ -707,14 +709,22 @@ class SettingsMixin:
         SimMainWindow._load_finish(self, session)
 
     def _load_abort(self, session: _LoadSession) -> None:
-        """没法按正常顺序走下去（意外异常）：按 Load 之前的线位收尾。"""
+        """没法按正常顺序走下去（意外异常）：按 Load 之前的线位收尾。
+
+        现有代码里意外异常都发生在硬件命令派发之前，中止时没有在途的 Load 命令。万一以后有一条在途：它迟到的结果
+        照常处理（收尾要等命令线程引用清空，结果先于线程结束送到），按记录重新判定已确认的线位（命令里
+        ``apply_daq_config`` 确实成功、同一个 controller 就是候选），配置与 controller 最后仍一致；忽略它反而可能
+        留下 controller 已是候选、配置仍是原线位而没人知道的不一致。
+        """
         try:
             session.result_done = True
             SimMainWindow._load_correct_and_resync(self, session)
         except Exception:
             logger.exception("Load 中止时校正出错")
             session.corrected = True
-        SimMainWindow._load_finish(self, session)
+        # 不直接收尾：补同步可能刚登记并派发出去，要等它做完、命令线程引用清空（``_load_try_finish`` 的判断）；
+        # 之后由线程结束处理末尾的 ``_advance_pending_daq_resync`` 再推动。没有命令在途、也没有补同步时当场收尾。
+        SimMainWindow._load_try_finish(self)
 
     def _load_finish(self, session: _LoadSession) -> None:
         """收尾函数：放开控件、提交最终快照（只一次）、恢复写盘线程、登记等写盘结局。"""
@@ -743,6 +753,13 @@ class SettingsMixin:
         finally:
             writer = getattr(self, "_config_writer", None)
             if session.writer_paused and writer is not None:
+                if version is None:
+                    # 最终快照没交上：暂停期间排着的快照可能带着没确认的候选线位，不能让它落盘。
+                    # 内存里的配置已经校正，之后任何一次提交（含关窗的最终快照）都会带上这期间的其他改动。
+                    try:
+                        writer.discard_pending()
+                    except Exception:
+                        logger.exception("Load 丢弃排着的快照出错")
                 writer.resume()    # 先提交、后恢复：暂停期间排着的候选快照被最终快照取代
         if version is None:
             SimMainWindow._load_report(self, session, "unwritten", "")

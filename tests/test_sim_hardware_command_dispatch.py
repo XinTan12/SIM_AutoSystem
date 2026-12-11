@@ -102,6 +102,26 @@ class StuckThread(TrackedThread):
         self.start()
 
 
+class InFinishThread(TrackedThread):
+    """模拟 Qt 5.15 的 ``isInFinish`` 阶段：``isRunning()`` 已为假，``wait()`` 仍拿不到“已退出”（``~QThread`` 会无限等）。
+
+    ``start()`` 什么都不做（线程从不真的跑），``finishing`` 置假后 ``wait()`` 才返回真，相当于原生线程退完了。
+    """
+
+    finishing = True
+
+    def start(self, *args):
+        return
+
+    def isRunning(self):
+        return False
+
+    def wait(self, *args):
+        if self.finishing:
+            return False
+        return super().wait(*args)
+
+
 class StartRaisesThread(TrackedThread):
     """``start()`` 抛错（第一种）。"""
 
@@ -499,6 +519,58 @@ class StuckThreadTests(DispatchTestBase):
         self.assertEqual(self.host.finished_count, 1)
         self.assertEqual(self.retained(), [])
         self.assertIsNone(self.host._sim_hardware_command_thread)
+
+    def test_void_dispatch_whose_thread_is_still_in_finish_is_retained_not_deleted_synchronously(self):
+        """线程已处于 Qt 的收尾阶段（``isRunning()`` 为假、原生线程还没退完）：不能同步析构，进保留列表等它退出。"""
+        self.factories.append(InFinishThread)
+        deleted = []
+        real_delete = sip.delete
+        self.dispatch()
+        thread = self.host._sim_hardware_command_thread
+        worker = self.host._sim_hardware_command_worker
+        self.addCleanup(self._drop_fake_worker, worker)
+        with mock.patch.object(runtime.sip, "delete", side_effect=lambda obj: (deleted.append(obj), real_delete(obj))):
+            self.assertTrue(pump(lambda: len(self.err) == 1 and self.slot_empty()))
+            pump()
+            self.assertEqual(deleted, [], "没有同步 sip.delete 任何对象")
+        self.assertFalse(sip.isdeleted(thread))
+        self.assertNotIn("thread", self.registry.destroyed)
+        self.assertEqual([entry[0] for entry in self.retained()], [thread])
+        self.assertIsNone(thread.parent())
+        # 保留期间轮询不销毁它；原生线程退完（wait 返回真）后，轮询把它移出列表并销毁
+        pump(timeout=0.2)
+        self.assertEqual(len(self.retained()), 1)
+        self.assertNotIn("thread", self.registry.destroyed)
+        thread.finishing = False
+        self.assertTrue(pump(lambda: self.retained() == []))
+        self.assertTrue(pump(lambda: "thread" in self.registry.destroyed))
+        self.assertEqual(self.host.finished_count, 1)
+
+    def _drop_fake_worker(self, worker):
+        if isinstance(worker, QtCore.QObject) and not sip.isdeleted(worker):
+            worker.moveToThread(QThread.currentThread())
+            sip.delete(worker)
+
+    def test_retained_poll_uses_a_nonblocking_wait_so_finish_phase_is_not_taken_for_exited(self):
+        self.factories.append(InFinishThread)
+        self.dispatch()
+        worker = self.host._sim_hardware_command_worker
+        self.addCleanup(self._drop_fake_worker, worker)
+        thread = self.host._sim_hardware_command_thread
+        waits = []
+        original = InFinishThread.wait
+
+        def recording_wait(self_, *args):
+            waits.append(args)
+            return original(self_, *args)
+
+        with mock.patch.object(InFinishThread, "wait", recording_wait):
+            self.assertTrue(pump(lambda: len(self.retained()) == 1))
+            pump(timeout=0.2)
+            thread.finishing = False
+            self.assertTrue(pump(lambda: self.retained() == []))
+        self.assertTrue(waits)
+        self.assertTrue(all(args == (0,) for args in waits), waits)
 
     def test_close_logic_ignores_retained_threads(self):
         """关窗只看命令槽位；保留列表里的线程不碰硬件，不挡关窗。"""

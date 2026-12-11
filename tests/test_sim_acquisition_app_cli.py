@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -160,7 +161,7 @@ class SimAcquisitionAppCliTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(stderr, "")
-        self.window_cls.assert_called_once_with(config_path=str(retired), config=mock.ANY)
+        self.window_cls.assert_called_once_with(config_path=os.path.realpath(retired), config=mock.ANY)
 
     def test_missing_config_returns_2_without_creating_anything(self):
         # 例如 FLM 那台还没运行过 start_flm.cmd：不能让窗口在 FLM 路径新建一份微流控身份的默认配置。
@@ -206,15 +207,66 @@ class SimAcquisitionAppCliTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(stderr, "")
         self.qapp.assert_called_once()
-        self.window_cls.assert_called_once_with(config_path=str(config_path), config=mock.ANY)
+        self.window_cls.assert_called_once_with(config_path=os.path.realpath(config_path), config=mock.ANY)
         config = self.window_cls.call_args.kwargs["config"]
         self.assertIsInstance(config, AppConfig)
         self.assertEqual(json.loads(json.dumps(app_config_to_dict(config))), raw)
-        self.assertEqual(config.config_path, str(config_path))
+        self.assertEqual(config.config_path, os.path.realpath(config_path))
         self.window_cls.return_value.show.assert_called_once_with()
         self.qapp.return_value.exec_.assert_called_once_with()
         self.assertEqual(lock_during_loop, [1])
         self.assertEqual(self.mutexes.open_handles(config_path), 0, "事件循环返回后应释放锁")
+
+    def test_lock_read_and_window_all_get_the_resolved_real_path(self):
+        # 互斥量按 realpath 命名，之后每次保存都跟着窗口的 config_path 走：拿锁、严格读取、建窗口必须共用同一个
+        # 只解析一次的真实路径，否则链接在运行中被改指向别处时，写入会落到没锁的文件上。不依赖建符号链接的特权：
+        # 让 realpath 把链接路径映射到真实路径；映射只生效一次，之后再解析链接路径会得到另一个文件。
+        real = self._write(self.temp_root / "real" / "sim_control_config.json", valid_payload("flm", red_laser_nm=647))
+        link = self.temp_root / "link" / "sim_control_config.json"
+        link.parent.mkdir()
+        link.write_text("not the real config", encoding="utf-8")  # 链接路径上的文件：若被读取就通不过严格读取
+        real_realpath = os.path.realpath
+        resolved: list[str] = []
+
+        def fake_realpath(path, *args, **kwargs):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(link)):
+                resolved.append(os.fspath(path))
+                return os.fspath(real) if len(resolved) == 1 else os.fspath(self.temp_root / "elsewhere.json")
+            return real_realpath(path, *args, **kwargs)
+
+        with mock.patch.object(config_lock.os.path, "realpath", fake_realpath):
+            result, stderr = self._run_main("--config", str(link))
+
+        self.assertEqual((result, stderr), (0, ""))
+        self.assertEqual(resolved, [str(link)], "链接路径只该被解析一次")
+        self.window_cls.assert_called_once_with(config_path=str(real), config=mock.ANY)
+        self.assertEqual(self.window_cls.call_args.kwargs["config"].config_path, str(real))
+        self.assertEqual(self.window_cls.call_args.kwargs["config"].system, "flm")  # 读的是真实文件
+        self.assertEqual(self.mutexes.open_handles(real), 0, "事件循环返回后应释放锁")
+
+    def test_lock_is_taken_on_the_resolved_real_path(self):
+        real = self._write(self.temp_root / "real" / "sim_control_config.json", valid_payload())
+        link = self.temp_root / "link" / "sim_control_config.json"
+        link.parent.mkdir()
+        link.write_text("{}", encoding="utf-8")
+        real_realpath = os.path.realpath
+        held = []
+
+        def fake_realpath(path, *args, **kwargs):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(link)):
+                return os.fspath(real)
+            return real_realpath(path, *args, **kwargs)
+
+        def exec_loop():
+            held.append(self.mutexes.open_handles(real))
+            return 0
+
+        self.qapp.return_value.exec_.side_effect = exec_loop
+        with mock.patch.object(config_lock.os.path, "realpath", fake_realpath):
+            result, _stderr = self._run_main("--config", str(link))
+
+        self.assertEqual(result, 0)
+        self.assertEqual(held, [1], "锁应当按真实文件的名字持有")
 
     def test_any_well_formed_system_is_accepted(self):
         for system in ("microfluidics", "flm", "another_rig"):

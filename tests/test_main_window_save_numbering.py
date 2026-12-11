@@ -324,6 +324,83 @@ class SaveNumberingWindowTests(unittest.TestCase):
             self.assertTrue(wait_for_qt_condition(lambda: window._sim_save_state.check == "ok"))
             self.assertTrue(SimMainWindow._sim_save_folder_gate(window, manual=True, what="测试采集"))
 
+    def test_gate_retries_on_unreadable_folder_reuse_the_scan_in_flight(self):
+        # 慢盘恢复期间连续触发门槛：已有一次同文件夹、同代次的扫描在途时不再发新请求，
+        # 否则新请求号会把上一次作废，已经成功的结果可能一直被盖掉。
+        window, _save, _dialogs = self.window()
+        readable = threading.Event()
+        hold = threading.Event()
+        scans = []
+
+        def scan(path):
+            index = len(scans)
+            scans.append(path)
+            if index == 0:
+                return ScanResult("unreadable", None, "盘符不在")
+            hold.wait(10)
+            return ScanResult("ok", None, "") if readable.is_set() else ScanResult("unreadable", None, "盘符不在")
+
+        self.addCleanup(hold.set)
+        with patch_window_global("scan_folder_max_number", side_effect=scan):
+            SimMainWindow._apply_sim_save_settings(window, save_settings(self.root / "Z"), reason="t")
+            wait_scan_done(window)
+            state = window._sim_save_state
+            self.assertEqual(state.check, "unreadable")
+            counter = state.request_counter
+            for _ in range(4):
+                with mock.patch("builtins.print"):
+                    self.assertFalse(SimMainWindow._sim_save_folder_gate(window, manual=True, what="测试采集"))
+            self.assertTrue(wait_for_qt_condition(lambda: len(scans) == 2))
+            self.assertEqual(state.request_counter, counter + 1, "连续触发只发起一次扫描")
+            self.assertIn("盘符不在", window.ui.lbl_main_zscan_status.text())
+            # 结果回来后，门槛按结果放行。
+            readable.set()
+            hold.set()
+            self.assertTrue(wait_for_qt_condition(lambda: state.check == "ok"))
+            self.assertEqual(len(scans), 2)
+            self.assertTrue(SimMainWindow._sim_save_folder_gate(window, manual=True, what="测试采集"))
+
+    def test_gate_retry_starts_a_new_scan_when_the_one_in_flight_is_for_an_older_generation(self):
+        window, _save, _dialogs = self.window()
+        hold = threading.Event()
+        scans = []
+
+        def scan(path):
+            index = len(scans)
+            scans.append(path)
+            if index == 0:
+                return ScanResult("unreadable", None, "盘符不在")
+            hold.wait(10)
+            return ScanResult("unreadable", None, "盘符不在")
+
+        self.addCleanup(hold.set)
+        with patch_window_global("scan_folder_max_number", side_effect=scan):
+            SimMainWindow._apply_sim_save_settings(window, save_settings(self.root / "Z"), reason="t")
+            wait_scan_done(window)
+            state = window._sim_save_state
+            with mock.patch("builtins.print"):
+                SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
+            self.assertTrue(wait_for_qt_condition(lambda: len(scans) == 2))
+            counter = state.request_counter
+            state.generation += 1      # 手动改了起始号：在途那份已经不是当前代次的
+            with mock.patch("builtins.print"):
+                SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
+            self.assertEqual(state.request_counter, counter + 1)
+            hold.set()
+
+    def test_browse_after_close_started_neither_scans_nor_opens_the_dialog(self):
+        window, _save, _dialogs = self.window()
+        state = window._sim_save_state
+        counter = state.request_counter
+        window._sim_stage_position_closing = True
+        try:
+            with mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory") as dialog:
+                window._browse_main_save_path_folder()
+            dialog.assert_not_called()
+            self.assertEqual(state.request_counter, counter)
+        finally:
+            window._sim_stage_position_closing = False
+
     def test_gate_without_state_lets_fake_hosts_through(self):
         fake = types.SimpleNamespace()
         self.assertTrue(SimMainWindow._sim_save_folder_gate(fake, manual=True, what="x"))

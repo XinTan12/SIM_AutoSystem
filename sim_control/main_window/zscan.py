@@ -347,12 +347,16 @@ class ZScanMixin:
             self.ui.cmb_main_zscan_direction.setCurrentIndex(dir_index if dir_index >= 0 else 0)
             self.ui.spb_main_zscan_step_nm.setValue(float(cfg.step_um) * 1000.0)
             direction = self.ui.cmb_main_zscan_direction.currentData()
+            # 算出来的值先夹到刚设好的控件范围再 setValue：QSpinBox.setValue 只收 32 位有符号整数，
+            # num_steps 在 32 位范围内时 num_steps + 1 也可能超出（PyQt 在 Qt 夹范围之前就抛 OverflowError）。
+            layers_spinbox = self.ui.spb_main_zscan_num_steps
             if direction in Z_SCAN_CENTER_DIRECTIONS:
-                self.ui.spb_main_zscan_num_steps.setRange(1, 500)
-                self.ui.spb_main_zscan_num_steps.setValue(max(1, int(cfg.num_steps) // 2))
+                layers_spinbox.setRange(1, 500)
+                layers = max(1, int(cfg.num_steps) // 2)
             else:
-                self.ui.spb_main_zscan_num_steps.setRange(2, 1001)
-                self.ui.spb_main_zscan_num_steps.setValue(int(cfg.num_steps) + 1)
+                layers_spinbox.setRange(2, 1001)
+                layers = int(cfg.num_steps) + 1
+            layers_spinbox.setValue(max(layers_spinbox.minimum(), min(layers_spinbox.maximum(), layers)))
             exp_index = self.ui.cmb_main_zscan_exposure.findData(int(cfg.exposure_preset_ms))
             self.ui.cmb_main_zscan_exposure.setCurrentIndex(exp_index if exp_index >= 0 else 0)
             self.ui.chk_main_zscan_enabled.setChecked(bool(cfg.enabled))

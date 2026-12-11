@@ -33,6 +33,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from sim_control.config_store import (  # noqa: E402
+    StrictConfigError,
     app_config_to_dict,
     load_app_config_strict,
     save_app_config,
@@ -166,5 +167,40 @@ def test_load_config_with_missing_file_reports_error_and_keeps_config(tmp_path, 
     assert window.lbl_current_error.text() != NO_ERROR_TEXT
     assert not path.exists()
     assert list(tmp_path.iterdir()) == []  # 没有新建配置，也没有残留的临时文件
+    assert window.config is original_config
+    assert window.spin_roi_width.value() == original_width
+
+
+def test_strict_read_rejects_roi_width_beyond_32_bit_before_building_the_window(tmp_path):
+    """``camera.roi_width = 2**40``：严格读取就拒绝（QSpinBox 只收 32 位整数），不会读到建窗才抛 OverflowError。"""
+    path = tmp_path / "sim_config.json"
+
+    def mutate(payload):
+        payload["camera"]["roi_width"] = 2**40
+
+    _write_v25(path, mutate)
+
+    with pytest.raises(StrictConfigError) as caught:
+        load_app_config_strict(path)
+
+    assert caught.value.kind == "bad_fields"
+    assert "camera.roi_width" in "\n".join(caught.value.reasons)
+    assert "32 位" in "\n".join(caught.value.reasons)
+
+
+def test_load_config_with_roi_width_beyond_32_bit_reports_error_and_keeps_config(tmp_path, windows):
+    """Load Config 指向的文件里 ``roi_width = 2**40``：整份拒绝，``window.config`` 和控件不变。"""
+    path = tmp_path / "sim_config.json"
+    _write_v25(path)
+    window = _build_window(path, windows)
+    original_config = window.config
+    original_width = window.spin_roi_width.value()
+    bad = json.loads(path.read_text(encoding="utf-8"))
+    bad["camera"]["roi_width"] = 2**40
+    path.write_text(json.dumps(bad), encoding="utf-8")
+
+    window._load_config_from_disk()
+
+    assert window.lbl_current_error.text() != NO_ERROR_TEXT
     assert window.config is original_config
     assert window.spin_roi_width.value() == original_width

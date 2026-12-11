@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ import pytest
 from PyQt5 import sip
 from PyQt5.QtWidgets import QApplication
 
+from sim_control import config_writer
 from sim_control.config_store import load_app_config
 from sim_control.config_writer import ConfigWriter
 from sim_control.models import AppConfig
@@ -160,6 +162,31 @@ def test_initial_state(make_writer):
     assert writer.paused is False
     assert writer.sealed is False
     assert writer.is_stopped is False
+
+
+def test_target_path_is_fixed_to_realpath_at_construction(app, make_writer, tmp_path, monkeypatch):
+    # 配置互斥量按 realpath 命名：写盘线程要整个生命周期都写同一个真实文件，不能写链接路径（那样第一次
+    # 保存就会把链接换成普通文件）。不依赖建符号链接的特权：让 realpath 把链接路径映射到真实路径。
+    real = tmp_path / "real_dir" / "real.json"
+    link = tmp_path / "link_dir" / "link.json"
+    real_realpath = os.path.realpath
+
+    def fake_realpath(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(link)):
+            return os.fspath(real)
+        return real_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(config_writer.os.path, "realpath", fake_realpath)
+    fake = FakeSave()
+    writer = make_writer(fake, path=link)
+    monkeypatch.undo()  # 构造时就固定了：之后即使 realpath 不再映射，写的也是同一个真实文件
+
+    assert writer.submit(snap("s1")) == 1
+    until(app, lambda: fake.calls == ["s1"])
+    assert fake.paths == [real]
+    assert writer.submit(snap("s2")) == 2
+    until(app, lambda: fake.calls == ["s1", "s2"])
+    assert fake.paths == [real, real]
 
 
 def test_slow_disk_does_not_block_submit_and_only_latest_is_written(app, make_writer, tmp_path):

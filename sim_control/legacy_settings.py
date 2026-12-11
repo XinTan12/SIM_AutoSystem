@@ -56,6 +56,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 import copy
 from dataclasses import dataclass
+import functools
 from pathlib import Path
 
 from sim_control.config_store import (
@@ -63,6 +64,7 @@ from sim_control.config_store import (
     StrictConfigError,
     _actual_text,
     _is_finite_number,
+    int32_range_problem,
     app_config_from_dict,
     app_config_to_dict,
     parse_v25_payload,
@@ -367,15 +369,19 @@ def _parse_sim_section(section: object) -> tuple[AppConfig, bool]:
     return _parse_old_sim_object(section, where=where)
 
 
-def _integer_problem(label: str, value: object) -> str | None:
-    """整数（收有限的整数值小数，如 2304.0）；布尔、字符串、null、非整数值小数、非有限值都不收。"""
+def _integer_problem(label: str, value: object, *, limit_to_int32: bool = True) -> str | None:
+    """整数（收有限的整数值小数，如 2304.0）；布尔、字符串、null、非整数值小数、非有限值都不收。
+
+    还要在 32 位有符号整数范围内：这些值最终交给界面控件（``QSpinBox``），范围外的整数会让 PyQt 抛
+    ``OverflowError``（与严格读取的原始字段检查同一条规则）。``limit_to_int32=False`` 只给“下一个号”用：
+    它不交给控件，且保存文件夹里有 14 位时间戳开头的文件时会合法地超过 32 位（同 ``save.next_number``）。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return f"{label} 必须是整数，{_actual_text(value)}"
     if not _is_finite_number(value):
         return f"{label} 必须是有限数值，{_actual_text(value)}"
     if isinstance(value, float) and not value.is_integer():
         return f"{label} 必须是整数，{_actual_text(value)}"
-    return None
+    return int32_range_problem(label, value) if limit_to_int32 else None
 
 
 def _number_problem(label: str, value: object) -> str | None:
@@ -439,7 +445,8 @@ def _parse_legacy_save(payload: dict) -> SaveSettings:
             (folder_label, folder, _string_problem),
             (suffix_label, suffix, _string_problem),
             (start_label, start_number, _integer_problem),
-            (next_label, next_number, _integer_problem),
+            # “下一个号”不套 32 位范围（它不交给控件，见 ``_integer_problem``）。
+            (next_label, next_number, functools.partial(_integer_problem, limit_to_int32=False)),
         )
         if label is not None and (problem := check(label, value)) is not None
     ]

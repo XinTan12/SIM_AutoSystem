@@ -1263,7 +1263,13 @@ def _write_json_atomically(target: Path, payload: dict) -> None:
     文件时相同（文本模式、UTF-8、两格缩进、保留中文）。替换碰上 Windows 短暂占用时按
     ``_replace_with_retry`` 退避重试。任何一步失败（含中断、重试用完）都先删临时文件再重新抛出，
     目标文件不被碰到；删临时文件本身失败只记日志，抛出的仍是原来的异常。
+
+    ``target`` 是符号链接时跟到真实文件：互斥量按 ``os.path.realpath`` 命名（``config_lock``），读取也跟链接，
+    所以锁、读取和替换必须共用同一个真实目标。若直接替换链接本身，链接会变成普通文件、真实文件不再更新，
+    之后用同一条路径启动的程序按 realpath 得到另一个锁，两个程序就能同时写。因此临时文件建在真实目标
+    所在目录，``os.replace`` 到真实目标，链接保持不变。
     """
+    target = Path(os.path.realpath(target))
     temp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
         with temp_path.open("w", encoding="utf-8") as handle:
@@ -1427,6 +1433,29 @@ def _is_finite_number(value: int | float) -> bool:
         return False
 
 
+# 界面控件（``QSpinBox``）只收 32 位有符号整数：``setValue`` 收到范围外的整数时 PyQt 直接抛
+# ``OverflowError``（发生在 Qt 夹到控件范围之前），建窗或回填就会失败。所以配置里所有整数字段
+# （含整数值的小数）都必须落在这个范围内；业务上的上下限（如曝光范围）不在这里管。
+INT32_MIN = -(2**31)
+INT32_MAX = 2**31 - 1
+
+# 不套 32 位范围的整数字段（点路径）。``save.next_number`` 从不交给控件（只进文件名和预览标签；起始号才进
+# ``QSpinBox``，且先夹到 1–99999）。存图编号扫描认任意位数的开头数字（``save_numbering`` 的 ``[0-9]+_``），
+# 保存文件夹里有别的软件存的、文件名以 14 位时间戳开头的 TIFF 时，“下一个号”会变成时间戳 + 1 并写进本机配置；
+# 若严格读取因此拒绝程序自己写的配置，下次启动就起不来，而这个检查防不了任何溢出。其余检查（整数、不小于 1）照旧。
+_RAW_INT32_EXEMPT_PATHS = frozenset({"save.next_number"})
+
+
+def int32_range_problem(label: str, value: int | float) -> str | None:
+    """``value`` 是有限的整数（或整数值小数）时，查它在不在 32 位有符号整数范围内；在范围内返回 None。"""
+    if INT32_MIN <= value <= INT32_MAX:
+        return None
+    return (
+        f"{label} 必须在 32 位有符号整数范围内（{INT32_MIN} 到 {INT32_MAX}），"
+        f"界面控件只收 32 位整数，{_actual_text(value)}"
+    )
+
+
 def _check_raw_scalar(hint: object, value: object, path: str, problems: list[str], *, or_null: bool) -> None:
     """查一个标量字段（bool/int/float/str）。``or_null`` 只影响提示里的期望写法。"""
     null_text = "或 null" if or_null else ""
@@ -1447,6 +1476,10 @@ def _check_raw_scalar(hint: object, value: object, path: str, problems: list[str
         problems.append(f"{path} 必须是有限数值，{actual}")
     elif hint is int and isinstance(value, float) and not value.is_integer():
         problems.append(f"{path} 必须是整数{null_text}，{actual}")
+    elif hint is int and path not in _RAW_INT32_EXEMPT_PATHS and (
+        problem := int32_range_problem(path, value)
+    ) is not None:
+        problems.append(problem)
 
 
 def _check_raw_value(hint: object, value: object, path: str, problems: list[str], *, or_null: bool = False) -> None:

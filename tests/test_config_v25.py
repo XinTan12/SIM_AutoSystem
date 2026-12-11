@@ -1119,3 +1119,171 @@ def test_save_fails_at_once_on_non_transient_replace_error(tmp_path, monkeypatch
     assert "已重试" not in str(caught.value)
     assert target.read_bytes() == old_bytes
     assert sorted(p.name for p in tmp_path.iterdir()) == ["sim_control_config.json"]
+
+
+# ---------------------------------------------------------------------------
+# 原子写：配置文件是符号链接时，替换的是真实文件、链接不变（锁名、读取、替换共用同一个真实目标）
+# ---------------------------------------------------------------------------
+
+
+def _try_file_symlink(link: Path, real: Path) -> None:
+    """建文件符号链接；本机没有权限（Windows 需要特权，WinError 1314）或不支持时跳过测试。"""
+    try:
+        os.symlink(real, link)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"建不了文件符号链接：{exc}")
+
+
+def test_save_through_a_real_symlink_updates_the_real_file_and_keeps_the_link(tmp_path):
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    real = real_dir / "real.json"
+    _write_old_config(real)
+    link_dir = tmp_path / "link_dir"
+    link_dir.mkdir()
+    link = link_dir / "link.json"
+    _try_file_symlink(link, real)
+
+    save_app_config(AppConfig(save=SaveSettings(next_number=77)), link)
+
+    assert link.is_symlink(), "链接被替换成了普通文件，之后按链接路径启动会拿到另一把锁"
+    assert load_app_config(real).save.next_number == 77
+    assert sorted(p.name for p in real_dir.iterdir()) == ["real.json"]
+    assert sorted(p.name for p in link_dir.iterdir()) == ["link.json"]
+
+
+def test_save_resolves_link_to_real_target_without_symlink_privilege(tmp_path, monkeypatch):
+    # 不依赖建符号链接的特权：让 os.path.realpath 把“链接路径”映射到真实路径，断言临时文件建在真实目录、
+    # 替换的是真实文件，链接路径本身没有被当成替换目标。
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    real = real_dir / "real.json"
+    old_bytes = _write_old_config(real)
+    link = tmp_path / "link_dir" / "link.json"
+    link.parent.mkdir()
+    real_realpath = os.path.realpath
+
+    def fake_realpath(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(link)):
+            return os.fspath(real)
+        return real_realpath(path, *args, **kwargs)
+
+    real_replace = os.replace
+    replace_calls = []
+
+    def recording_replace(source, destination):
+        replace_calls.append((Path(source), Path(destination)))
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(config_store.os.path, "realpath", fake_realpath)
+    monkeypatch.setattr(config_store.os, "replace", recording_replace)
+
+    save_app_config(AppConfig(save=SaveSettings(next_number=88)), link)
+
+    assert real.read_bytes() != old_bytes
+    assert load_app_config(real).save.next_number == 88
+    assert replace_calls
+    assert set(replace_calls) == {(real_dir / _temp_name(real), real)}
+    assert not link.exists(), "链接路径被当成了写入目标"
+    assert sorted(p.name for p in real_dir.iterdir()) == ["real.json"]
+    assert sorted(p.name for p in link.parent.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 整数必须落在 32 位有符号范围内：QSpinBox.setValue 只收这个范围，超出时 PyQt 抛 OverflowError
+# ---------------------------------------------------------------------------
+
+INT32_MAX = 2**31 - 1
+INT32_MIN = -(2**31)
+
+
+@pytest.mark.parametrize(
+    "section, field_name, value",
+    [
+        ("z_scan", "num_steps", 2**40),
+        ("camera", "roi_width", 2**31),
+        ("camera", "roi_height", float(2**40)),  # 整数值小数规范成 int 之后同样要在范围内
+        ("timing", "sample_rate_hz", -(2**31) - 1),
+        ("camera", "roi_x", 10**30),
+    ],
+)
+def test_strict_rejects_integers_outside_32_bit_range(section, field_name, value):
+    raw = valid_raw()
+    raw[section][field_name] = value
+
+    error = strict_error(raw)
+
+    assert error.kind == "bad_fields"
+    text = reasons_text(error)
+    assert f"{section}.{field_name}" in text
+    assert "32 位" in text
+
+
+@pytest.mark.parametrize(
+    "section, field_name, value",
+    [
+        ("z_scan", "num_steps", INT32_MAX),
+        ("camera", "roi_width", INT32_MAX),
+        ("camera", "roi_x", INT32_MIN),
+        ("camera", "roi_height", float(INT32_MAX)),
+    ],
+)
+def test_strict_accepts_integers_at_32_bit_limits(section, field_name, value):
+    raw = valid_raw()
+    raw[section][field_name] = value
+
+    config = parse_v25_payload(raw)
+
+    assert getattr(getattr(config, section), field_name) == int(value)
+    assert type(getattr(getattr(config, section), field_name)) is int
+
+
+def test_strict_does_not_apply_32_bit_range_to_float_fields():
+    raw = valid_raw()
+    raw["z_scan"]["step_um"] = 1e12  # float 字段只查有限，不受 32 位整数范围约束
+
+    parse_v25_payload(raw)
+
+
+def test_strict_rejects_save_start_number_outside_32_bit_range():
+    raw = valid_raw()
+    raw["save"]["start_number"] = 2**40
+
+    error = strict_error(raw)
+
+    assert "save.start_number" in reasons_text(error)
+    assert "32 位" in reasons_text(error)
+
+
+@pytest.mark.parametrize("value", [20261211143001, 2**40, 10**30])
+def test_strict_accepts_save_next_number_beyond_32_bit(value):
+    # “下一个号”不套 32 位范围：存图编号扫描认任意位数的开头数字（``[0-9]+_``），保存文件夹里有别的软件存的、
+    # 文件名以 14 位时间戳开头的 TIFF 时，下一个号就变成时间戳 + 1，窗口随即把它写进本机配置。若下次启动
+    # 严格读取拒绝这份程序自己写的配置，系统就起不来。它从不交给控件（起始号才进 QSpinBox，且先夹到 1–99999），
+    # 所以对它做 32 位检查防不了任何溢出、只会误伤。
+    raw = valid_raw()
+    raw["save"]["next_number"] = value
+
+    config = parse_v25_payload(raw)
+
+    assert config.save.next_number == value
+
+
+def test_strict_still_requires_save_next_number_to_be_a_positive_integer():
+    for value in (0, -5, 1.5, "7", True):
+        raw = valid_raw()
+        raw["save"]["next_number"] = value
+
+        error = strict_error(raw)
+
+        assert "save.next_number" in reasons_text(error)
+
+
+def test_check_raw_app_config_reports_every_out_of_range_integer():
+    raw = valid_raw()
+    raw["z_scan"]["num_steps"] = 2**40
+    raw["camera"]["roi_width"] = 2**31
+
+    problems = check_raw_app_config(raw)
+
+    assert len([p for p in problems if "32 位" in p]) == 2

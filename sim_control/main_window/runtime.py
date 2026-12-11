@@ -357,7 +357,7 @@ class RuntimeMixin:
         if sip.isdeleted(thread):
             retained.remove(entry)
             return
-        if thread.isRunning():
+        if not SimMainWindow._sim_hardware_command_thread_exited(thread):
             QTimer.singleShot(
                 10,
                 lambda thread=thread: SimMainWindow._poll_retained_sim_hardware_command_thread(self, thread),
@@ -368,6 +368,16 @@ class RuntimeMixin:
         SimMainWindow._delete_sim_hardware_command_bridge(entry[2])
 
     @staticmethod
+    def _sim_hardware_command_thread_exited(thread):
+        """原生线程确实没在跑了（从没启动，或已完全退出）：``isRunning()`` 为假，且不阻塞的 ``wait(0)`` 返回真。
+
+        Qt 5.15 在 ``QThread`` 的收尾阶段（``isInFinish``）就让 ``isRunning()`` 返回假，而此时析构线程对象
+        会无期限 ``wait()``；收尾中的线程可能还要拿 GIL，界面线程持着 GIL 同步析构就会互等卡死。
+        ``wait(0)`` 在收尾阶段返回假，所以析构前一律用它确认。
+        """
+        return (not thread.isRunning()) and bool(thread.wait(0))
+
+    @staticmethod
     def _delete_sim_hardware_command_bridge(bridge):
         if isinstance(bridge, QObject) and not sip.isdeleted(bridge):
             bridge.deleteLater()
@@ -375,12 +385,18 @@ class RuntimeMixin:
     def _release_sim_hardware_command_thread(self, thread, worker, bridge, record):
         """命令槽位清空后处理线程对象：正常销毁，或者（线程其实还挂着）移进保留列表。
 
-        前两种没能启动的线程没有运行，同步删除线程对象，并把已移到它名下的 worker 拉回当前线程后删除
+        前两种没能启动的线程没有运行（``isRunning()`` 为假且 ``wait(0)`` 返回真），同步删除线程对象，并把已移到它名下的 worker 拉回当前线程后删除
         （worker 的 ``deleteLater`` 在没有事件循环的线程里不会执行）。第三种线程标为运行，析构它会让 Qt 中止进程
         （“QThread: Destroyed while thread is still running”）：去掉父对象、交给 C++，窗口销毁和进程
         退出时都不析构；它日后真的跑起来，worker 看到作废就不执行操作，线程结束后再销毁。
+        作废后才跑起来的线程退出时，Qt 在收尾阶段就让 ``isRunning()`` 为假、析构却会无期限等它退完：这种
+        （``wait(0)`` 拿不到“已退出”）同样走保留列表，由轮询用 ``wait(0)`` 确认退出后再 ``deleteLater``；
+        已经移到真跑起来的线程里的 worker 不能从界面线程拉回，交给 C++，随线程收尾自行删除。
         """
-        if record is not None and record.is_void and thread.isRunning():
+        if (
+            record is not None and record.is_void and not sip.isdeleted(thread)
+            and not SimMainWindow._sim_hardware_command_thread_exited(thread)
+        ):
             retained = getattr(self, "_sim_hardware_command_retained", None)
             if retained is None:
                 retained = []
@@ -390,6 +406,12 @@ class RuntimeMixin:
             if isinstance(worker, QObject):
                 sip.transferto(worker, None)
             retained.append((thread, worker, bridge, record))
+            if not thread.isRunning():
+                # 收尾阶段：真实的 finished 可能已经投递过，不会再有信号触发轮询，自己排一次。
+                QTimer.singleShot(
+                    10,
+                    lambda thread=thread: SimMainWindow._poll_retained_sim_hardware_command_thread(self, thread),
+                )
             return
         if record is not None and record.is_void:
             # 线程从没运行（或作废后才跑完）。worker 已移到这个线程：线程没有事件循环，worker 的

@@ -1323,3 +1323,98 @@ def test_importing_legacy_settings_loads_neither_pyqt5_nor_system_code():
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "loaded: []" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# 整数必须落在 32 位有符号范围内：界面控件（QSpinBox）只收这个范围，超出时 PyQt 抛 OverflowError
+# ---------------------------------------------------------------------------
+
+_INT32_MAX = 2**31 - 1
+
+
+def test_v25_config_rejects_integer_outside_32_bit_range():
+    raw = v25_raw()
+    raw["z_scan"]["num_steps"] = 2**40
+    error = candidate_error(raw)
+    assert error.kind == "bad_fields"
+    assert "z_scan.num_steps" in reasons_text(error)
+    assert "32 位" in reasons_text(error)
+
+
+def test_v25_config_accepts_integer_at_32_bit_limit():
+    raw = v25_raw()
+    raw["z_scan"]["num_steps"] = _INT32_MAX
+    assert parse_settings_candidate(raw).sim_config.z_scan.num_steps == _INT32_MAX
+
+
+def test_legacy_config_rejects_integer_outside_32_bit_range_after_upgrade():
+    raw = legacy_config_raw(23)
+    raw["camera"]["roi_width"] = 2**31
+    error = candidate_error(raw)
+    assert error.kind == "bad_fields"
+    assert "camera.roi_width" in reasons_text(error)
+    assert "32 位" in reasons_text(error)
+
+
+def test_v25_sim_section_rejects_integer_outside_32_bit_range():
+    params = legacy_params_272017c()
+    section = v25_raw()
+    section["camera"]["roi_width"] = 2**40
+    params["sim_control"] = section
+    error = candidate_error(params)
+    assert error.kind == "bad_fields"
+    assert "camera.roi_width" in reasons_text(error)
+    assert "sim_control" in reasons_text(error)
+
+
+def test_old_sim_section_rejects_integer_outside_32_bit_range_after_upgrade():
+    params = legacy_params_272017c()
+    params["sim_control"]["z_scan"]["num_steps"] = 2**40
+    error = candidate_error(params)
+    assert error.kind == "bad_fields"
+    assert "z_scan.num_steps" in reasons_text(error)
+    assert "sim_control" in reasons_text(error)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["spb_sCMOS_pixelWidth", "spb_sCMOS_pixelHeight", "spb_sCMOS_ROI_X", "spb_sCMOS_ROI_Y"],
+)
+@pytest.mark.parametrize("value", [2**31, -(2**31) - 1, float(2**40)])
+def test_legacy_camera_rejects_integer_outside_32_bit_range(key, value):
+    error = candidate_error({key: value})
+    assert error.kind == "bad_legacy_camera"
+    assert key in reasons_text(error)
+    assert "32 位" in reasons_text(error)
+
+
+def test_legacy_camera_accepts_integer_at_32_bit_limits():
+    candidate = parse_settings_candidate({"spb_sCMOS_pixelWidth": _INT32_MAX, "spb_sCMOS_ROI_X": -(2**31)})
+    assert candidate.legacy_camera.width == _INT32_MAX
+    assert candidate.legacy_camera.roi_x == -(2**31)
+
+
+@pytest.mark.parametrize("value", [2**31, -(2**31) - 1, 2**40])
+def test_legacy_save_start_number_rejects_integer_outside_32_bit_range(value):
+    error = candidate_error({"sim_save_start_number": value})
+    assert error.kind == "bad_legacy_save"
+    assert "sim_save_start_number" in reasons_text(error)
+    assert "32 位" in reasons_text(error)
+
+
+@pytest.mark.parametrize("value", [_INT32_MAX, 2**31, 20261211143001, 2**40])
+def test_legacy_save_next_number_is_not_limited_to_32_bit(value):
+    # 不套 32 位范围：保存文件夹里有 14 位时间戳开头的文件时，下一个号会超过 32 位（见 test_config_v25 里同名原因）。
+    assert parse_settings_candidate({"sim_save_next_number": value}).save.next_number == value
+
+
+def test_legacy_save_next_number_still_must_be_an_integer():
+    for value in ("5", True, 2.5, None):
+        error = candidate_error({"sim_save_next_number": value})
+        assert error.kind == "bad_legacy_save"
+        assert "sim_save_next_number" in reasons_text(error)
+
+
+def test_v25_candidate_accepts_save_next_number_beyond_32_bit():
+    raw = v25_raw(save=SaveSettings(folder="D:/x", next_number=20261211143001))
+    assert parse_settings_candidate(raw).save.next_number == 20261211143001
