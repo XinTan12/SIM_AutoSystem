@@ -8,7 +8,7 @@ from __future__ import annotations
 from PyQt5.QtCore import QObject, QThread, Qt, QTimer
 import PyQt5.QtWidgets as qw
 from threading import Event
-from sim_control.config_store import save_app_config
+
 from sim_control.controller import (
     WHITE_TEST_PATTERN,
     NoMatchingFormalRunningOrder,
@@ -118,6 +118,20 @@ class SlmFindSampleMixin:
         if hasattr(combo, "setItemData"):
             combo.setItemData(combo.count() - 1, "Test Pattern（全白）", Qt.ToolTipRole)
 
+    def _revert_immediate_ro_selection(self):
+        """出光请求被拒绝后把下拉框放回实际状态：已在出光就回到出光的那一项，否则选回「无图案」。"""
+        controller = getattr(self, "sim_acquisition_controller", None)
+        combo = getattr(self.ui, "cmb_SLM_immediateRO", None)
+        engaged = bool(getattr(controller, "is_immediate_live_engaged", False))
+        active_index = getattr(self, "sim_immediate_active_ro_index", None)
+        if combo is not None and engaged and active_index is not None and combo.findData(active_index) >= 0:
+            was_blocked = combo.blockSignals(True)
+            combo.setCurrentIndex(combo.findData(active_index))
+            combo.blockSignals(was_blocked)
+            SimMainWindow._update_immediate_ro_dropdown_tooltip(self)
+            return
+        SimMainWindow._select_immediate_ro_none_without_clearing(self)
+
     def _select_immediate_ro_none_without_clearing(self):
         """只把 immediate-RO 下拉选回「(none)」，保留已扫描出的 RO 条目。"""
         combo = getattr(self.ui, "cmb_SLM_immediateRO", None)
@@ -161,6 +175,9 @@ class SlmFindSampleMixin:
     def refresh_sim_slm_devices(self, show_dialog_on_error=False):
         if not hasattr(self.ui, "cmb_SLM_device"):
             return
+        # 关窗开始后不再刷新 SLM 设备和图案（会派发硬件命令或启动 worker）。
+        if getattr(self, "_sim_stage_position_closing", False):
+            return False
         if SimMainWindow._sim_runtime_busy(self):
             return False
         if getattr(self, "sim_slm_connected", False):
@@ -368,7 +385,7 @@ class SlmFindSampleMixin:
                 self.sim_immediate_ro_items = []
                 self._reset_immediate_ro_dropdown()
                 self.sim_app_config.selected_running_order = ""
-                save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+                SimMainWindow._submit_sim_config_snapshot(self)
                 self.refresh_sim_settings_summary()
                 self.refresh_sim_slm_devices()
 
@@ -445,7 +462,7 @@ class SlmFindSampleMixin:
         def _on_slm_success(result):
             self.sim_slm_connected = True
             SimMainWindow._apply_sim_slm_repertoire_result(self, result)
-            save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+            SimMainWindow._submit_sim_config_snapshot(self)
             messages = [result["formal_ro_warning"]] if result.get("formal_ro_warning") else []
             immediate_warnings = [str(item) for item in result.get("immediate_warnings", []) if item]
             if immediate_warnings:
@@ -464,7 +481,7 @@ class SlmFindSampleMixin:
             self.sim_slm_connected = bool(controller.slm_adapter.is_connected())
             SimMainWindow._clear_sim_slm_repertoire_widgets(self)
             try:
-                save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+                SimMainWindow._submit_sim_config_snapshot(self)
             except Exception as save_error:
                 print(f"SIM SLM failed to save cleared running order after failed connect: {str(save_error)}")
             self.refresh_sim_settings_summary()
@@ -500,6 +517,9 @@ class SlmFindSampleMixin:
     def select_current_sim_running_order(self, save_to_disk=False):
         if not getattr(self, "sim_slm_connected", False):
             return None
+        # 关窗开始后不再选 Running Order（会派发硬件命令）。
+        if getattr(self, "_sim_stage_position_closing", False):
+            return None
         if SimMainWindow._sim_runtime_busy(self) or SimMainWindow._sim_alignment_engaged(self):
             return None
         if not SimMainWindow._sim_runtime_ready(self):
@@ -520,7 +540,7 @@ class SlmFindSampleMixin:
                     result.get("running_order_name", "")
                 )
                 if save_to_disk:
-                    save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+                    SimMainWindow._submit_sim_config_snapshot(self)
                 self.refresh_sim_settings_summary()
                 self._refresh_sim_save_path_preview()
                 self.update_sim_slm_controls()
@@ -545,7 +565,7 @@ class SlmFindSampleMixin:
         )
         self.sim_app_config.selected_running_order = str(result.get("running_order_name", ""))
         if save_to_disk:
-            save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+            SimMainWindow._submit_sim_config_snapshot(self)
         self.refresh_sim_settings_summary()
         self._refresh_sim_save_path_preview()
         self.update_sim_slm_controls()
@@ -637,6 +657,14 @@ class SlmFindSampleMixin:
         if combo is None:
             return
         ro_index = combo.currentData()
+        if ro_index is not None:
+            # 选了一个图案（含全白 Test Pattern）就是开始出光，是新动作；选回「无图案」是关光，属于停止类，不拦。
+            # 关窗开始后拒绝；DAQ 线位还没同步到 controller 时也拒绝（出光按 controller 的线位）。
+            # 拒绝时下拉框回到当前实际状态：已在出光就保持原选择，否则选回「无图案」。
+            closing = getattr(self, "_sim_stage_position_closing", False)
+            if closing or SimMainWindow._reject_when_daq_unsynced(self, manual=True, what="找样品出光已拒绝"):
+                SimMainWindow._revert_immediate_ro_selection(self)
+                return False
         if SimMainWindow._sim_alignment_engaged(self) or not self.sim_camera_connected:
             return SimMainWindow._request_sim_alignment(self, ro_index)
         if ro_index is None:

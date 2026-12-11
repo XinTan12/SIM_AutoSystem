@@ -26,6 +26,7 @@ from sim_control.main_window import SimMainWindow, load_window_style  # noqa: E4
 from sim_control.main_window.helpers import classify_sim_z_scan_acquisition  # noqa: E402
 from sim_control.models import AppConfig, ZScanConfig, Z_SCAN_EXPOSURE_PRESETS_MS  # noqa: E402
 from sim_control.ui_sim_main_panel import Ui_panel_sim  # noqa: E402
+from tests.load_save_support import apply_sim_payload_to_host  # noqa: E402
 from tests.sim_main_window_support import (  # noqa: E402
     combo_text_width,
     load_windows_gui_fonts,
@@ -526,7 +527,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                         self.assertFalse(loaded.z_scan.select_focus_plane)
 
                         payload = {"sim_control": app_config_to_dict(loaded)}
-                        SimMainWindow.apply_loaded_sim_settings_payload(host, payload)
+                        apply_sim_payload_to_host(host, payload)
                         self.assertEqual(host.ui.cmb_main_zscan_direction.currentData(), direction)
                         self.assertEqual(layers.value(), single_side_layers)
                         self.assertFalse(host.ui.chk_main_zscan_return.isChecked())
@@ -580,7 +581,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
                     self.assertEqual(loaded.z_scan.direction, direction)
 
             payload = {"sim_control": app_config_to_dict(loaded)}
-            SimMainWindow.apply_loaded_sim_settings_payload(host, payload)
+            apply_sim_payload_to_host(host, payload)
             self.assertEqual(host.sim_app_config.z_scan.stability, settings)
         finally:
             host.close()
@@ -730,7 +731,7 @@ class MainWindowZScanModuleTests(unittest.TestCase):
             payload = {"sim_control": app_config_to_dict(loaded)}
 
             with patch_window_global("save_app_config"):
-                SimMainWindow.apply_loaded_sim_settings_payload(host, payload)
+                apply_sim_payload_to_host(host, payload)
 
             self.assertEqual(host.ui.spb_main_zscan_num_steps.value(), 3)
             self.assertFalse(host.ui.chk_main_zscan_capture.isChecked())

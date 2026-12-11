@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
-from PyQt5.QtCore import QRegExp
+import os
+import threading
+from dataclasses import dataclass, field
+from PyQt5.QtCore import QRegExp, pyqtSlot
 from PyQt5.QtGui import QRegExpValidator
 import PyQt5.QtWidgets as qw
 import math
@@ -14,8 +17,9 @@ from sim_control.illumination_na import (
     illumination_na_from_radius,
     illumination_na_from_running_order_name,
 )
-from sim_control.models import DEFAULT_SIM_OBJECTIVE_ID, SIM_OBJECTIVES
+from sim_control.models import DEFAULT_SIM_OBJECTIVE_ID, SIM_OBJECTIVES, SaveSettings
 from sim_control.pipeline import _safe_filename_token
+from sim_control.save_numbering import ScanResult, next_number_after_scan, scan_folder_max_number
 from sim_control.main_window.helpers import (
     PROJECT_ROOT,
     SIM_RAW_STACK_DEFAULT_FOLDER,
@@ -27,6 +31,37 @@ from sim_control.main_window.helpers import (
 # 方法体里用 ``SimMainWindow.xxx(self, ...)`` 显式调用同一窗口的方法（搬家前写作
 # ``MainWindow.xxx(self, ...)``）。类在 window.py 里定义好以后回填这个名字。
 SimMainWindow = None
+
+# 保存文件夹核对状态。
+SAVE_CHECK_CHECKING = "checking"
+SAVE_CHECK_OK = "ok"
+SAVE_CHECK_UNREADABLE = "unreadable"
+
+
+def _save_folder_key(folder) -> str:
+    """文件夹在“本次已预留最大号”表里的键：绝对路径并统一大小写（Windows 不分大小写）。"""
+    return os.path.normcase(os.path.abspath(os.fspath(folder)))
+
+
+@dataclass
+class SaveLocationState:
+    """保存位置状态：存图编号按它来预留，不再从控件读。
+
+    - ``folder``：当前保存文件夹（已规范成绝对路径的文字）；只在启动、Load、浏览选定时改变。
+    - ``generation``：编号代次；手动改起始号、启动和 Load 都加一，扫描结果只有代次对得上才改“下一个号”。
+    - ``check`` / ``reason``：核对状态（核对中、已核对、读不了）和读不了的原因。
+    - ``current_request``：当前请求号；0 表示没有，扫描结果的请求号不是它就整个丢弃。
+    - ``reserved_max``：每个文件夹（按 ``_save_folder_key``）本次运行预留过的最大号。SIM9 原图交给写图
+      线程后文件可能还没写出来，扫描看不到，靠它补上。
+    """
+
+    folder: str = ""
+    generation: int = 0
+    check: str = SAVE_CHECK_CHECKING
+    reason: str = ""
+    current_request: int = 0
+    request_counter: int = 0
+    reserved_max: dict[str, int] = field(default_factory=dict)
 
 
 class SavePathMixin:
@@ -300,6 +335,9 @@ class SavePathMixin:
         start_spin = getattr(self.ui, "spb_main_savePath_startNumber", None)
         start_value = self._coerce_sim_save_start_number(start_number if start_number is not None else 1)
         next_value = self._coerce_sim_save_next_number(next_number, default=start_value)
+        state = getattr(self, "_sim_save_state", None)
+        if state is not None:
+            state.folder = self._normal_sim_save_folder(folder)
         if folder_edit is not None:
             folder_edit.blockSignals(True)
             folder_edit.setText(self._normal_sim_save_folder(folder))
@@ -315,18 +353,128 @@ class SavePathMixin:
         self.sim_save_next_number = next_value
         self._refresh_sim_save_path_preview()
 
-    def _apply_loaded_sim_save_path_settings(self, configure_settings):
-        start_value = configure_settings.get("sim_save_start_number", 1)
-        next_value = configure_settings.get("sim_save_next_number", start_value)
-        self._set_sim_save_path_controls(
-            folder=configure_settings.get("sim_save_folder", str(SIM_RAW_STACK_DEFAULT_FOLDER)),
-            suffix=configure_settings.get(
-                "sim_save_suffix",
-                configure_settings.get("sim_save_prefix", SIM_RAW_STACK_DEFAULT_SUFFIX),
-            ),
-            start_number=start_value,
-            next_number=next_value,
+    # ---- 存图设置与保存位置状态 ----
+    def _current_sim_save_settings(self) -> SaveSettings:
+        """配置快照用：当前保存文件夹、后缀、起始号和下一个号（文件夹的写法与旧 ``sim_save_folder`` 相同）。"""
+        state = getattr(self, "_sim_save_state", None)
+        folder_edit = getattr(self.ui, "edit_main_savePath_folder", None)
+        suffix_edit = getattr(self.ui, "edit_main_savePath_prefix", None)
+        start_spin = getattr(self.ui, "spb_main_savePath_startNumber", None)
+        folder = state.folder if state is not None and state.folder else (
+            folder_edit.text().strip() if folder_edit is not None else ""
         )
+        start_number = self._coerce_sim_save_start_number(start_spin.value() if start_spin is not None else 1)
+        return SaveSettings(
+            folder=self._normal_sim_save_folder(folder),
+            suffix=self._sanitize_sim_save_suffix(suffix_edit.text() if suffix_edit is not None else ""),
+            start_number=start_number,
+            next_number=self._coerce_sim_save_next_number(
+                getattr(self, "sim_save_next_number", start_number), default=start_number,
+            ),
+        )
+
+    def _apply_sim_save_settings(self, save: SaveSettings, *, reason: str) -> None:
+        """启动和 Load 用：把存图设置填进控件和保存位置状态，编号代次加一，发起一次文件夹扫描。"""
+        SimMainWindow._set_sim_save_path_controls(
+            self, folder=save.folder, suffix=save.suffix,
+            start_number=save.start_number, next_number=save.next_number,
+        )
+        state = getattr(self, "_sim_save_state", None)
+        if state is None:
+            return
+        state.generation += 1
+        SimMainWindow._start_sim_save_folder_scan(self, reason=reason)
+
+    def _sim_save_location_token(self):
+        """保存位置的凭据 ``(文件夹, 编号代次)``；没有保存位置状态（测试里的假对象）时为 None。"""
+        state = getattr(self, "_sim_save_state", None)
+        return None if state is None else (state.folder, state.generation)
+
+    def _start_sim_save_folder_scan(self, *, reason: str) -> int:
+        """给当前保存文件夹发起一次后台扫描，核对状态置为“核对中”，返回请求号（没有状态时返回 0）。"""
+        return SimMainWindow._begin_sim_save_scan(self, mark_checking=True, reason=reason)
+
+    def _begin_sim_save_scan(self, *, mark_checking: bool, reason: str) -> int:
+        state = getattr(self, "_sim_save_state", None)
+        if state is None:
+            return 0
+        state.request_counter += 1
+        request_id = state.request_counter
+        state.current_request = request_id
+        if mark_checking:
+            state.check = SAVE_CHECK_CHECKING
+            state.reason = ""
+        folder = state.folder
+        generation = state.generation
+        signal = self.signal_sim_save_scan_finished
+
+        def worker() -> None:
+            try:
+                result = scan_folder_max_number(folder)
+            except Exception as exc:  # 扫描函数本不该抛；万一抛了按读不了处理，不能让核对卡在“核对中”。
+                result = ScanResult("unreadable", None, f"扫描保存文件夹 {folder} 时出错：{exc}")
+            try:
+                signal.emit((request_id, folder, generation, result))
+            except RuntimeError:
+                pass  # 窗口已销毁，没有接收者了。
+
+        threading.Thread(target=worker, name=f"sim-save-scan-{request_id}", daemon=True).start()
+        return request_id
+
+    def _cancel_sim_save_folder_scans(self) -> None:
+        """开始关窗时调用：还没回来的扫描结果都作废。"""
+        state = getattr(self, "_sim_save_state", None)
+        if state is not None:
+            state.current_request = 0
+
+    @pyqtSlot(object)
+    def _on_sim_save_scan_finished(self, payload) -> None:
+        """界面线程收扫描结果：请求号不是当前的整个丢弃；对得上就收核对状态，代次也对得上才往后调“下一个号”。"""
+        state = getattr(self, "_sim_save_state", None)
+        if state is None:
+            return
+        request_id, folder, generation, result = payload
+        if request_id != state.current_request:
+            return
+        state.check = SAVE_CHECK_OK if result.status == "ok" else SAVE_CHECK_UNREADABLE
+        state.reason = "" if result.status == "ok" else str(result.reason)
+        if result.status != "ok" or generation != state.generation or folder != state.folder:
+            return
+        current = self._coerce_sim_save_next_number(getattr(self, "sim_save_next_number", 1))
+        new_number = next_number_after_scan(
+            current, result.max_number, state.reserved_max.get(_save_folder_key(folder)),
+        )
+        if new_number > current:
+            self.sim_save_next_number = new_number
+            self._refresh_sim_save_path_preview()
+            try:
+                SimMainWindow._submit_sim_config_snapshot(self)
+            except Exception as exc:
+                print(f"SIM save numbering persistence failed: {exc}")
+
+    def _sim_save_folder_gate(self, *, manual: bool, what: str) -> bool:
+        """会存图的采集入口在动硬件和界面状态之前调用：保存文件夹核对中或读不了时返回 False。
+
+        已按规则提示：打印一行；手动操作另在状态标签上写原因。读不了时顺带重新扫描一次，插回硬盘或
+        改好权限之后再触发就能通过。关窗开始后一律返回 False（不提示）。没有保存位置状态的假对象
+        （测试）直接放行。
+        """
+        state = getattr(self, "_sim_save_state", None)
+        if state is None:
+            return True
+        if getattr(self, "_sim_stage_position_closing", False):
+            return False
+        if state.check == SAVE_CHECK_OK:
+            return True
+        if state.check == SAVE_CHECK_UNREADABLE:
+            message = f"保存文件夹读不了：{state.reason}。请检查后重新选择文件夹或换一个。"
+            SimMainWindow._begin_sim_save_scan(self, mark_checking=False, reason="gate_retry")
+        else:
+            message = "正在核对保存文件夹里的已有编号，请稍后再试。"
+        print(f"{what}：{message}")
+        if manual:
+            SimMainWindow._report_sim_status(self, message)
+        return False
 
     def _refresh_sim_save_path_preview(self, *_args):
         label = getattr(self.ui, "lbl_main_savePath_preview", None)
@@ -366,6 +514,10 @@ class SavePathMixin:
         if getattr(self, "_loading_configure_settings", False):
             return
         self.sim_save_next_number = self._coerce_sim_save_start_number(value)
+        # 手动改起始号是有意的重新编号：编号代次加一，还没回来的扫描不再改号（核对状态照收）。
+        state = getattr(self, "_sim_save_state", None)
+        if state is not None:
+            state.generation += 1
         self._refresh_sim_save_path_preview()
 
     def _browse_main_save_path_folder(self):
@@ -375,10 +527,24 @@ class SavePathMixin:
         path = qw.QFileDialog.getExistingDirectory(self, "Select SIM9 Stack Save Folder", start_dir)
         if path and edit is not None:
             edit.setText(self._normal_sim_save_folder(path))
+            state = getattr(self, "_sim_save_state", None)
+            if state is not None:
+                state.folder = self._normal_sim_save_folder(path)
+                SimMainWindow._start_sim_save_folder_scan(self, reason="browse")
             self._refresh_sim_save_path_preview()
 
-    def _reserve_next_sim_save_spec(self, z_scan_config=None, mask_radius_mm=None, objective_id=None):
-        """Atomically consume one GUI save number for raw or Z-Scan artifacts."""
+    def _reserve_next_sim_save_spec(
+        self, z_scan_config=None, mask_radius_mm=None, objective_id=None, *, expected_location=None,
+    ):
+        """Atomically consume one GUI save number for raw or Z-Scan artifacts.
+
+        文件夹取保存位置状态里记的，不再从控件读。``expected_location`` 是检查通过时拿到的
+        ``_sim_save_location_token``：给了而保存位置（文件夹或编号代次）已经变了，就抛 ``RuntimeError``
+        （调用方按启动失败处理，这时还没启动采集）。预留的号记进“本次已预留的最大号”，并提交配置快照。
+        """
+        state = getattr(self, "_sim_save_state", None)
+        if expected_location is not None and SimMainWindow._sim_save_location_token(self) != expected_location:
+            raise RuntimeError("保存文件夹或编号在检查之后变了，请重新开始采集。")
         folder_edit = getattr(self.ui, "edit_main_savePath_folder", None)
         suffix_edit = getattr(self.ui, "edit_main_savePath_prefix", None)
         number = self._coerce_sim_save_next_number(getattr(self, "sim_save_next_number", 1))
@@ -394,7 +560,10 @@ class SavePathMixin:
         except (AttributeError, TypeError, ValueError, OverflowError):
             z_scan_step_nm = None
         save_spec = {
-            "folder": self._normal_sim_save_folder(folder_edit.text() if folder_edit is not None else ""),
+            "folder": self._normal_sim_save_folder(
+                state.folder if state is not None and state.folder
+                else (folder_edit.text() if folder_edit is not None else "")
+            ),
             "suffix": self._sanitize_sim_save_suffix(suffix_edit.text() if suffix_edit is not None else ""),
             "number": number,
             "objective_id": (
@@ -407,9 +576,12 @@ class SavePathMixin:
             ),
         }
         self.sim_save_next_number = number + 1
+        if state is not None:
+            key = _save_folder_key(save_spec["folder"])
+            state.reserved_max[key] = max(state.reserved_max.get(key, 0), number)
         self._refresh_sim_save_path_preview()
         try:
-            self.save_current_settings_to_default()
+            SimMainWindow._submit_sim_config_snapshot(self)
         except Exception as exc:
             print(f"SIM raw save numbering persistence failed: {exc}")
         return save_spec

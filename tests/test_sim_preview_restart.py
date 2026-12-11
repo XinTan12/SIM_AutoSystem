@@ -394,7 +394,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         )
         window._loading_configure_settings = False
         window._sim_raw_pending_save_specs = {}
-        window.save_current_settings_to_default = mock.Mock()
         window.stop_immediate_live_mode = mock.Mock()
         window._immediate_live_active_or_pending = mock.Mock(return_value=False)
         window.refresh_immediate_ro_dropdown = mock.Mock()
@@ -542,6 +541,10 @@ class SimPreviewRestartTests(unittest.TestCase):
 
     def test_save_path_wired_layout_keeps_long_suffixes_clear_of_browse_and_zscan(self):
         host, window = self._build_save_path_host()
+        # 只改界面上的保存路径控件（不经浏览、Load、扫描调号）不写配置。
+        patcher = mock.patch.object(SimMainWindow, "_submit_sim_config_snapshot")
+        submit = patcher.start()
+        self.addCleanup(patcher.stop)
         try:
             window.setup_sim_save_path_module()
             host.show()
@@ -599,7 +602,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             self.app.processEvents()
             zscan_container = ui.cmb_main_zscan_direction.parentWidget()
             self.assertTrue(ui.grp_zscan.rect().contains(zscan_container.geometry()))
-            window.save_current_settings_to_default.assert_not_called()
+            submit.assert_not_called()
         finally:
             host.close()
 
@@ -651,6 +654,9 @@ class SimPreviewRestartTests(unittest.TestCase):
         window.signal_request_raw_save = SimpleNamespace(
             emit=lambda batch, path: emitted.append((getattr(batch, "task_id", ""), path))
         )
+        submit = mock.patch.object(SimMainWindow, "_submit_sim_config_snapshot")
+        submitted = submit.start()
+        self.addCleanup(submit.stop)
         try:
             window.setup_sim_save_path_module()
             with TemporaryDirectory() as temp_dir:
@@ -697,7 +703,8 @@ class SimPreviewRestartTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(window.sim_save_next_number, 9)
-                self.assertEqual(window.save_current_settings_to_default.call_count, 2)
+                # 每次预留都交一份配置快照给写盘线程（不再同步写盘）。
+                self.assertEqual(submitted.call_count, 2)
 
                 batch = SimpleNamespace(
                     task_id="task-1",
@@ -726,13 +733,11 @@ class SimPreviewRestartTests(unittest.TestCase):
         host_widget, window = self._build_save_path_host()
         try:
             window.setup_sim_save_path_module()
-            window._apply_loaded_sim_save_path_settings(
-                {
-                    "sim_save_folder": "data/custom",
-                    "sim_save_prefix": "SIM.raw",
-                    "sim_save_start_number": 4,
-                    "sim_save_next_number": 9,
-                }
+            from sim_control.models import SaveSettings
+
+            window._apply_sim_save_settings(
+                SaveSettings(folder="data/custom", suffix="SIM.raw", start_number=4, next_number=9),
+                reason="load",
             )
             self.assertTrue(window.ui.edit_main_savePath_folder.text().endswith(str(Path("data/custom"))))
             self.assertEqual(window.ui.edit_main_savePath_prefix.text(), "SIM.raw")
@@ -800,68 +805,33 @@ class SimPreviewRestartTests(unittest.TestCase):
         finally:
             host_widget.close()
 
-    def test_auto_loaded_legacy_configuration_keeps_sim_camera_from_main_config(self):
-        from sim_control.models import AppConfig, CameraConfig
+    # 启动不再读 lastConfiguration.json、也就没有“自动加载旧参数文件”这条路径（第二步 C3）：原来的
+    # “自动加载时保留主配置里的相机 ROI”不再适用。保留“手动加载旧参数文件时 SIM 相机界面值回填”。
+    def test_manual_legacy_camera_values_fill_the_controls_then_sync_into_the_config(self):
+        from sim_control.legacy_settings import LegacyCameraValues
 
-        app_config = AppConfig(
-            camera=CameraConfig(
-                roi_width=1024,
-                roi_height=1024,
-                roi_x=124,
-                roi_y=248,
+        window = SimpleNamespace(
+            ui=SimpleNamespace(
+                spb_sCMOS_exposureTime=mock.Mock(),
+                spb_sCMOS_ROI_X=mock.Mock(),
+                spb_sCMOS_ROI_Y=mock.Mock(),
+            ),
+            sync_sim_camera_config_from_ui=mock.Mock(),
+            sync_sim_camera_controls_from_config=mock.Mock(),
+        )
+
+        with mock.patch.object(SimMainWindow, "refresh_sim_camera_size_choices") as refresh_sizes:
+            SimMainWindow._load_apply_legacy_camera(
+                window, LegacyCameraValues(width=512, height=512, exposure_ms=25, roi_x=64, roi_y=96),
             )
-        )
-        window = SimpleNamespace(
-            sim_app_config=app_config,
-            sync_sim_camera_config_from_ui=mock.Mock(),
-            sync_sim_camera_controls_from_config=mock.Mock(),
-            refresh_sim_settings_summary=mock.Mock(),
-            _refresh_sim_save_path_preview=mock.Mock(),
-        )
 
-        SimMainWindow.apply_loaded_sim_settings_payload(
-            window,
-            {
-                "spb_sCMOS_pixelWidth": 2048,
-                "spb_sCMOS_pixelHeight": 2048,
-                "spb_sCMOS_ROI_X": 0,
-                "spb_sCMOS_ROI_Y": 0,
-            },
-            apply_legacy_sim_camera_settings=False,
-        )
-
-        window.sync_sim_camera_config_from_ui.assert_not_called()
-        self.assertEqual(window.sim_app_config.camera.roi_width, 1024)
-        self.assertEqual(window.sim_app_config.camera.roi_height, 1024)
-        self.assertEqual(window.sim_app_config.camera.roi_x, 124)
-        self.assertEqual(window.sim_app_config.camera.roi_y, 248)
-        window.sync_sim_camera_controls_from_config.assert_called_once_with()
-        window.refresh_sim_settings_summary.assert_called_once_with()
-        window._refresh_sim_save_path_preview.assert_called_once_with()
-
-    def test_manual_legacy_configuration_load_keeps_flat_sim_camera_fallback(self):
-        window = SimpleNamespace(
-            sync_sim_camera_config_from_ui=mock.Mock(),
-            sync_sim_camera_controls_from_config=mock.Mock(),
-            refresh_sim_settings_summary=mock.Mock(),
-            _refresh_sim_save_path_preview=mock.Mock(),
-        )
-
-        SimMainWindow.apply_loaded_sim_settings_payload(
-            window,
-            {
-                "spb_sCMOS_pixelWidth": 512,
-                "spb_sCMOS_pixelHeight": 512,
-                "spb_sCMOS_ROI_X": 64,
-                "spb_sCMOS_ROI_Y": 96,
-            },
-            apply_legacy_sim_camera_settings=True,
-        )
-
+        refresh_sizes.assert_called_once_with(window, selected_size=(512, 512))
+        window.ui.spb_sCMOS_exposureTime.setValue.assert_called_once_with(25)
+        window.ui.spb_sCMOS_ROI_X.setValue.assert_called_once_with(64)
+        window.ui.spb_sCMOS_ROI_Y.setValue.assert_called_once_with(96)
+        # 控件先填好，再同步进配置，最后按配置回显。
         window.sync_sim_camera_config_from_ui.assert_called_once_with(save_to_disk=False)
         window.sync_sim_camera_controls_from_config.assert_called_once_with()
-        window.refresh_sim_settings_summary.assert_called_once_with()
-        window._refresh_sim_save_path_preview.assert_called_once_with()
 
     def test_sync_sim_camera_config_from_ui_commits_pending_spinbox_text(self):
         camera = SimpleNamespace(
@@ -1487,6 +1457,7 @@ class SimPreviewRestartTests(unittest.TestCase):
         app_config = AppConfig()
         app_config.reconstruction.enabled = True
         app_config.z_scan.enabled = True
+        raw_save_spec = {"folder": "F:/data", "suffix": "cell", "number": 5}
 
         window = SimpleNamespace(
             sim_camera_connected=True,
@@ -1512,6 +1483,8 @@ class SimPreviewRestartTests(unittest.TestCase):
             ensure_sim_raw_stack_save_worker=mock.Mock(),
             disconnect_sim_reconstruction_worker_from_controller=mock.Mock(),
             connect_sim_raw_stack_save_worker_to_controller=mock.Mock(),
+            _reserve_next_sim_save_spec=mock.Mock(return_value=raw_save_spec),
+            _assign_sim_raw_save_spec_to_task=mock.Mock(),
             _reserve_sim_raw_save_path_for_task=mock.Mock(),
             _clear_sim_raw_pending_save_path=mock.Mock(),
             update_sim_camera_action_buttons=mock.Mock(),
@@ -1537,13 +1510,11 @@ class SimPreviewRestartTests(unittest.TestCase):
         z_scan_snapshot = start_kwargs["z_scan_config"]
         self.assertEqual(z_scan_snapshot, app_config.z_scan)
         self.assertIsNot(z_scan_snapshot, app_config.z_scan)
-        window._reserve_sim_raw_save_path_for_task.assert_called_once_with(
-            "raw-task-1", z_scan_config=z_scan_snapshot,
-        )
-        self.assertIs(
-            window._reserve_sim_raw_save_path_for_task.call_args.kwargs["z_scan_config"],
-            z_scan_snapshot,
-        )
+        # SIM9 原图的编号在启动采集之前预留，拿到任务号后再绑定（不再在启动之后预留）。
+        window._reserve_next_sim_save_spec.assert_called_once()
+        self.assertIs(window._reserve_next_sim_save_spec.call_args.kwargs["z_scan_config"], z_scan_snapshot)
+        window._assign_sim_raw_save_spec_to_task.assert_called_once_with("raw-task-1", raw_save_spec)
+        window._reserve_sim_raw_save_path_for_task.assert_not_called()
         window._clear_sim_raw_pending_save_path.assert_not_called()
         self.assertTrue(start_kwargs["prepare_running_order"])
         self.assertTrue(start_kwargs["initialize_hardware"])

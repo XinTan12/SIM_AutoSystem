@@ -96,12 +96,11 @@ class Host(QtWidgets.QWidget):
     """用真实标签和计时器执行 SimMainWindow 方法，隔离其它硬件。"""
 
     poll_sim_stage_position = SimMainWindow.poll_sim_stage_position
-    # closeEvent 会调用的系统钩子和参数文件入口：挂上 SimMainWindow 的默认实现（什么都不做）。
+    # closeEvent 会调用的系统钩子：挂上 SimMainWindow 的默认实现（什么都不做）。
     _close_system_begin = SimMainWindow._close_system_begin
     _system_busy_threads = SimMainWindow._system_busy_threads
     _close_system_workers = SimMainWindow._close_system_workers
     _close_system_final = SimMainWindow._close_system_final
-    save_current_settings_to_default = SimMainWindow.save_current_settings_to_default
 
     def start_sim_stage_position_polling(self):
         SimMainWindow.start_sim_stage_position_polling(self)

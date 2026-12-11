@@ -3,11 +3,10 @@
 作用：
     ``tests/test_sim_preview_restart.py`` 在 ``tests/`` 根目录测共用 SIM 主界面 ``SimMainWindow``；
     下面三条要看微流控代码才能测，所以放在这里，测试名和断言与搬家前相同：
-        1. ``control_wangbo/main.py`` 的参数文件 ``lastConfiguration.json`` 默认放在模块所在目录，
-           不随启动时的工作目录变；
-        2. 参数文件方法（``collect_current_settings``、``load_configure_settings``，第一步仍留在
-           微流控 ``MainWindow``）和高速相机参数 ``update_image_processing_para`` 不再含已删除的
-           SIM 相机灰度上限 ``spb_sCMOS_displayGray_max``；
+        1. ``control_wangbo/main.py`` 不再读写参数文件 ``lastConfiguration.json``（第二步起设置存进本机
+           配置的 ``system_settings``），也不再覆盖旧的参数文件方法；
+        2. 系统参数钩子（``_collect_system_settings``、``_apply_system_settings``）和高速相机参数
+           ``update_image_processing_para`` 不含已删除的 SIM 相机灰度上限 ``spb_sCMOS_displayGray_max``；
         3. 微流控旧 sCMOS 线程（``sCMOSCameraThread``）的 ROI 预览按 uint16 全量程压到 8 位。
 
 协作关系：
@@ -23,6 +22,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 import inspect
 import sys
@@ -48,7 +48,7 @@ def load_legacy_main_module():
 
 
 class SimPreviewRestartTests(unittest.TestCase):
-    """微流控主窗口模块里参数文件默认路径的测试（原在根目录同名类中）。"""
+    """微流控主窗口模块不再使用参数文件 lastConfiguration.json 的测试（原在根目录同名类中）。"""
 
     @classmethod
     def setUpClass(cls):
@@ -56,15 +56,30 @@ class SimPreviewRestartTests(unittest.TestCase):
         if cls.app is None:
             cls.app = QtWidgets.QApplication([])
 
-    def test_main_window_uses_module_local_default_configuration_path(self):
+    def test_main_window_no_longer_reads_or_writes_last_configuration(self):
         source = (CONTROL_ROOT / "main.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
 
-        self.assertIn('default_path = Path(__file__).parent / "lastConfiguration.json"', source)
-        self.assertNotIn('default_path = Path(os.getcwd()) / "lastConfiguration.json"', source)
+        # 代码里（字符串常量、MainWindow 的方法定义）不再出现 lastConfiguration 和旧的参数文件方法；
+        # 说明里提到它的注释不算。
+        strings = [
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        ]
+        self.assertEqual([text for text in strings if "lastConfiguration" in text], [])
+        main_window = next(
+            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MainWindow"
+        )
+        defined = {item.name for item in main_window.body if isinstance(item, ast.FunctionDef)}
+        for name in (
+            "_load_startup_settings", "collect_current_settings", "save_current_settings_to_default",
+            "load_configure_settings", "btn_saveConfigureSettings_function", "btn_loadConfigureSettings_function",
+        ):
+            self.assertNotIn(name, defined)
 
 
 class SimPreviewPollingTests(unittest.TestCase):
-    """微流控参数文件方法和旧 sCMOS 线程的显示参数测试（原在根目录同名类中）。"""
+    """微流控系统参数钩子和旧 sCMOS 线程的显示参数测试（原在根目录同名类中）。"""
 
     @classmethod
     def setUpClass(cls):
@@ -76,11 +91,11 @@ class SimPreviewPollingTests(unittest.TestCase):
         legacy_main = load_legacy_main_module()
         self.assertNotIn(
             "spb_sCMOS_displayGray_max",
-            inspect.getsource(legacy_main.MainWindow.collect_current_settings),
+            inspect.getsource(legacy_main.MainWindow._collect_system_settings),
         )
         self.assertNotIn(
             "spb_sCMOS_displayGray_max",
-            inspect.getsource(legacy_main.MainWindow.load_configure_settings),
+            inspect.getsource(legacy_main.MainWindow._apply_system_settings),
         )
         parameter_source = inspect.getsource(legacy_main.MainWindow.update_image_processing_para)
         self.assertNotIn('sCMOS_para["displayGray_max"]', parameter_source)

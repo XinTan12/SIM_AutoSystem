@@ -17,9 +17,9 @@
 维护要点：
     - 构造主窗口时不碰真实硬件、不写受跟踪文件：仿真配置；``load_app_config``/``save_app_config``、
       高速相机 SDK ``mvsdk`` 和串口枚举 ``QSerialPortInfo`` 用 ``patch_main_window_global`` 换成替身；
-      关窗时写 ``lastConfiguration.json`` 的 ``save_current_settings_to_default`` 换成 Mock；弹窗换成 Mock。
-    - ROI 记录目录和 ``lastConfiguration.json`` 都按 ``main.py`` 的 ``__file__`` 定位：测试把它指到临时目录，
-      不在源码目录里建当天的 ROI 记录文件夹，也不读仓库里的参数文件。
+      弹窗换成 Mock。
+    - ROI 记录目录按 ``main.py`` 的 ``__file__`` 定位：测试把它指到临时目录，
+      不在源码目录里建当天的 ROI 记录文件夹。
 """
 
 from __future__ import annotations
@@ -118,7 +118,6 @@ class MainWindowSplitTests(unittest.TestCase):
             stack.enter_context(patch_main_window_global("save_app_config"))
             stack.enter_context(patch_main_window_global("mvsdk", fake_mvsdk))
             stack.enter_context(patch_main_window_global("QSerialPortInfo", _NoSerialPorts))
-            stack.enter_context(mock.patch.object(self.main.MainWindow, "save_current_settings_to_default"))
             control_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
             control_dir = control_dir / "control_wangbo"
             control_dir.mkdir()

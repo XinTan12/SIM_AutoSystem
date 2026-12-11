@@ -8,7 +8,7 @@ from __future__ import annotations
 import copy
 from PyQt5.QtCore import QObject, QThread, Qt, QTimer
 import PyQt5.QtWidgets as qw
-from sim_control.config_store import save_app_config
+
 from sim_control.sim_camera_presets import (
     DEFAULT_SIM_CAMERA_SIZE,
     SIM_CAMERA_SIZE_PRESETS,
@@ -270,17 +270,17 @@ class CameraPreviewMixin:
                 camera.device_index = int(selected_camera.get("index", camera.device_index))
                 camera.device_label = str(selected_camera.get("display", camera.device_label))
         if save_to_disk:
-            save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+            SimMainWindow._submit_sim_config_snapshot(self)
         self.refresh_sim_settings_summary()
 
     def persist_sim_app_config_from_ui(self):
         self.sync_sim_camera_config_from_ui(save_to_disk=False)
-        # B3：Save Config 时把主界面 DAQ/Recon/Z-Scan 模块控件最新状态写回 sim_app_config，
-        # 与相机控件一致（即便改值槽已即时写回，这里再同步一次作保存前防御）。
-        self._persist_main_daq_config_from_ui()
+        # 保存前把 Recon/Z-Scan 模块控件的最新状态写回 sim_app_config（改值槽已即时写回，这里再同步一次作防御）。
+        # DAQ 段不从下拉框回读：DAQ 改值槽已即时写回配置；Load 没应用成功时下拉框里可能残留候选线位，
+        # 回读会把它写进快照（第二步第 6 项：所有快照的 DAQ 段一律取配置）。
         self._persist_main_recon_config_from_ui()
         self._persist_main_zscan_config_from_ui()
-        save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+        SimMainWindow._submit_sim_config_snapshot(self)
 
     def update_sim_camera_action_buttons(self):
         has_devices = bool(self.sim_available_cameras)
@@ -341,6 +341,9 @@ class CameraPreviewMixin:
             update_slm()
 
     def refresh_sim_camera_devices(self, show_dialog_on_error=False):
+        # 关窗开始后不再枚举设备（会启动后台 worker）；先于任何硬件和界面状态的改动。
+        if getattr(self, "_sim_stage_position_closing", False):
+            return False
         if SimMainWindow._manual_capture_owns_hardware(self) or SimMainWindow._block_during_sim_alignment(self):
             return False
         # 真实 DCAM 枚举可能等待 USB/SDK 响应。通过共享 controller 的 adapter
@@ -770,6 +773,12 @@ class CameraPreviewMixin:
         return False
 
     def btn_sCMOS_live_function(self):
+        live_requested = bool(getattr(self, "sim_preview_requested", False))
+        if getattr(self, "_sim_stage_position_closing", False) and not (
+            live_requested or self.sim_preview_active or self.sim_preview_stop_in_progress
+        ):
+            # 关窗开始后不再开始 Live，也不再把已隐藏的 Live 窗口弹出来；停止 Live 照常。
+            return
         if not self.sim_camera_connected:
             if self.ui.btn_sCMOS_live.isEnabled():
                 SimMainWindow._set_sim_live_status(self, "Camera disconnected")
@@ -780,7 +789,6 @@ class CameraPreviewMixin:
                 window.raise_()
                 window.activateWindow()
             return
-        live_requested = bool(getattr(self, "sim_preview_requested", False))
         if live_requested or self.sim_preview_active or self.sim_preview_stop_in_progress:
             SimMainWindow._abort_sim_live_view(self)
         else:
@@ -956,7 +964,7 @@ class CameraPreviewMixin:
             SimMainWindow.sync_sim_camera_roi_position_controls(self)
 
         if save_to_disk:
-            save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+            SimMainWindow._submit_sim_config_snapshot(self)
         refresh_summary = getattr(self, "refresh_sim_settings_summary", None)
         if callable(refresh_summary):
             refresh_summary()
@@ -982,7 +990,8 @@ class CameraPreviewMixin:
             self.refresh_sim_settings_summary()
 
     def apply_connected_sim_camera_config(self, camera_config=None):
-        if (SimMainWindow._manual_capture_owns_hardware(self)
+        if (getattr(self, "_sim_stage_position_closing", False)
+                or SimMainWindow._manual_capture_owns_hardware(self)
                 or not getattr(self, "sim_camera_connected", False)
                 or getattr(self, "_sim_camera_disconnecting", False)):
             return {}
@@ -1009,7 +1018,8 @@ class CameraPreviewMixin:
         return dict(result)
 
     def _start_sim_camera_config_apply(self, camera_config, on_finished=None, on_error=None):
-        if (SimMainWindow._manual_capture_owns_hardware(self)
+        if (getattr(self, "_sim_stage_position_closing", False)
+                or SimMainWindow._manual_capture_owns_hardware(self)
                 or getattr(self, "_sim_camera_disconnecting", False)
                 or getattr(self, "_sim_camera_apply_thread", None) is not None):
             return False
@@ -1170,7 +1180,6 @@ class CameraPreviewMixin:
         device_label = self.sim_app_config.camera.device_label
         camera_config_snap = copy.copy(self.sim_app_config.camera)
         controller = self.sim_acquisition_controller
-        config_path = self.sim_app_config.config_path
 
         def _cam_connect_fn():
             connection_info = controller.connect_camera(
@@ -1212,7 +1221,7 @@ class CameraPreviewMixin:
                 "roi_step_px",
                 "roi_size_presets",
             }.intersection(runtime_payload):
-                save_app_config(self.sim_app_config, config_path)
+                SimMainWindow._submit_sim_config_snapshot(self)
             SimMainWindow.refresh_immediate_ro_dropdown(self)
             SimMainWindow.start_sim_stage_position_polling(self)
 

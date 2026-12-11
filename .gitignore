@@ -43,3 +43,6 @@ systems/microfluidics/control_wangbo/.vscode/
 # FLM 配置在本机首次启动时生成，不入库；启动前检查留下的旧位置备份也不入库。
 systems/flm/config/*.json
 *.pre-split*.bak
+
+# 微流控本机配置不入库（模板 sim_control_config.default.json 和 production 示例照旧受跟踪）。
+systems/microfluidics/config/sim_control_config.json

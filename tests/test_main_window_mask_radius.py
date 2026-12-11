@@ -341,10 +341,24 @@ class MaskRadiusGuiTests(unittest.TestCase):
                     success(operation())
                     return True
 
+                from sim_control.legacy_settings import parse_settings_candidate
+                from sim_control.main_window.settings import _LoadSession
+
+                candidate = parse_settings_candidate({"sim_control": payload})
+                session = _LoadSession(
+                    candidate=candidate, parsed_system=None, has_sim=True,
+                    base_daq=host.sim_app_config.daq, candidate_daq=candidate.sim_config.daq,
+                )
+                host._load_session = session
+                # 收尾（放开控件、最终快照）不是这条测试要看的：只走 SIM 回填、硬件命令和结果处理。
                 with patch_window_global("save_app_config"), \
                      mock.patch.object(SimMainWindow, "_async_sim_hardware_available", return_value=True), \
-                     mock.patch.object(SimMainWindow, "_start_sim_hardware_command", side_effect=run_command):
-                    SimMainWindow.apply_loaded_sim_settings_payload(host, {"sim_control": payload})
+                     mock.patch.object(SimMainWindow, "_start_sim_hardware_command", side_effect=run_command), \
+                     mock.patch.object(SimMainWindow, "_load_lock_controls"), \
+                     mock.patch.object(SimMainWindow, "_load_correct_and_resync"), \
+                     mock.patch.object(SimMainWindow, "_load_try_finish"):
+                    SimMainWindow._load_apply_sim_config(host, candidate.sim_config)
+                    SimMainWindow._load_dispatch_hardware(host, session)
                 self.assertEqual(controller.mask_radius_mm, 1.2)
                 self.assertFalse(hasattr(host.sim_app_config, "mask_radius_mm"))
                 self.assertIn("_1.2_", host.sim_app_config.selected_running_order)

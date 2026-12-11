@@ -63,6 +63,9 @@ class MCUTriggerWorker(QObject):
         self.isReleaseSaveVedio = False
         self._stopping = False
         self._generation = 0
+        # 关窗准入：界面线程经 close_admission() 直接关掉；这把短锁里只查、改这个标志，不碰串口
+        self._admission_lock = Lock()
+        self._accepting_new_rounds = True
 
     @staticmethod
     def _mcu_frame(command, duration_ms):
@@ -104,6 +107,106 @@ class MCUTriggerWorker(QObject):
             port.close()
         return is_open
 
+    def close_admission(self) -> None:
+        """关掉“接受新一轮”：之后 slot_btn_triggerCapture 什么都不发，返回 False。
+
+        关窗第一次进入时由界面线程直接调用（不经信号）。短锁里只改标志，不碰 Qt 对象、不碰串口，
+        单片机线程卡在串口写入时界面线程也不用等它。
+        """
+        with self._admission_lock:
+            self._accepting_new_rounds = False
+
+    @staticmethod
+    def _serial_error_text(error, detail=""):
+        """串口错误码写成“名字(数值)”，有错误说明时附在后面，日志用。"""
+        code = int(error)
+        meta = QSerialPort.staticMetaObject
+        name = meta.enumerator(meta.indexOfEnumerator("SerialPortError")).valueToKey(code)
+        text = f"{name or '未知错误'}({code})"
+        if detail:
+            text += f"：{detail}"
+        return text
+
+    # 停止或手动断开前发的 OFF：从 write() 开始算，最多等这么久让它（连同前面还没发完的帧）写完
+    _OFF_DRAIN_TIMEOUT_MS = 200
+
+    def _send_off_before_close(self, action):
+        """停止或手动断开前，在单片机线程里直接写一条 OFF（FF FF），等主机把它写完。
+
+        调用方先递增代次（作废还没到点的定时步骤），之后才置 _stopping、关串口、发信号。不走
+        _write_mcu_frame（见到 _stopping 直接返回），也不调用 clear()：Windows 上 clear() 会清掉发送
+        缓冲、截断还没发完的前一帧，残帧和 OFF 会拼成错帧；不清缓冲，OFF 按串口顺序排在它后面。
+        串口没打开时一个字节都不写。失败（抛异常、write() 返回 -1 或短写、串口报错、等待超时）只记
+        日志、写明是哪一种，调用方照常关串口、发信号。
+        """
+        try:
+            with self.lock:
+                port = self.MCUSerialPort
+                try:
+                    is_open = port is not None and bool(port.isOpen())
+                except AttributeError:
+                    is_open = True
+                if not is_open:
+                    print(f"单片机{action}：串口没有打开，不发送 OFF")
+                    return
+                # error() 留着最近一次错误，之后写成功也不清；不复位的话旧错误会让 OFF 被判为失败。
+                # clearError() 只清错误状态，不动发送缓冲。
+                old_error = port.error()
+                if old_error != QSerialPort.NoError:
+                    print(f"单片机{action}：发送 OFF 前串口留有旧错误 "
+                          f"{self._serial_error_text(old_error, port.errorString())}，已 clearError() 复位")
+                    port.clearError()
+                new_errors = []
+
+                def record_new_error(error):
+                    # 只记第一个新错误。Windows 上等待到期会把错误状态改写成 TimeoutError，这一种不算，
+                    # 是否超时看截止时还剩几个字节；只看最后的 error() 会丢掉先前的设备错误。
+                    if new_errors or error in (QSerialPort.NoError, QSerialPort.TimeoutError):
+                        return
+                    try:
+                        detail = port.errorString()
+                    except Exception:
+                        detail = ""
+                    new_errors.append(self._serial_error_text(error, detail))
+
+                # 串口在单片机线程里，直接连接：错误一发生就在这里记下
+                port.errorOccurred.connect(record_new_error, type=Qt.DirectConnection)
+                try:
+                    # perf_counter：Windows 上 monotonic 只有约 15.6 ms 的分辨率，截止时间会差出一截
+                    deadline = time.perf_counter() + self._OFF_DRAIN_TIMEOUT_MS / 1000.0
+                    written = port.write(bytes([MCU_CMD_OFF, MCU_TIME_CONTINUOUS]))
+                    if written != 2:
+                        if written < 0:
+                            kind = "write() 返回 -1，串口没有接受这一帧"
+                        else:
+                            kind = f"短写：write() 只接受了 {written}/2 个字节"
+                        if new_errors:
+                            kind += f"；串口报错：{new_errors[0]}"
+                        print(f"单片机{action}：OFF 发送失败（{kind}），照常关串口")
+                        return
+                    # flush() 只是不阻塞地开始写出；要等到发送队列排空，前面没发完的帧也算在这 200 ms 里
+                    port.flush()
+                    while not new_errors and port.bytesToWrite() > 0:
+                        remaining_ms = int((deadline - time.perf_counter()) * 1000)
+                        if remaining_ms <= 0:
+                            break
+                        port.waitForBytesWritten(remaining_ms)
+                    pending = port.bytesToWrite()
+                    if new_errors:
+                        kind = f"串口报错：{new_errors[0]}"
+                        if pending > 0:
+                            kind += f"；还有 {pending} 个字节没发出，关串口可能截断它们"
+                        print(f"单片机{action}：OFF 发送失败（{kind}），照常关串口")
+                    elif pending > 0:
+                        print(f"单片机{action}：OFF 发送失败（等待写完超时：{self._OFF_DRAIN_TIMEOUT_MS} ms 内"
+                              f"还有 {pending} 个字节没发出），照常关串口，关串口可能截断这些字节")
+                    else:
+                        print(f"单片机{action}：OFF（FF FF）已写完，主机发送队列已排空")
+                finally:
+                    port.errorOccurred.disconnect(record_new_error)
+        except Exception as e:
+            print(f"单片机{action}：OFF 发送失败（抛出异常：{type(e).__name__}: {e}），照常关串口")
+
     #连接单片机串口
     def slot_btn_portConnect(self,parameter):
         if self._stopping:
@@ -128,6 +231,8 @@ class MCUTriggerWorker(QObject):
         else:
             print("单片机串口关闭")
             self._generation += 1
+            # 先作废还没到点的定时步骤，再发 OFF，然后照原来的顺序关闭
+            self._send_off_before_close("手动断开")
             self.MCUPort_state = 0
             self._close_serial_port()
             self.signal_btn_portConnect_MCU_state.emit(2)
@@ -135,8 +240,10 @@ class MCUTriggerWorker(QObject):
     @pyqtSlot()
     def slot_shutdown(self):
         """在 MCU worker 线程内关闭串口并终止所有迟到定时器。"""
-        self._stopping = True
         self._generation += 1
+        # 先作废还没到点的定时步骤，再发 OFF（必须在置 _stopping 之前），然后照原来的顺序关闭
+        self._send_off_before_close("停止")
+        self._stopping = True
         was_open = self.MCUPort_state == 1
         self.MCUPort_state = 0
         self._close_serial_port()
@@ -168,7 +275,9 @@ class MCUTriggerWorker(QObject):
     @pyqtSlot(int,int)
     def slot_finish_ROI_processing(self,imageProcessing_way,finish_state):
         if imageProcessing_way == 0: # 得到Capture ROI的结果
-            self.slot_btn_triggerCapture()
+            if not self.slot_btn_triggerCapture():
+                # 关窗已开始、这一轮没有接单：不启动 trapped ROI 识别
+                return
             # 立即启动trapped ROI检测，在spb_trapFrames设定的帧数内识别细胞
             self.signal_setImageProcessingWay_MCUThread.emit(1)
         elif imageProcessing_way == 1:# 得到trapped ROI的结果
@@ -248,6 +357,12 @@ class MCUTriggerWorker(QObject):
  
     @pyqtSlot()
     def slot_btn_triggerCapture(self):
+        # 关窗准入：短锁里只查标志，接受就放开短锁、照原来的代码执行；不接受就什么都不发
+        with self._admission_lock:
+            accepted = self._accepting_new_rounds
+        if not accepted:
+            print("关窗已开始，不再接受新一轮 Capture：不发背景更新、不写串口、不发录像触发")
+            return False
         try:
             self.signal_sCMOS_BgUpdata_captureTrigger.emit()
             print("发送了sCMOSbgtrigger")
@@ -267,6 +382,7 @@ class MCUTriggerWorker(QObject):
 
         # 🚀 使用高精度非阻塞定时器
         self._schedule(delay_ms, finish_capture)
+        return True
 
     @pyqtSlot()
     def triggerRelease_autoVersion(self): 

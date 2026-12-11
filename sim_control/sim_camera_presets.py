@@ -6,10 +6,14 @@
     真实硬件适配器（``adapters.py``）和测试同时复用。
     把规则集中化是为了避免 GUI 显示出的 ROI 与 adapter 真正发给相机的 ROI
     走不同的对齐/校验路径。
+    文件末尾是 SIM 主界面曝光的换算（界面毫秒 ↔ 配置微秒、旧参数文件里的曝光值），从
+    ``main_window/helpers.py`` 搬来、函数体未改，``helpers`` 再导出同名对象；放在这里是为了让不依赖 Qt 的
+    旧格式识别（``legacy_settings.py``）也能用。
 
 协作关系：
     上游：``sim_control/gui.py``（界面下拉框）、``sim_control/adapters.py``
           （``FusionBtCameraAdapter`` 写 DCAM ROI 前用本文件做对齐）、
+          ``sim_control/legacy_settings.py`` 和 ``sim_control/main_window/``（经 ``helpers``）用曝光换算、
           ``tests/test_sim_camera_presets.py``、``tests/test_sim_camera_adapter.py``。
     下游：纯函数实现，仅依赖标准库 ``collections.abc.Sequence`` 与 ``typing.Final``。
 
@@ -293,3 +297,34 @@ def fit_image_size_to_bounds(
     scaled_width = min(bounds_width, max(1, int(round(image_width * scale))))
     scaled_height = min(bounds_height, max(1, int(round(image_height * scale))))
     return scaled_width, scaled_height
+
+
+# ============================================================================
+# SIM 曝光换算：从 ``main_window/helpers.py`` 原样搬来（helpers 再导出同名对象）。
+# ============================================================================
+
+# SIM 集成区使用毫秒级 UI 控件，进入 sim_control 前统一转换为微秒级配置。
+SIM_EXPOSURE_MIN_MS = 1
+SIM_EXPOSURE_MAX_MS = 10_000
+SIM_EXPOSURE_DEFAULT_MS = 10
+
+
+def sim_exposure_us_to_ms(exposure_us):
+    """把 SIM 配置中的微秒曝光换算成旧主界面 spinbox 使用的毫秒整数。"""
+    value_ms = int(round(float(exposure_us) / 1000.0))
+    return max(SIM_EXPOSURE_MIN_MS, min(SIM_EXPOSURE_MAX_MS, value_ms))
+
+
+def sim_exposure_ms_to_us(exposure_ms):
+    """把主界面毫秒输入转换回 SIM 配置持久化使用的微秒值。"""
+    value_ms = int(round(float(exposure_ms)))
+    value_ms = max(SIM_EXPOSURE_MIN_MS, min(SIM_EXPOSURE_MAX_MS, value_ms))
+    return value_ms * 1000
+
+
+def normalize_legacy_sim_exposure_setting(exposure_value):
+    """兼容旧配置里可能混用毫秒和微秒的曝光字段，并统一输出毫秒值。"""
+    value = int(round(float(exposure_value)))
+    if value > SIM_EXPOSURE_MAX_MS:
+        return sim_exposure_us_to_ms(value)
+    return max(SIM_EXPOSURE_MIN_MS, min(SIM_EXPOSURE_MAX_MS, value))

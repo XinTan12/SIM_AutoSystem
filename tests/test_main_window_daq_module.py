@@ -26,6 +26,7 @@ from sim_control.config_store import app_config_to_dict  # noqa: E402
 from sim_control.main_window import SimMainWindow, load_window_style  # noqa: E402
 from sim_control.models import AppConfig  # noqa: E402
 from sim_control.ui_sim_main_panel import Ui_panel_sim  # noqa: E402
+from tests.load_save_support import apply_sim_payload_to_host  # noqa: E402
 from tests.sim_main_window_support import (  # noqa: E402
     combo_text_width as _combo_text_width,
     load_windows_gui_fonts,
@@ -420,8 +421,8 @@ class MainWindowDaqModuleTests(unittest.TestCase):
         finally:
             host.close()
 
-    # ---- B3：Load Config 回填 DAQ/Recon 并同步 controller/worker ----
-    def test_load_payload_refills_daq_and_syncs_controller(self):
+    # ---- B3：Load Config 回填 DAQ/Recon（controller 同步和硬件交接见 test_main_window_daq_sync.py） ----
+    def test_load_payload_refills_daq_controls_and_syncs_recon_worker(self):
         from sim_control.models import AppConfig as _AC, DaqLineConfig as _DLC
 
         host = _DaqHost()
@@ -429,7 +430,7 @@ class MainWindowDaqModuleTests(unittest.TestCase):
         host.sync_sim_camera_controls_from_config = mock.Mock(name="sync_cam_controls")
         host.ensure_sim_reconstruction_worker = mock.Mock(name="ensure_recon_worker")
         host.refresh_sim_settings_summary = mock.Mock(name="refresh_summary")
-        # apply_loaded_sim_settings_payload 还会回填 recon/zscan 控件——绑定其委托（不需提前 setup）。
+        # _load_apply_sim_config 还会回填 recon/zscan 控件——绑定其委托（不需提前 setup）。
         host._init_recon_module_from_config = lambda: SimMainWindow._init_recon_module_from_config(host)
         host._init_zscan_module_from_config = lambda: SimMainWindow._init_zscan_module_from_config(host)
         try:
@@ -449,11 +450,13 @@ class MainWindowDaqModuleTests(unittest.TestCase):
             )
             payload = {"sim_control": app_config_to_dict(loaded)}
             with patch_window_global("save_app_config"):
-                SimMainWindow.apply_loaded_sim_settings_payload(host, payload)
-            # DAQ 控件回填到加载值。
+                apply_sim_payload_to_host(host, payload)
+            # DAQ 控件回填到加载值，配置里的 DAQ 段也换成了加载值；Load 回填 SIM 部分时不直接碰 controller
+            # （硬件命令由 Load 的硬件交接发，见 test_main_window_daq_sync.py）。
             self.assertEqual(host.ui.cmb_main_daq_slm_enable.currentText(), "Dev1/port0/line3")
-            # controller DAQ 同步 + 常驻 recon worker 同步（B6 经 ensure_worker）。
-            host.sim_acquisition_controller.apply_daq_config.assert_called_with(host.sim_app_config.daq)
+            self.assertEqual(host.sim_app_config.daq.slm_enable_line, "Dev1/port0/line3")
+            host.sim_acquisition_controller.apply_daq_config.assert_not_called()
+            # 常驻 recon worker 同步（B6 经 ensure_worker）。
             host.ensure_sim_reconstruction_worker.assert_called()
         finally:
             host.close()

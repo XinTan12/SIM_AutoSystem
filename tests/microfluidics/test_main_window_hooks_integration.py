@@ -5,8 +5,9 @@
 ``_system_heartbeat_queues`` 等），微流控 ``MainWindow`` 覆盖这些钩子。这里构造真实的微流控
 主窗口，走真实的信号、后台线程和 ``closeEvent``，检查两边合起来的效果：
 
-1. 参数文件：微流控和 SIM 参数写进临时目录里的 ``lastConfiguration.json`` 和另存文件，
-   改值后 Load 恢复界面；关窗写的 ``lastConfiguration.json`` 由下一个窗口启动时读回。
+1. 系统参数：微流控 51 项参数经 ``_collect_system_settings`` → ``_validate_system_settings`` →
+   ``_apply_system_settings`` 往返，改值后应用恢复界面；窗口不再读写 ``lastConfiguration.json``
+   （启动读本机配置、Save/Load 按钮在共用主界面里，不在这里测）。
 2. 单片机 Function 触发：槽 ``slot_sCMOS_Updata_functionTrigger`` 和单片机 worker 线程发出的
    信号都在 GUI 线程请求一次 SIM 正式采集。
 3. 设备刷新：高速相机/串口枚举在后台 ``_ConnectWorker`` 里跑，完成后填下拉框、清线程引用；
@@ -21,8 +22,8 @@
 
 硬件：单片机线程、高速相机、``mvsdk`` 和串口枚举换成本文件里的替身；SIM 用仿真后端，
 五个真实 adapter（相机、SLM、DAQ、LED、Z 台）一构造就报错，收尾时检查没有构造过。
-文件：窗口写的 ``lastConfiguration.json``、ROI CSV、Z 测试报告都在 ``tmp_path`` 下；
-收尾时确认仓库里的 ``lastConfiguration.json`` 没被改动。
+文件：ROI CSV、Z 测试报告都在 ``tmp_path`` 下；收尾时确认窗口没有在 ``main.py`` 所在目录
+（测试里指到临时目录）写出 ``lastConfiguration.json``。
 
 构造方式说明：5c 用 controller 的 stop_event 登记表（``_active_stop_events``）模拟一次进行中的
 采集，完成由采集 worker 的取消信号送出；5e 把窗口的后端换成非仿真，走生产代码里的后台硬件
@@ -36,7 +37,6 @@ import copy
 import csv
 import dataclasses
 import importlib
-import json
 import os
 import sys
 import threading
@@ -67,7 +67,6 @@ from sim_control.stage_adapter import Ti2ZStageAdapter  # noqa: E402
 from sim_control.z_stability_test_io import ZStabilityTestWriter  # noqa: E402
 from tests.sim_main_window_support import wait_for_qt_condition  # noqa: E402
 
-from . import CONTROL_ROOT  # noqa: E402
 from .main_window_support import patch_main_window_global  # noqa: E402
 
 
@@ -81,7 +80,6 @@ STARTUP_THREAD_ATTRS = (
 REAL_ADAPTER_CLASSES = (
     FusionBtCameraAdapter, KopinSlmAdapter, KoradLedPowerAdapter, NIDaqAdapter, Ti2ZStageAdapter,
 )
-REPO_LAST_CONFIGURATION = CONTROL_ROOT / "lastConfiguration.json"
 # 心跳日志的队列计数：前 4 个来自 SimMainWindow，后 4 个来自微流控钩子 _system_heartbeat_queues。
 HEARTBEAT_QUEUE_KEYS = {
     "daq_test", "sim_device_refresh", "sim_hardware_command", "daq_refresh",
@@ -206,6 +204,15 @@ class FakeMcuWorker(QObject):
         # False 时 slot_shutdown 只记下请求，由测试调 finish_shutdown 模拟串口晚一些才关好。
         self.finish_shutdown_automatically = True
         self.shutdown_requested = threading.Event()
+        # 关窗“接受新一轮”开关（真实 worker 的 close_admission）和收到的操作指令，供关窗钩子测试用。
+        self.admission_closed = False
+        self.close_admission_calls = 0
+        self.commands = []
+        self.finish_calls = []
+
+    def close_admission(self):
+        self.close_admission_calls += 1
+        self.admission_closed = True
 
     @pyqtSlot(object)
     def slot_btn_portConnect(self, parameter):
@@ -214,15 +221,15 @@ class FakeMcuWorker(QObject):
 
     @pyqtSlot()
     def slot_btn_triggerCapture(self):
-        pass
+        self.commands.append("capture")
 
     @pyqtSlot()
     def slot_btn_triggerRelease(self):
-        pass
+        self.commands.append("release")
 
     @pyqtSlot()
     def slot_btn_triggerReleaseSort(self):
-        pass
+        self.commands.append("release_sort")
 
     @pyqtSlot(dict)
     def slot_MCU_updata_receive_parameter(self, parameter):
@@ -230,23 +237,28 @@ class FakeMcuWorker(QObject):
 
     @pyqtSlot()
     def slot_btn_rinseChannelCapture(self):
-        pass
+        self.commands.append("rinse_capture")
 
     @pyqtSlot()
     def slot_btn_rinseChannelSort(self):
-        pass
+        self.commands.append("rinse_sort")
 
     @pyqtSlot()
     def slot_btn_rinseChannelRelease(self):
-        pass
+        self.commands.append("rinse_release")
 
     @pyqtSlot()
     def slot_btn_rinseChannel_OFF(self):
-        pass
+        self.commands.append("rinse_off")
 
     @pyqtSlot(int, int)
     def slot_finish_ROI_processing(self, processing_way, state):
-        pass
+        self.finish_calls.append((processing_way, state))
+
+    @pyqtSlot(int)
+    def emit_mode_switch(self, mode):
+        """在 worker 线程里发“切换 ROI 识别模式”，和真实单片机线程定时回调发 0 一样。"""
+        self.signal_setImageProcessingWay_MCUThread.emit(mode)
 
     @pyqtSlot()
     def slot_shutdown(self):
@@ -310,6 +322,8 @@ class FakeImageProcessor(QObject):
         super().__init__(parent)
         self.dropped_frame_count = 3
         self.parameters = []
+        self.ways = []
+        self.singleRun = False
 
     @pyqtSlot(dict)
     def slot_image_processing_parameters(self, parameters):
@@ -317,7 +331,7 @@ class FakeImageProcessor(QObject):
 
     @pyqtSlot(int)
     def slot_set_image_processing_way(self, processing_way):
-        pass
+        self.ways.append(processing_way)
 
     @pyqtSlot()
     def slot_forDelaySort(self):
@@ -399,6 +413,8 @@ class Harness:
         self.control_dir = tmp_path / "control_wangbo"
         self.control_dir.mkdir()
         self.last_configuration = self.control_dir / "lastConfiguration.json"
+        # 测试自己放进去的 lastConfiguration.json 的内容（没放就是 None）：收尾时它必须原样不变。
+        self.last_configuration_seed = None
         self.base_config = AppConfig(
             backend=BackendConfig(simulation_mode=True),
             config_path=str(tmp_path / "sim_control_config.json"),
@@ -418,7 +434,6 @@ class Harness:
         self.forbidden_adapters = []
         self.windows = []
         self.probes = []
-        self._repo_last_configuration = _file_bytes(REPO_LAST_CONFIGURATION)
         self.stack = contextlib.ExitStack()
         try:
             self._install_patches()
@@ -433,7 +448,8 @@ class Harness:
         stack.enter_context(mock.patch.object(
             config_store, "_default_config_path_override", Path(self.base_config.config_path),
         ))
-        # lastConfiguration.json 和 ROI 记录目录都按 main.py 的 __file__ 定位：指到临时目录。
+        # ROI 记录目录按 main.py 的 __file__ 定位：指到临时目录（窗口不再读写 lastConfiguration.json，
+        # 测试里放在这个目录下的同名文件用来确认这一点）。
         stack.enter_context(mock.patch.object(self.main, "__file__", str(self.control_dir / "main.py")))
         stack.enter_context(patch_main_window_global(
             "load_app_config", side_effect=lambda *args, **kwargs: copy.deepcopy(self.base_config),
@@ -571,8 +587,8 @@ class Harness:
         for gate in self.gates:
             if gate.gui_thread_entries:
                 problems.append(f"GUI 线程走进了闸「{gate.name}」{gate.gui_thread_entries} 次")
-        if _file_bytes(REPO_LAST_CONFIGURATION) != self._repo_last_configuration:
-            problems.append(f"仓库里的 {REPO_LAST_CONFIGURATION} 被改动了")
+        if _file_bytes(self.last_configuration) != self.last_configuration_seed:
+            problems.append(f"窗口读写了 {self.last_configuration}（内容变了）")
         assert not problems, "\n".join(problems)
 
 
@@ -600,7 +616,7 @@ def harness(app, legacy_main, tmp_path):
         environment.teardown()
 
 
-# ---- 1. 参数文件 ----
+# ---- 1. 系统参数 ----
 
 def set_parameter_values(window, values):
     ui = window.ui
@@ -608,125 +624,72 @@ def set_parameter_values(window, values):
     ui.spb_threshold_Bi.setValue(values["spb_threshold_Bi"])
     ui.spb_cellFlowThroughROI_X.setValue(values["spb_releaseROI_X"])
     ui.spb_minArea.setValue(values["spb_minArea"])
-    ui.spb_sCMOS_exposureTime.setValue(values["spb_sCMOS_exposureTime"])
-    ui.edit_main_savePath_folder.setText(values["sim_save_folder"])
-    ui.edit_main_savePath_prefix.setText(values["sim_save_suffix"])
-    ui.spb_main_savePath_startNumber.setValue(values["sim_save_start_number"])
 
 
 def read_parameter_values(window):
-    """按参数文件的键名读回界面值（``spb_releaseROI_X`` 对应控件 ``spb_cellFlowThroughROI_X``）。"""
+    """按参数表的键名读回界面值（``spb_releaseROI_X`` 对应控件 ``spb_cellFlowThroughROI_X``）。"""
     ui = window.ui
     return {
         "spb_triggerCapture_time": ui.spb_triggerCapture_time.value(),
         "spb_threshold_Bi": ui.spb_threshold_Bi.value(),
         "spb_releaseROI_X": ui.spb_cellFlowThroughROI_X.value(),
         "spb_minArea": ui.spb_minArea.value(),
-        "spb_sCMOS_exposureTime": ui.spb_sCMOS_exposureTime.value(),
-        "sim_save_folder": ui.edit_main_savePath_folder.text(),
-        "sim_save_suffix": ui.edit_main_savePath_prefix.text(),
-        "sim_save_start_number": ui.spb_main_savePath_startNumber.value(),
     }
 
 
-def assert_saved_parameters(saved, values):
-    for key, value in values.items():
-        assert saved[key] == value, key
-    assert saved["sim_save_next_number"] == values["sim_save_start_number"]
-    assert saved["sim_control"]["camera"]["exposure_us"] == values["spb_sCMOS_exposureTime"] * 1000
+def test_system_settings_round_trip_restores_microfluidics_values_without_touching_files(harness):
+    """场景 1：微流控参数经系统参数钩子往返：收集 → 检查 → 改值 → 应用后，界面回到收集时的值。
 
-
-def test_save_and_load_configuration_round_trip_restores_microfluidics_and_sim_values(harness):
-    """场景 1：微流控和 SIM 参数存进临时目录的 lastConfiguration.json，改值后 Load 恢复界面。
-
-    另存按钮把同样的值写到选定文件；Load 按钮读临时目录里的 lastConfiguration.json 后，
-    微流控控件、SIM 曝光（界面和 ``sim_app_config``）、保存路径和下一个编号都回到保存时的值。
+    窗口不读写 ``lastConfiguration.json``：构造前放进去的同名文件（内容不是合法 JSON）原样不变，
+    没有弹错误框；``system_settings`` 之外的 SIM 值（曝光、保存路径）不受应用影响。
     """
+    harness.last_configuration_seed = b"{ this is not json"
+    harness.last_configuration.write_bytes(harness.last_configuration_seed)
     window = harness.build_window()
+    harness.dialogs["critical"].assert_not_called()
     saved_values = {
         "spb_triggerCapture_time": 12.0,
         "spb_threshold_Bi": 321,
         "spb_releaseROI_X": 40,
         "spb_minArea": 77,
-        "spb_sCMOS_exposureTime": 23,
-        "sim_save_folder": str(harness.tmp_path / "sim_raw"),
-        "sim_save_suffix": "beadsA",
-        "sim_save_start_number": 7,
     }
     set_parameter_values(window, saved_values)
     assert read_parameter_values(window) == saved_values
-    assert window.sim_app_config.camera.exposure_us == 23000
-    assert window.sim_save_next_number == 7
-
-    assert not harness.last_configuration.exists()
-    window.save_current_settings_to_default()
-    assert_saved_parameters(json.loads(harness.last_configuration.read_text(encoding="utf-8")), saved_values)
-
-    save_as = harness.tmp_path / "saved_settings.json"
-    information = harness.dialogs["information"]
-    with mock.patch.object(
-        QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(save_as), "JSON Files (*.json)"),
-    ):
-        window.ui.btn_saveConfigureSettingsMain.click()
-    information.assert_called_once_with(window, "成功", "参数保存成功！")
-    assert_saved_parameters(json.loads(save_as.read_text(encoding="utf-8")), saved_values)
+    collected = window._collect_system_settings()
+    for key, value in saved_values.items():
+        assert collected[key] == value, key
+    parsed, errors = window._validate_system_settings(collected)
+    assert errors == []
 
     changed_values = {
         "spb_triggerCapture_time": 37.0,
         "spb_threshold_Bi": 654,
         "spb_releaseROI_X": 80,
         "spb_minArea": 133,
-        "spb_sCMOS_exposureTime": 47,
-        "sim_save_folder": str(harness.tmp_path / "other_raw"),
-        "sim_save_suffix": "cellsB",
-        "sim_save_start_number": 15,
     }
     set_parameter_values(window, changed_values)
     assert read_parameter_values(window) == changed_values
-    assert window.sim_app_config.camera.exposure_us == 47000
-    assert window.sim_save_next_number == 15
+    exposure_us = window.sim_app_config.camera.exposure_us
+    save_folder = window.ui.edit_main_savePath_folder.text()
 
-    information.reset_mock()
-    with mock.patch.object(
-        QtWidgets.QFileDialog, "getOpenFileName",
-        return_value=(str(harness.last_configuration), "JSON Files (*.json)"),
-    ):
-        window.ui.btn_loadConfigureSettingsMain.click()
-    information.assert_called_once_with(window, "Succeed", "Loaded Successfully!")
+    window._apply_system_settings(parsed)
+    assert read_parameter_values(window) == saved_values
+    assert window._collect_system_settings() == collected
+    assert window.sim_app_config.camera.exposure_us == exposure_us
+    assert window.ui.edit_main_savePath_folder.text() == save_folder
     harness.dialogs["critical"].assert_not_called()
     harness.dialogs["warning"].assert_not_called()
-    assert read_parameter_values(window) == saved_values
-    assert window.sim_app_config.camera.exposure_us == 23000
-    assert window.sim_save_next_number == 7
-    # 合并 SIM 段时保留本机的后端和配置路径：仍是仿真、仍写临时目录。
-    assert window.sim_app_config.backend.simulation_mode
-    assert window.sim_app_config.config_path == harness.base_config.config_path
 
 
-def test_close_writes_last_configuration_and_next_window_restores_it_at_startup(harness):
-    """场景 1（启动那一半）：关窗时写临时目录里的 lastConfiguration.json，下一个窗口启动时读回。"""
-    first = harness.build_window()
-    values = {
-        "spb_triggerCapture_time": 21.0,
-        "spb_threshold_Bi": 432,
-        "spb_releaseROI_X": 64,
-        "spb_minArea": 99,
-        "spb_sCMOS_exposureTime": 31,
-        "sim_save_folder": str(harness.tmp_path / "startup_raw"),
-        "sim_save_suffix": "startupC",
-        "sim_save_start_number": 9,
-    }
-    set_parameter_values(first, values)
+def test_close_does_not_write_last_configuration(harness):
+    """场景 1（关窗那一半）：关窗不再写 ``lastConfiguration.json``（旧版关窗时自动保存到这个文件）。"""
+    window = harness.build_window()
+    set_parameter_values(window, {
+        "spb_triggerCapture_time": 21.0, "spb_threshold_Bi": 432, "spb_releaseROI_X": 64, "spb_minArea": 99,
+    })
+    window.close()
+    assert wait_for_qt_condition(lambda: not window.isVisible(), 8), "窗口没有关掉"
     assert not harness.last_configuration.exists()
-    first.close()
-    assert wait_for_qt_condition(lambda: not first.isVisible(), 8), "第一个窗口没有关掉"
-    assert_saved_parameters(json.loads(harness.last_configuration.read_text(encoding="utf-8")), values)
-
-    second = harness.build_window()
-    assert read_parameter_values(second) == values
-    assert second.sim_app_config.camera.exposure_us == 31000
-    assert second.sim_save_next_number == 9
-    assert second.sim_app_config.backend.simulation_mode
     harness.dialogs["critical"].assert_not_called()
 
 
@@ -961,7 +924,7 @@ def test_close_waits_for_mcu_and_fast_camera_workers(harness):
         window._roi_export_executor.submit(lambda: None)
     assert not window.runtime_heartbeat_timer.isActive()
     assert window.runtime_diagnostics.stopped
-    assert harness.last_configuration.exists()
+    assert not harness.last_configuration.exists()
 
 
 def test_close_waits_for_enumeration_gui_callback_after_thread_stopped(harness):

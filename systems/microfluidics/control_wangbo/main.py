@@ -37,7 +37,6 @@ import mvsdk
 import FastCameraThread
 import cv2
 import math
-import json
 from datetime import datetime
 import os
 import time
@@ -55,15 +54,54 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
 import CellSorting_ui
-from sim_control.config_store import app_config_to_dict
-from sim_control.sim_camera_presets import DEFAULT_SIM_CAMERA_SIZE, size_from_sim_camera_label
 from sim_control.main_window import SimMainWindow
 from sim_control.main_window.helpers import (
-    SIM_EXPOSURE_DEFAULT_MS,
     _ConnectWorker,
     _GuiCallbackBridge,
-    normalize_legacy_sim_exposure_setting,
 )
+# 只用全名导入：用短名字会把同一个文件加载两份（见 AGENTS.md）。
+from systems.microfluidics.settings_schema import MICROFLUIDICS_SETTINGS, parse_microfluidics_settings
+
+
+def _collect_system_param_keys() -> tuple[str, ...]:
+    """51 项参数在旧参数文件里的全部键名：现名在前、旧键名紧随其后，按参数表的顺序，不重复。"""
+    keys: list[str] = []
+    for spec in MICROFLUIDICS_SETTINGS:
+        for key in (spec.key, *spec.fallback_keys):
+            if key not in keys:
+                keys.append(key)
+    return tuple(keys)
+
+
+_SYSTEM_PARAM_KEYS = _collect_system_param_keys()
+
+
+def _microfluidics_settings_errors(raw) -> list[str]:
+    """不依赖窗口的参数检查：``raw -> 错误列表``。"""
+    return parse_microfluidics_settings(raw)[1]
+
+
+def _window_closing(window) -> bool:
+    """关窗是否已经开始（``_sim_stage_position_closing`` 已置位）；之后不再接受新的硬件操作。
+
+    写成函数而不是方法，是为了测试里用假对象当 ``self`` 调单个入口时也能用。
+    """
+    return bool(getattr(window, "_sim_stage_position_closing", False))
+
+
+def _disconnect_signal_slot(owner, signal_name: str, slot) -> None:
+    """断开 ``owner.<signal_name>`` 到 ``slot`` 的全部连接；owner 或信号不存在、没连过都不抛错。
+
+    同一个槽可能被连了不止一次（每次重连相机都会再连一遍），所以断到没有为止。
+    """
+    signal = getattr(owner, signal_name, None)
+    if signal is None or slot is None:
+        return
+    for _ in range(16):
+        try:
+            signal.disconnect(slot)
+        except (TypeError, RuntimeError, AttributeError):
+            return
 
 
 class _CellSortingScrollArea(QScrollArea):
@@ -423,15 +461,52 @@ class MainWindow(SimMainWindow):
         self._roi_image_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="roi-image-writer")
         self.signal_roi_export_finished.connect(self._on_roi_export_finished)
 
-    def _load_startup_settings(self):
-        """启动时读 lastConfiguration.json（原 __init__ 里的这一段）。"""
-        "自动加载参数"
-        # 程序启动时自动加载 default.json
-        default_path = Path(__file__).parent / "lastConfiguration.json"
-        if default_path.exists():
-            self.load_configure_settings(default_path, apply_legacy_sim_camera_settings=False)
-        else:
-            print("未找到默认配置文件 lastConfiguration.json")
+    def _content_widget(self):
+        """窗口内容容器：关窗进入最终保存阶段时整体禁用（``_build_content`` 建的那一层）。"""
+        return self.cellsorting_content_widget
+
+    def _close_system_requested(self):
+        """关窗第一次进入时最先调用：在短锁里关掉单片机线程“接受新一轮”的开关。
+
+        不碰 Qt 对象、不等串口，所以关闭标志一置位，准入就已经关了（方案第二步第 4 项）。
+        没连单片机（或线程已收尾）时什么都不做。
+        """
+        worker = getattr(getattr(self, "MCUTriggerThread", None), "worker", None)
+        close_admission = getattr(worker, "close_admission", None)
+        if close_admission is not None:
+            close_admission()
+
+    def _close_system_quiesce(self):
+        """置位关闭标志之后调用：断开会带来迟到操作的三条连接、关掉筛选、让图像处理收到最后的 -1。
+
+        1. 断开识别结果到单片机线程的 ``signal_finishROIProcessing``、``signal_isTarget``，以及单片机线程到
+           图像处理的 ``signal_setImageProcessingWay_MCUThread``。Qt 5.15 投递排队调用时在接收方的信号槽锁里
+           先查连接还在不在，``disconnect()`` 也要拿这把锁：断开返回之后单片机线程再也投递不了新的模式切换，
+           之前已投递的都排在下面这个 -1 前面，-1 一定是图像处理收到的最后一个模式；
+        2. 筛选开着就照两个筛选按钮的“停止”分支关掉；
+        3. 不论筛选开没开，最后都经 ``signal_setImageProcessingWay_UIThread`` 发一次 -1。
+        没接过的连接跳过，不抛错。
+        """
+        mcu_worker = getattr(getattr(self, "MCUTriggerThread", None), "worker", None)
+        processor = getattr(getattr(self, "FastCameraThread", None), "image_processor", None)
+        result_slot = getattr(mcu_worker, "slot_finish_ROI_processing", None)
+        if result_slot is not None:
+            _disconnect_signal_slot(self, "signal_isTarget", result_slot)
+            _disconnect_signal_slot(processor, "signal_finishROIProcessing", result_slot)
+        mode_slot = getattr(processor, "slot_set_image_processing_way", None)
+        if mode_slot is not None:
+            _disconnect_signal_slot(mcu_worker, "signal_setImageProcessingWay_MCUThread", mode_slot)
+        # 关掉连续/单次筛选（各自的停止分支）。一个出错不能挡住后面的 -1。
+        for state_name, stop in (
+            ("btn_runScreenCell_continue_state", MainWindow.btn_runScreenCell_continue_function),
+            ("btn_runScreenCell_single_state", MainWindow.slot_btn_runScreenCell_single_function),
+        ):
+            if getattr(self, state_name, False):
+                try:
+                    stop(self)
+                except Exception as exc:
+                    print(f"关窗时关闭筛选失败（{state_name}）: {exc}")
+        self.signal_setImageProcessingWay_UIThread.emit(-1)
 
     def _close_system_begin(self):
         """关窗一开始停高速相机显示定时器（原 closeEvent 里的这一段）。"""
@@ -502,301 +577,177 @@ class MainWindow(SimMainWindow):
         self.signal_updataFastCamera_maxGray.emit(self.ui.spb_fastCamera_displayGray_max.value())
         print("11111111")"""
 
-    # Configure 参数保存模块
-    def btn_saveConfigureSettings_function(self):
-        """保存所有控件的参数到JSON文件"""
-        # 弹出保存文件对话框
-        file_path, _ = qw.QFileDialog.getSaveFileName(self, "保存参数", "", "JSON Files (*.json)")
-        
-        if file_path:
-            try:
-                self.persist_sim_app_config_from_ui()
-                configure_settings = self.collect_current_settings()  # 复用参数收集
-                with open(file_path, 'w') as f:
-                    json.dump(configure_settings, f, indent=4)
-                qw.QMessageBox.information(self, "成功", "参数保存成功！")
-            except Exception as e:
-                qw.QMessageBox.critical(self, "错误", f"保存失败：{str(e)}")
+    # ---- 系统参数：配置 system_settings 段里的 51 项微流控参数（SimMainWindow 的钩子） ----
+    # 参数文件（lastConfiguration.json）和 Save/Load 按钮的实现已拿掉：启动设置由基类从本机配置读，
+    # Save/Load 按钮由基类实现；这里只负责“解析、应用、收集”三件事，不碰文件、不弹窗。
+    def _system_param_keys(self):
+        """51 项参数在旧参数文件里的全部键名（含旧键名），按参数表的顺序，给旧格式识别用。"""
+        return _SYSTEM_PARAM_KEYS
 
-    def btn_loadConfigureSettings_function(self):
-        """从JSON文件加载参数"""
-        file_path, _ = qw.QFileDialog.getOpenFileName(
-            self, "加载参数", "", "JSON Files (*.json)"
-        )
-        
-        if not file_path:
-            return
-        
-        try:
-            self.load_configure_settings(file_path)
-            
-            qw.QMessageBox.information(self, "Succeed", "Loaded Successfully!")
-            
-        except Exception as e:
-            qw.QMessageBox.critical(self, "Wrong", f"Wrong Loading：{str(e)}")
-            #发送一次参数
-        self.update_image_processing_para()
+    def _system_settings_checker(self):
+        """不依赖窗口的检查函数：``raw -> 错误列表``（启动检查和迁移命令也用同一张参数表）。"""
+        return _microfluidics_settings_errors
 
-        self.update_image_processing_para()
+    def _validate_system_settings(self, raw):
+        """检查并解析 51 项参数，返回 ``(解析结果, 错误列表)``；有错误就整份拒绝（解析结果为 None）。
 
-    def collect_current_settings(self):
-        """收集当前所有控件的参数值，返回字典"""
-        MainWindow.commit_sim_camera_pending_widget_edits(self)
-        configure_settings = {}
-         # 收集所有需要保存的控件数据
-        #Hardvare Connection模块
+        只解析：不碰控件、不发信号。选项来自设备枚举的下拉框（高速相机、单片机串口）的序号，保存的值
+        不在当前枚举结果里时，沿用现有读取代码的做法——应用时 ``setCurrentIndex`` 越界会落到 -1（不选），
+        不算错误，所以这里不再另行检查。
+        """
+        parsed, errors = parse_microfluidics_settings(raw)
+        if errors:
+            return None, errors
+        return parsed, []
 
-        configure_settings['spb_ringBufferCapacity'] = self.ui.spb_ringBufferCapacity.value()
-        configure_settings['cmb_fastCamera'] = self.ui.cmb_fastCamera.currentIndex()
-        configure_settings['cmb_singleChip'] = self.ui.cmb_singleChip.currentIndex()
-        #Camera Settings模块 Fast Camera
-        configure_settings['spb_pixelWidth'] = self.ui.spb_pixelWidth.value()
-        configure_settings['spb_pixelHeight'] = self.ui.spb_pixelHeight.value()
-        configure_settings['spb_exposureTime'] = self.ui.spb_exposureTime.value()
-        configure_settings['spb_cameraGain'] = self.ui.spb_cameraGain.value()
-        configure_settings['spb_frameRate'] = self.ui.spb_frameRate.value()
-        configure_settings['spb_preTriggerBuffer'] = self.ui.spb_preTriggerBuffer.value()
-        configure_settings['spb_postTriggerBuffer'] = self.ui.spb_postTriggerBuffer.value()
-        configure_settings['spb_missEventSavePreFrames'] = self.ui.spb_missEventSavePreFrames.value()
-        configure_settings['spb_fastCamera_displayGray_max']         = self.ui.spb_fastCamera_displayGray_max.value()
-        configure_settings['spb_fastCamera_displayGray_max']         = self.ui.spb_fastCamera_displayGray_max.value()
-        #Camera Settings模块 sCMOS
-        sim_roi_width, sim_roi_height = size_from_sim_camera_label(
-            self.ui.cmb_sCMOS_imageSize.currentText(),
-            presets=MainWindow.current_sim_camera_size_presets(self),
-        )
-        configure_settings['spb_sCMOS_pixelWidth']              = sim_roi_width
-        configure_settings['spb_sCMOS_pixelHeight']             = sim_roi_height
-        configure_settings['spb_sCMOS_exposureTime']            = normalize_legacy_sim_exposure_setting(
-            self.ui.spb_sCMOS_exposureTime.value()
-        )
-        #configure_settings['spb_sCMOS_frameRate']               = self.ui.spb_sCMOS_frameRate.value()
-        configure_settings['spb_sCMOS_ROI_X']                   = self.ui.spb_sCMOS_ROI_X.value()
-        configure_settings['spb_sCMOS_ROI_Y']                   = self.ui.spb_sCMOS_ROI_Y.value()
-        configure_settings['spb_sCMOS_preTriggerBuffer']        = self.ui.spb_sCMOS_preTriggerBuffer.value()
-        configure_settings['spb_sCMOS_postTriggerBuffer']       = self.ui.spb_sCMOS_postTriggerBuffer.value()
+    def _apply_system_settings(self, parsed):
+        """把 ``_validate_system_settings`` 的解析结果设到控件和属性上；只做 setValue、setCurrentIndex 和赋值。
 
-        #Capture ROI 模块
-        configure_settings['spb_captureROI_X']      = self.ui.spb_captureROI_X.value()
-        configure_settings['spb_captureROI_Y']      = self.ui.spb_captureROI_Y.value()
-        configure_settings['spb_captureROI_width']  = self.ui.spb_captureROI_width.value()
-        configure_settings['spb_captureROI_height'] = self.ui.spb_captureROI_height.value()
-        #Trapped ROI 模块
-        configure_settings['spb_trappedROI_X']      = self.ui.spb_trappedROI_X.value()
-        configure_settings['spb_trappedROI_Y']      = self.ui.spb_trappedROI_Y.value()
-        configure_settings['spb_trappedROI_width']  = self.ui.spb_trappedROI_width.value()
-        configure_settings['spb_trappedROI_height'] = self.ui.spb_trappedROI_height.value()
-        #Function Measurement ROI 模块
-        configure_settings['spb_sCMOS_functionROI_X']      = self.functionROI_X
-        configure_settings['spb_sCMOS_functionROI_Y']      = self.functionROI_Y
-        configure_settings['spb_sCMOS_functionROI_width']  = self.functionROI_width
-        configure_settings['spb_sCMOS_functionROI_height'] = self.functionROI_height
-        #Release ROI 模块
-        configure_settings['spb_releaseROI_X']      = self.ui.spb_cellFlowThroughROI_X.value()
-        configure_settings['spb_releaseROI_Y']      = self.ui.spb_cellFlowThroughROI_Y.value()
-        configure_settings['spb_releaseROI_width']  = self.ui.spb_cellFlowThroughROI_width.value()
-        configure_settings['spb_releaseROI_height'] = self.ui.spb_cellFlowThroughROI_height.value()
-        # Collected Cells ROI 模块
-        configure_settings['spb_collectedCellsROI_X']         = self.ui.spb_collectedROI_X.value()
-        configure_settings['spb_collectedCellsROI_Y']         = self.ui.spb_collectedROI_Y.value()
-        configure_settings['spb_collectedCellsROI_width']     = self.ui.spb_collectedROI_width.value()
-        configure_settings['spb_collectedCellsROI_height']    = self.ui.spb_collectedROI_height.value()
-
-        #Trigger Control 模块
-        configure_settings['spb_triggerCapture_time']       = self.ui.spb_triggerCapture_time.value()
-        configure_settings['spb_triggerReleaseSort_time']   = self.ui.spb_triggerReleaseSort_time.value()
-        configure_settings['spb_triggerRelease_time']       = self.ui.spb_triggerRelease_time.value()
-        configure_settings['spb_triggerFunction_time']      = self.ui.spb_triggerFunction_time.value()
-        #Image Processing Settings 模块
-        configure_settings['spb_trapFrames']            = self.ui.spb_trapFrames.value()
-        configure_settings['spb_trapBalance_Time']      = self.ui.spb_trapBalance_Time.value()
-        configure_settings['spb_collectFrames']         = self.ui.spb_collectFrames.value()
-        configure_settings['spb_minArea']               = self.ui.spb_minArea.value()
-        configure_settings['spb_maxArea']               = self.ui.spb_maxArea.value()
-        configure_settings['spb_minLenth']              = self.function_min_delta_lenth
-        configure_settings['spb_maxLenth']              = self.function_max_delta_lenth
-        configure_settings['spb_threshold_Bi_sCMOS']     = self.sCMOS_Bi_threshold
-        configure_settings['spb_sCMOS_morphologyKernel_size'] = self.sCMOS_morphologyKernel.shape[0]
-        configure_settings['spb_sCMOS_openTimes']        = self.sCMOS_openTimes
-        configure_settings['spb_sCMOS_closeTimes']       = self.sCMOS_closeTimes
-        configure_settings['spb_sCMOS_minArea']          = self.sCMOS_minArea
-        #Binary ROI 模块
-        configure_settings['spb_threshold_Bi'] = self.ui.spb_threshold_Bi.value()
-        configure_settings['sim_save_folder'] = self.ui.edit_main_savePath_folder.text().strip()
-        configure_settings['sim_save_suffix'] = self._sanitize_sim_save_suffix(
-            self.ui.edit_main_savePath_prefix.text()
-        )
-        configure_settings['sim_save_start_number'] = self.ui.spb_main_savePath_startNumber.value()
-        configure_settings['sim_save_next_number'] = self._coerce_sim_save_next_number(
-            getattr(self, "sim_save_next_number", self.ui.spb_main_savePath_startNumber.value())
-        )
-        configure_settings['sim_control'] = app_config_to_dict(self.sim_app_config)
-
-        # 添加其他需要保存的控件...
-        return configure_settings
-
-    def save_current_settings_to_default(self):
-        """自动保存当前配置到 lastConfiguration.json"""
-        configure_settings = self.collect_current_settings()  # 复用参数收集
-        
-        default_path = Path(__file__).parent / "lastConfiguration.json"
-        print("保存了pppppppppp")
-        try:
-            with open(default_path, 'w') as f:
-                json.dump(configure_settings, f, indent=4)
-            print("配置已自动保存到 lastConfiguration.json")
-        except Exception as e:
-            print(f"自动保存失败: {str(e)}")
-
-    def load_configure_settings(self, file_path, *, apply_legacy_sim_camera_settings=True):
-        """通用配置加载逻辑"""
-        if MainWindow._block_during_sim_alignment(self):
-            return
-        # 忙碌互锁：SIM 采集 / Z-Scan / DAQ 测试 / 设备连接进行中时拒绝加载配置，避免在硬件活动期
-        # 替换 controller/SIM 配置导致 UI/config/硬件状态分裂（不做任何部分写入）。
-        if self._sim_runtime_busy():
-            qw.QMessageBox.information(
-                self,
-                "Load Config",
-                "SIM 采集 / Z-Scan / DAQ 测试 / 设备连接进行中，暂不能加载配置。请稍后再试。",
-            )
-            return
+        顺序和防回环标志照原来的 ``load_configure_settings``。每改一个值控件照旧发一次参数（现状，不屏蔽信号），
+        最后再主动发一次。解析已保证类型和范围，这里不会因为数值抛错。
+        """
+        ui = self.ui
         previous_loading_state = bool(getattr(self, "_loading_configure_settings", False))
         self._loading_configure_settings = True
         try:
-            with open(file_path, 'r') as f:
-                configure_settings = json.load(f)
-            # 设置Hardvare Connection模块
-            self.ui.cmb_fastCamera.setCurrentIndex(configure_settings.get('cmb_fastCamera', 0))
-            self.ui.cmb_singleChip.setCurrentIndex(configure_settings.get('cmb_singleChip', 0))
-
-            self.ui.spb_ringBufferCapacity.setValue(configure_settings.get('spb_ringBufferCapacity', 5000))
-            # 设置Camera Settings模块 Fast Camera
-            self.ui.spb_pixelWidth.setValue(configure_settings.get('spb_pixelWidth', 816))
-            self.ui.spb_pixelHeight.setValue(configure_settings.get('spb_pixelHeight', 624))
-            self.ui.spb_exposureTime.setValue(configure_settings.get('spb_exposureTime', 0.4))
-            self.ui.spb_cameraGain.setValue(configure_settings.get('spb_cameraGain', 12))
-            self.ui.spb_frameRate.setValue(configure_settings.get('spb_frameRate', 1500))
-            self.ui.spb_preTriggerBuffer.setValue(configure_settings.get('spb_preTriggerBuffer', 10))
-            self.ui.spb_postTriggerBuffer.setValue(configure_settings.get('spb_postTriggerBuffer', 300))
-            self.ui.spb_missEventSavePreFrames.setValue(configure_settings.get('spb_missEventSavePreFrames', 300))
-            self.ui.spb_fastCamera_displayGray_max.setValue(configure_settings.get('spb_fastCamera_displayGray_max', 5000))
-
-            # 设置Camera Settings模块 sCMOS
-            sim_width = configure_settings.get('spb_sCMOS_pixelWidth', DEFAULT_SIM_CAMERA_SIZE[0])
-            sim_height = configure_settings.get('spb_sCMOS_pixelHeight', DEFAULT_SIM_CAMERA_SIZE[1])
-            MainWindow.refresh_sim_camera_size_choices(
-                self,
-                selected_size=(sim_width, sim_height),
-            )
-            self.ui.spb_sCMOS_exposureTime.setValue(
-                normalize_legacy_sim_exposure_setting(
-                    configure_settings.get('spb_sCMOS_exposureTime', SIM_EXPOSURE_DEFAULT_MS)
-                )
-            )
-            #self.ui.spb_sCMOS_frameRate.setValue(configure_settings.get('spb_sCMOS_frameRate', 1500))
-            self.ui.spb_sCMOS_ROI_X.setValue(
-                configure_settings.get('spb_sCMOS_ROI_X', configure_settings.get('spb_sCMOS_ringBufferCapacity', 0))
-            )
-            self.ui.spb_sCMOS_ROI_Y.setValue(
-                configure_settings.get('spb_sCMOS_ROI_Y', configure_settings.get('spb_sCMOS_delayTime', 0))
-            )
-            self.ui.spb_sCMOS_preTriggerBuffer.setValue(configure_settings.get('spb_sCMOS_preTriggerBuffer', 10))
-            self.ui.spb_sCMOS_postTriggerBuffer.setValue(configure_settings.get('spb_sCMOS_postTriggerBuffer', 200))
-
-            # 设置Capture ROI 模块
-            self.ui.spb_captureROI_X.setValue(configure_settings.get('spb_captureROI_X', 0))
-            self.ui.spb_captureROI_Y.setValue(configure_settings.get('spb_captureROI_Y', 0))
-            self.ui.spb_captureROI_width.setValue(configure_settings.get('spb_captureROI_width', 0))
-            self.ui.spb_captureROI_height.setValue(configure_settings.get('spb_captureROI_height', 0))
-            # 设置Trapped ROI 模块
-            self.ui.spb_trappedROI_X.setValue(configure_settings.get('spb_trappedROI_X', 0))
-            self.ui.spb_trappedROI_Y.setValue(configure_settings.get('spb_trappedROI_Y', 0))
-            self.ui.spb_trappedROI_width.setValue(configure_settings.get('spb_trappedROI_width', 0))
-            self.ui.spb_trappedROI_height.setValue(configure_settings.get('spb_trappedROI_height', 0))
-            # 设置 Function Measurement ROI 模块。旧 elasticity 配置键继续兼容读取。
-            self.functionROI_X = configure_settings.get(
-                'spb_sCMOS_functionROI_X',
-                configure_settings.get('spb_sCMOS_elasticityMeasurementROI_X', 0),
-            )
-            self.functionROI_Y = configure_settings.get(
-                'spb_sCMOS_functionROI_Y',
-                configure_settings.get('spb_sCMOS_elasticityMeasurementROI_Y', 0),
-            )
-            self.functionROI_width = configure_settings.get(
-                'spb_sCMOS_functionROI_width',
-                configure_settings.get('spb_sCMOS_elasticityMeasurementROI_width', 70),
-            )
-            self.functionROI_height = configure_settings.get(
-                'spb_sCMOS_functionROI_height',
-                configure_settings.get('spb_sCMOS_elasticityMeasurementROI_height', 70),
-            )
-            # 设置 cell flow through ROI 模块
-            self.ui.spb_cellFlowThroughROI_X.setValue(configure_settings.get('spb_releaseROI_X', 0))
-            self.ui.spb_cellFlowThroughROI_Y.setValue(configure_settings.get('spb_releaseROI_Y', 0))
-            self.ui.spb_cellFlowThroughROI_width.setValue(configure_settings.get('spb_releaseROI_width', 320))
-            self.ui.spb_cellFlowThroughROI_height.setValue(configure_settings.get('spb_releaseROI_height', 40))
-            # 设置Collected Cells ROI
-            self.ui.spb_collectedROI_X.setValue(configure_settings.get('spb_collectedCellsROI_X', 0))
-            self.ui.spb_collectedROI_Y.setValue(configure_settings.get('spb_collectedCellsROI_Y', 0))
-            self.ui.spb_collectedROI_width.setValue(configure_settings.get('spb_collectedCellsROI_width', 0))
-            self.ui.spb_collectedROI_height.setValue(configure_settings.get('spb_collectedCellsROI_height', 0))
-            # 设置 Trigger Control 模块
-            self.ui.spb_triggerCapture_time.setValue(configure_settings.get('spb_triggerCapture_time', 1))
-            self.ui.spb_triggerReleaseSort_time.setValue(
-                configure_settings.get('spb_triggerReleaseSort_time', configure_settings.get('spb_triggerSort_time', 1))
-            )
-            self.ui.spb_triggerRelease_time.setValue(configure_settings.get('spb_triggerRelease_time', 1))
-            self.ui.spb_triggerFunction_time.setValue(
-                configure_settings.get(
-                    'spb_triggerFunction_time',
-                    configure_settings.get('spb_triggerElasticityMeasurement_time', 1),
-                )
-            )
-            
-            # 设置 Image Processing Settings 模块
-            self.ui.spb_minArea.setValue(configure_settings.get('spb_minArea', 120))
-            self.ui.spb_maxArea.setValue(configure_settings.get('spb_maxArea', 300))
-            self.function_min_delta_lenth = configure_settings.get('spb_minLenth', self.function_min_delta_lenth)
-            self.function_max_delta_lenth = configure_settings.get('spb_maxLenth', self.function_max_delta_lenth)
-            morphology_size = configure_settings.get('spb_sCMOS_morphologyKernel_size', 13)
-            self.sCMOS_Bi_threshold = configure_settings.get('spb_threshold_Bi_sCMOS', 150)
-            self.sCMOS_openTimes = configure_settings.get('spb_sCMOS_openTimes', 1)
-            self.sCMOS_closeTimes = configure_settings.get('spb_sCMOS_closeTimes', 1)
+            # Hardware Connection 模块
+            ui.cmb_fastCamera.setCurrentIndex(parsed['cmb_fastCamera'])
+            ui.cmb_singleChip.setCurrentIndex(parsed['cmb_singleChip'])
+            ui.spb_ringBufferCapacity.setValue(parsed['spb_ringBufferCapacity'])
+            # Camera Settings 模块 Fast Camera
+            ui.spb_pixelWidth.setValue(parsed['spb_pixelWidth'])
+            ui.spb_pixelHeight.setValue(parsed['spb_pixelHeight'])
+            ui.spb_exposureTime.setValue(parsed['spb_exposureTime'])
+            ui.spb_cameraGain.setValue(parsed['spb_cameraGain'])
+            ui.spb_frameRate.setValue(parsed['spb_frameRate'])
+            ui.spb_preTriggerBuffer.setValue(parsed['spb_preTriggerBuffer'])
+            ui.spb_postTriggerBuffer.setValue(parsed['spb_postTriggerBuffer'])
+            ui.spb_missEventSavePreFrames.setValue(parsed['spb_missEventSavePreFrames'])
+            ui.spb_fastCamera_displayGray_max.setValue(parsed['spb_fastCamera_displayGray_max'])
+            # Camera Settings 模块 sCMOS（只有两项缓冲帧数属于微流控）
+            ui.spb_sCMOS_preTriggerBuffer.setValue(parsed['spb_sCMOS_preTriggerBuffer'])
+            ui.spb_sCMOS_postTriggerBuffer.setValue(parsed['spb_sCMOS_postTriggerBuffer'])
+            # Capture ROI 模块
+            ui.spb_captureROI_X.setValue(parsed['spb_captureROI_X'])
+            ui.spb_captureROI_Y.setValue(parsed['spb_captureROI_Y'])
+            ui.spb_captureROI_width.setValue(parsed['spb_captureROI_width'])
+            ui.spb_captureROI_height.setValue(parsed['spb_captureROI_height'])
+            # Trapped ROI 模块
+            ui.spb_trappedROI_X.setValue(parsed['spb_trappedROI_X'])
+            ui.spb_trappedROI_Y.setValue(parsed['spb_trappedROI_Y'])
+            ui.spb_trappedROI_width.setValue(parsed['spb_trappedROI_width'])
+            ui.spb_trappedROI_height.setValue(parsed['spb_trappedROI_height'])
+            # Function Measurement ROI 模块（没有控件，赋给属性；旧键名的回退已在解析时做完）
+            self.functionROI_X = parsed['spb_sCMOS_functionROI_X']
+            self.functionROI_Y = parsed['spb_sCMOS_functionROI_Y']
+            self.functionROI_width = parsed['spb_sCMOS_functionROI_width']
+            self.functionROI_height = parsed['spb_sCMOS_functionROI_height']
+            # Cell Flow Through（Release）ROI 模块
+            ui.spb_cellFlowThroughROI_X.setValue(parsed['spb_releaseROI_X'])
+            ui.spb_cellFlowThroughROI_Y.setValue(parsed['spb_releaseROI_Y'])
+            ui.spb_cellFlowThroughROI_width.setValue(parsed['spb_releaseROI_width'])
+            ui.spb_cellFlowThroughROI_height.setValue(parsed['spb_releaseROI_height'])
+            # Collected Cells ROI 模块
+            ui.spb_collectedROI_X.setValue(parsed['spb_collectedCellsROI_X'])
+            ui.spb_collectedROI_Y.setValue(parsed['spb_collectedCellsROI_Y'])
+            ui.spb_collectedROI_width.setValue(parsed['spb_collectedCellsROI_width'])
+            ui.spb_collectedROI_height.setValue(parsed['spb_collectedCellsROI_height'])
+            # Trigger Control 模块
+            ui.spb_triggerCapture_time.setValue(parsed['spb_triggerCapture_time'])
+            ui.spb_triggerReleaseSort_time.setValue(parsed['spb_triggerReleaseSort_time'])
+            ui.spb_triggerRelease_time.setValue(parsed['spb_triggerRelease_time'])
+            ui.spb_triggerFunction_time.setValue(parsed['spb_triggerFunction_time'])
+            # Image Processing Settings 模块
+            ui.spb_minArea.setValue(parsed['spb_minArea'])
+            ui.spb_maxArea.setValue(parsed['spb_maxArea'])
+            self.function_min_delta_lenth = parsed['spb_minLenth']
+            self.function_max_delta_lenth = parsed['spb_maxLenth']
+            morphology_size = parsed['spb_sCMOS_morphologyKernel_size']
+            self.sCMOS_Bi_threshold = parsed['spb_threshold_Bi_sCMOS']
+            self.sCMOS_openTimes = parsed['spb_sCMOS_openTimes']
+            self.sCMOS_closeTimes = parsed['spb_sCMOS_closeTimes']
             self.sCMOS_morphologyKernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (morphology_size, morphology_size))
-            self.sCMOS_minArea = configure_settings.get('spb_sCMOS_minArea', self.sCMOS_minArea)
-
-            self.ui.spb_trapFrames.setValue(
-                configure_settings.get('spb_trapFrames', configure_settings.get('spb_trappedIntervalTime', 30))
-            )
-            self.ui.spb_trapBalance_Time.setValue(configure_settings.get('spb_trapBalance_Time', 300))
-            self.ui.spb_collectFrames.setValue(
-                configure_settings.get('spb_collectFrames', configure_settings.get('spb_sortFrames', 50))
-            )
-
-            # 设置 Binary ROI 模块
-            self.ui.spb_threshold_Bi.setValue(configure_settings.get('spb_threshold_Bi', 120))
-            self._apply_loaded_sim_save_path_settings(configure_settings)
-            MainWindow.apply_loaded_sim_settings_payload(
-                self,
-                configure_settings,
-                apply_legacy_sim_camera_settings=apply_legacy_sim_camera_settings,
-            )
-
-            
-            # 加载其他参数...
-            # 仅在手动加载时弹出提示
-            if self.is_auto_loading:  # 需要定义一个标志位区分自动/手动加载
-                self.is_auto_loading = True
-                qw.QMessageBox.information(self, "Succeed", "Loaded Successfully!")
-                
+            self.sCMOS_minArea = parsed['spb_sCMOS_minArea']
+            ui.spb_trapFrames.setValue(parsed['spb_trapFrames'])
+            ui.spb_trapBalance_Time.setValue(parsed['spb_trapBalance_Time'])
+            ui.spb_collectFrames.setValue(parsed['spb_collectFrames'])
+            # Binary ROI 模块
+            ui.spb_threshold_Bi.setValue(parsed['spb_threshold_Bi'])
             self.update_image_processing_para()
-            
-        except Exception as e:
-            error_msg = f"加载配置失败：{str(e)}"
-            qw.QMessageBox.critical(self, "错误", error_msg)
         finally:
             self._loading_configure_settings = previous_loading_state
+
+    def _collect_system_settings(self):
+        """生成配置快照时的当前 51 项参数：键名用参数表里的现名，顺序同参数表。
+
+        不写旧键名、SIM 相机界面值、保存路径和 ``sim_control``（它们属于配置的别的段）。
+        结果能通过 ``parse_microfluidics_settings`` 并解析回同样的值。
+        """
+        ui = self.ui
+        return {
+            # Hardware Connection 模块
+            'spb_ringBufferCapacity': ui.spb_ringBufferCapacity.value(),
+            'cmb_fastCamera': ui.cmb_fastCamera.currentIndex(),
+            'cmb_singleChip': ui.cmb_singleChip.currentIndex(),
+            # Camera Settings 模块 Fast Camera
+            'spb_pixelWidth': ui.spb_pixelWidth.value(),
+            'spb_pixelHeight': ui.spb_pixelHeight.value(),
+            'spb_exposureTime': ui.spb_exposureTime.value(),
+            'spb_cameraGain': ui.spb_cameraGain.value(),
+            'spb_frameRate': ui.spb_frameRate.value(),
+            'spb_preTriggerBuffer': ui.spb_preTriggerBuffer.value(),
+            'spb_postTriggerBuffer': ui.spb_postTriggerBuffer.value(),
+            'spb_missEventSavePreFrames': ui.spb_missEventSavePreFrames.value(),
+            'spb_fastCamera_displayGray_max': ui.spb_fastCamera_displayGray_max.value(),
+            # Camera Settings 模块 sCMOS（只有两项缓冲帧数属于微流控）
+            'spb_sCMOS_preTriggerBuffer': ui.spb_sCMOS_preTriggerBuffer.value(),
+            'spb_sCMOS_postTriggerBuffer': ui.spb_sCMOS_postTriggerBuffer.value(),
+            # Capture ROI 模块
+            'spb_captureROI_X': ui.spb_captureROI_X.value(),
+            'spb_captureROI_Y': ui.spb_captureROI_Y.value(),
+            'spb_captureROI_width': ui.spb_captureROI_width.value(),
+            'spb_captureROI_height': ui.spb_captureROI_height.value(),
+            # Trapped ROI 模块
+            'spb_trappedROI_X': ui.spb_trappedROI_X.value(),
+            'spb_trappedROI_Y': ui.spb_trappedROI_Y.value(),
+            'spb_trappedROI_width': ui.spb_trappedROI_width.value(),
+            'spb_trappedROI_height': ui.spb_trappedROI_height.value(),
+            # Function Measurement ROI 模块
+            'spb_sCMOS_functionROI_X': self.functionROI_X,
+            'spb_sCMOS_functionROI_Y': self.functionROI_Y,
+            'spb_sCMOS_functionROI_width': self.functionROI_width,
+            'spb_sCMOS_functionROI_height': self.functionROI_height,
+            # Release ROI 模块
+            'spb_releaseROI_X': ui.spb_cellFlowThroughROI_X.value(),
+            'spb_releaseROI_Y': ui.spb_cellFlowThroughROI_Y.value(),
+            'spb_releaseROI_width': ui.spb_cellFlowThroughROI_width.value(),
+            'spb_releaseROI_height': ui.spb_cellFlowThroughROI_height.value(),
+            # Collected Cells ROI 模块
+            'spb_collectedCellsROI_X': ui.spb_collectedROI_X.value(),
+            'spb_collectedCellsROI_Y': ui.spb_collectedROI_Y.value(),
+            'spb_collectedCellsROI_width': ui.spb_collectedROI_width.value(),
+            'spb_collectedCellsROI_height': ui.spb_collectedROI_height.value(),
+            # Trigger Control 模块
+            'spb_triggerCapture_time': ui.spb_triggerCapture_time.value(),
+            'spb_triggerReleaseSort_time': ui.spb_triggerReleaseSort_time.value(),
+            'spb_triggerRelease_time': ui.spb_triggerRelease_time.value(),
+            'spb_triggerFunction_time': ui.spb_triggerFunction_time.value(),
+            # Image Processing Settings 模块
+            'spb_trapFrames': ui.spb_trapFrames.value(),
+            'spb_trapBalance_Time': ui.spb_trapBalance_Time.value(),
+            'spb_collectFrames': ui.spb_collectFrames.value(),
+            'spb_minArea': ui.spb_minArea.value(),
+            'spb_maxArea': ui.spb_maxArea.value(),
+            'spb_minLenth': self.function_min_delta_lenth,
+            'spb_maxLenth': self.function_max_delta_lenth,
+            'spb_threshold_Bi_sCMOS': self.sCMOS_Bi_threshold,
+            'spb_sCMOS_morphologyKernel_size': self.sCMOS_morphologyKernel.shape[0],
+            'spb_sCMOS_openTimes': self.sCMOS_openTimes,
+            'spb_sCMOS_closeTimes': self.sCMOS_closeTimes,
+            'spb_sCMOS_minArea': self.sCMOS_minArea,
+            # Binary ROI 模块
+            'spb_threshold_Bi': ui.spb_threshold_Bi.value(),
+        }
 
     #保存实验参数TXT
     def btn_saveExperimentInfo_function(self):
@@ -851,6 +802,9 @@ class MainWindow(SimMainWindow):
            if self.btn_runScreenCell_single_state:
                self.slot_btn_runScreenCell_single_function()
         else:
+            # 关窗开始后不再进入识别筛选模式；已在模式里的照常退出（上一支是停止类）。
+            if _window_closing(self):
+                return
             self.FastCameraThread.camera_worker.enterImageProcessor_state = True  #进入图像识别的筛选模式
             self.btn_enterImageProcessingModel_state = True
             self.ui.btn_enterImageProcessingModel.setStyleSheet("background-color: #4EEE94")
@@ -864,6 +818,9 @@ class MainWindow(SimMainWindow):
 
     def btn_runScreenCell_continue_function(self):
         "自动化连续运行整个筛选细胞的流程"
+        # 关窗开始后不再启动连续筛选；已开着的照常关（-1 是停止类）。
+        if _window_closing(self) and not self.btn_runScreenCell_continue_state:
+            return
         # single和continue筛选只能存在一个
         if self.btn_runScreenCell_single_state:
             self.slot_btn_runScreenCell_single_function()
@@ -882,6 +839,9 @@ class MainWindow(SimMainWindow):
         """单次筛选只进行一次细胞捕获"""
         """非目标细胞则releaseTrigger后结束"""
         """目标细胞则往后执行到collectedROI分析,然后结束"""
+        # 关窗开始后不再启动单次筛选；已开着的照常关。
+        if _window_closing(self) and not self.btn_runScreenCell_single_state:
+            return
         # single和continue筛选只能存在一个
         if self.btn_runScreenCell_continue_state:
             self.btn_runScreenCell_continue_function()
@@ -1168,6 +1128,9 @@ class MainWindow(SimMainWindow):
         scan.  Both serial-port and camera SDK enumeration therefore run in a
         one-shot worker so the integrated GUI event loop remains responsive.
         """
+        # 关窗开始后不再枚举（串口和高速相机刷新共用这个入口）。
+        if _window_closing(self):
+            return
         # 防止连续点击 Refresh 叠加多个 SDK 枚举；本轮完成前保持按钮禁用。
         if getattr(self, "_legacy_camera_refresh_thread", None) is not None:
             return
@@ -1284,6 +1247,8 @@ class MainWindow(SimMainWindow):
 
     def connection_camera_function(self):
         """连接选中的相机"""
+        if _window_closing(self):
+            return
         if self._legacy_camera_stop_pending is not None:
             print("旧版相机仍在收尾，暂不重新连接")
             return
@@ -1470,6 +1435,9 @@ class MainWindow(SimMainWindow):
 
     def connection_MCU_camera_function(self):
         """"连接选中的单片机"""
+        # 关窗开始后不再连：单片机线程收尾、引用清空以后再点会重新打开串口，连上还会自动连高速相机。
+        if _window_closing(self):
+            return
         if self._mcu_stop_pending is not None:
             print("MCU 仍在收尾，暂不重新连接")
             return
@@ -1606,6 +1574,9 @@ class MainWindow(SimMainWindow):
         """单片机串口状态槽函数"""
         """单片机连接正确自动启动相机连接功能"""
         print("单片机串口打开状态",state)
+        if state == 1 and _window_closing(self):
+            # 关窗期间迟到的“已连接”：不自动连高速相机，也不再放开触发按钮
+            return
         
         if state == 0: #提示错误
             qw.QMessageBox.warning(self,'错误信息','串口已被占用，打开失败')
@@ -2116,6 +2087,8 @@ class MainWindow(SimMainWindow):
     # Trigger Control 模块
     def btn_triggerCapture_function(self):
         """"Trigger信号相关函数"""
+        if _window_closing(self):
+            return
         #self.ui.btn_triggerCapture.setEnabled(False)
         self.signal_btn_triggerCapture.emit()
 
@@ -2125,6 +2098,8 @@ class MainWindow(SimMainWindow):
 
     def btn_triggerReleaseSort_function(self):
         """"Trigger信号相关函数"""
+        if _window_closing(self):
+            return
         # 禁用按钮，防止重复点击
         self.ui.btn_triggerReleaseSort.setEnabled(False)
         self.signal_btn_triggerReleaseSort.emit()
@@ -2135,6 +2110,8 @@ class MainWindow(SimMainWindow):
 
     def btn_triggerRelease_function(self):# 默认值为0，表示仅仅进行release Trigger
         """"Release信号相关函数"""
+        if _window_closing(self):
+            return
         # 禁用按钮，防止重复点击
         self.ui.btn_triggerRelease.setEnabled(False)
         self.signal_btn_triggerRelease.emit()
@@ -2146,6 +2123,8 @@ class MainWindow(SimMainWindow):
     @pyqtSlot()
     def slot_btn_triggerFunction_function(self):
         """"Function只等待设定时间,不向单片机发送指令"""
+        if _window_closing(self):
+            return
         self.ui.btn_triggerFunction.setEnabled(False)
         QTimer.singleShot(
             int(self.ui.spb_triggerFunction_time.value()),
@@ -2162,6 +2141,9 @@ class MainWindow(SimMainWindow):
     @pyqtSlot()
     def slot_btn_triggerFunction_finish(self):
         self.ui.btn_triggerFunction.setEnabled(True)
+        if _window_closing(self):
+            # 关窗开始后不再把判定结果送回单片机线程（它会据此继续下一步）
+            return
         #第一位只能是7；第二位： -1:非目标细胞; 0:非目标细胞,miss了; 1:目标细胞
         if self.ui.chb_isTarget.isChecked():
             self.signal_isTarget.emit(7,1)
@@ -2173,6 +2155,9 @@ class MainWindow(SimMainWindow):
     # 手动rinse 管道 模块
     def btn_rinseChannelCapture_function(self):
         """手动控制润洗筛选通道"""
+        # 关窗开始后不再开启新的通道动作；已开着的照常关（OFF 是停止类）。
+        if _window_closing(self) and not self.btn_rinseChannelCapture_state:
+            return
         if self.btn_rinseChannelCapture_state:
             self.ui.btn_rinseChannelCapture.setStyleSheet("background-color: #E1E1E1")
             self.btn_rinseChannelCapture_state = False
@@ -2190,6 +2175,9 @@ class MainWindow(SimMainWindow):
 
     def btn_rinseChannelSort_function(self):
         """手动控制润洗筛选通道"""
+        # 关窗开始后不再开启新的通道动作；已开着的照常关（OFF 是停止类）。
+        if _window_closing(self) and not self.btn_rinseChannelSort_state:
+            return
         if self.btn_rinseChannelSort_state:
             self.ui.btn_rinseChannelSort.setStyleSheet("background-color: #E1E1E1")
             self.btn_rinseChannelSort_state = False
@@ -2207,6 +2195,9 @@ class MainWindow(SimMainWindow):
 
     def btn_rinseChannelRelease_function(self):
         """手动控制润洗筛选通道"""
+        # 关窗开始后不再开启新的通道动作；已开着的照常关（OFF 是停止类）。
+        if _window_closing(self) and not self.btn_rinseChannelRelease_state:
+            return
         if self.btn_rinseChannelRelease_state:
             self.ui.btn_rinseChannelRelease.setStyleSheet("background-color: #E1E1E1")
             self.btn_rinseChannelRelease_state = False
@@ -2224,6 +2215,9 @@ class MainWindow(SimMainWindow):
 
             #发送信号开启。。。
     def btn_enterRinseChannelModel_function(self):
+        # 关窗开始后不再进入冲洗模式；已在冲洗模式时退出（含关掉正开着的通道）照常。
+        if _window_closing(self) and not self.btn_enterRinseChannelModel_state:
+            return
         if self.btn_enterRinseChannelModel_state:
             self.ui.btn_enterRinseChannelModel.setStyleSheet("background-color: #E1E1E1")
             self.btn_enterRinseChannelModel_state = False

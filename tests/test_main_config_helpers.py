@@ -114,6 +114,27 @@ class MainConfigHelperTests(unittest.TestCase):
         self.assertEqual(updated.camera.device_index, 0)
         self.assertEqual(updated.camera.device_label, "0: C15440-20UP [S/N: 501679]")
 
+    def test_hardware_preference_keeps_the_config_file_location(self):
+        """启动时探测到真机后，主界面用返回的新对象替换运行中的配置；新对象必须仍指向原来的配置文件。
+
+        ``config_path`` 不写进 JSON，序列化往返的深拷贝会把它丢成空串；丢了以后按空路径保存会落到
+        ``default_config_path()``，FLM 的设置就会写到别的系统的配置上。
+        """
+        from sim_control.models import AppConfig
+
+        from sim_control.main_window.helpers import apply_real_hardware_preference
+
+        config = AppConfig(config_path="E:/flm/sim_control_config.json")
+        for camera_devices in ([{"index": 0, "display": "0: C15440-20UP [S/N: 501679]"}], []):
+            updated = apply_real_hardware_preference(
+                config,
+                camera_devices=camera_devices,
+                slm_devices=[],
+                daq_devices=[],
+            )
+            self.assertIsNot(updated, config)
+            self.assertEqual(updated.config_path, "E:/flm/sim_control_config.json")
+
     def test_hardware_preference_preserves_camera_identity_when_no_devices_detected(self):
         """无真实设备时 ``apply_real_hardware_preference`` 必须**保留**旧标签，不清空。"""
         from sim_control.models import AppConfig, CameraConfig

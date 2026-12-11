@@ -28,7 +28,7 @@ class LedMixin:
         )
         self.led_power_controller = controller
         self.ui.btn_led_connect.clicked.connect(self._on_led_connect_clicked)
-        self.ui.btn_led_power.clicked.connect(lambda _checked=False: controller.toggle())
+        self.ui.btn_led_power.clicked.connect(lambda _checked=False: LedMixin._on_led_power_clicked(self))
         controller.state_changed.connect(self._on_led_power_state_changed)
         controller.busy_changed.connect(self._on_led_power_busy_changed)
         controller.error.connect(self._on_led_power_error)
@@ -39,8 +39,16 @@ class LedMixin:
         controller = self.led_power_controller
         if controller.is_connected:
             controller.disconnect()
-        else:
+        elif not getattr(self, "_sim_stage_position_closing", False):
+            # 关窗开始后不再连接（关窗自己会调 ``shutdown()`` 补关灯）；断开是停止类，上面照常。
             controller.initialize()
+
+    def _on_led_power_clicked(self, _checked=False):
+        controller = self.led_power_controller
+        if getattr(self, "_sim_stage_position_closing", False) and controller.output_on is not True:
+            # 关窗开始后不再开灯；输出已开时点击是关灯，属于停止类，照常交给 controller。
+            return
+        controller.toggle()
 
     def _led_power_tooltip(self, message):
         config = self.sim_app_config.led_power

@@ -12,6 +12,15 @@ import PyQt5.QtWidgets as qw
 import logging
 from pathlib import Path
 from sim_control.legacy_settings import clone_sim_app_config
+# SIM 曝光换算搬到了不依赖 Qt 的 sim_camera_presets（旧格式识别也要用），这里再导出同名对象。
+from sim_control.sim_camera_presets import (  # noqa: F401
+    SIM_EXPOSURE_DEFAULT_MS,
+    SIM_EXPOSURE_MAX_MS,
+    SIM_EXPOSURE_MIN_MS,
+    normalize_legacy_sim_exposure_setting,
+    sim_exposure_ms_to_us,
+    sim_exposure_us_to_ms,
+)
 
 
 # 仓库根：本文件在 sim_control/main_window/ 下，向上两级（与搬家前按 control_wangbo/main.py 算的是同一个目录）。
@@ -19,10 +28,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 logger = logging.getLogger("sim_control.main_window")
 
-# SIM 集成区使用毫秒级 UI 控件，进入 sim_control 前统一转换为微秒级配置。
-SIM_EXPOSURE_MIN_MS = 1
-SIM_EXPOSURE_MAX_MS = 10_000
-SIM_EXPOSURE_DEFAULT_MS = 10
 SIM_PREVIEW_EXPOSURE_US = 30_000
 SIM_BIT_DEPTH_DEFAULT = 16
 USER_FACING_BIT_DEPTHS = (8, 12, 16)
@@ -139,8 +144,13 @@ def create_sim_runtime_led(parent, object_name=""):
 
 
 def apply_real_hardware_preference(config, camera_devices, slm_devices, daq_devices):
-    """根据探测到的真实设备更新配置，让主界面优先选择已连接的相机、SLM 和 DAQ。"""
+    """根据探测到的真实设备更新配置，让主界面优先选择已连接的相机、SLM 和 DAQ。
+
+    主界面会用返回的新对象替换运行中的配置，所以它必须仍指向原来的配置文件：``config_path`` 不写进
+    JSON，序列化往返的深拷贝会把它丢成空串，这里照抄回来。
+    """
     updated = clone_sim_app_config(config)
+    updated.config_path = config.config_path
     if camera_devices:
         current_label = (updated.camera.device_label or "").strip().lower()
         matching_camera = next(
@@ -154,27 +164,6 @@ def apply_real_hardware_preference(config, camera_devices, slm_devices, daq_devi
         updated.camera.device_index = int(matching_camera.get("index", 0))
         updated.camera.device_label = str(matching_camera.get("display", ""))
     return updated
-
-
-def sim_exposure_us_to_ms(exposure_us):
-    """把 SIM 配置中的微秒曝光换算成旧主界面 spinbox 使用的毫秒整数。"""
-    value_ms = int(round(float(exposure_us) / 1000.0))
-    return max(SIM_EXPOSURE_MIN_MS, min(SIM_EXPOSURE_MAX_MS, value_ms))
-
-
-def sim_exposure_ms_to_us(exposure_ms):
-    """把主界面毫秒输入转换回 SIM 配置持久化使用的微秒值。"""
-    value_ms = int(round(float(exposure_ms)))
-    value_ms = max(SIM_EXPOSURE_MIN_MS, min(SIM_EXPOSURE_MAX_MS, value_ms))
-    return value_ms * 1000
-
-
-def normalize_legacy_sim_exposure_setting(exposure_value):
-    """兼容旧配置里可能混用毫秒和微秒的曝光字段，并统一输出毫秒值。"""
-    value = int(round(float(exposure_value)))
-    if value > SIM_EXPOSURE_MAX_MS:
-        return sim_exposure_us_to_ms(value)
-    return max(SIM_EXPOSURE_MIN_MS, min(SIM_EXPOSURE_MAX_MS, value))
 
 
 def sim_bit_depth_to_label(bit_depth):

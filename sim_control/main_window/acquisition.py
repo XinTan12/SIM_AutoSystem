@@ -295,8 +295,27 @@ class AcquisitionMixin:
         button.setToolTip(tooltip)
         button.setEnabled(SimMainWindow._can_start_single_capture(self))
 
+    def _reject_when_daq_unsynced(self, *, manual: bool, what: str) -> bool:
+        """会按 controller 当前线位出光或输出 TTL 的入口开头调用：DAQ 线位还没同步到 controller 时返回 True。
+
+        已按“SIM 硬件忙”的方式提示：打印一行；手动操作另在状态标签上写原因。入口要放在第一次动硬件
+        （关光、停预览）和界面状态之前，返回 True 就直接返回（方案第二步第 6 项“DAQ 未同步”）。
+        """
+        reason = SimMainWindow._daq_output_block_reason(self)
+        if not reason:
+            return False
+        print(f"{what}：{reason}")
+        if manual:
+            SimMainWindow._report_sim_status(self, reason)
+        return True
+
     def trigger_single_capture(self):
+        # 关窗开始后不再开始新任务；放在最前面，先于任何硬件和界面状态的改动。
+        if getattr(self, "_sim_stage_position_closing", False):
+            return False
         if not SimMainWindow._can_start_single_capture(self):
+            return False
+        if not SimMainWindow._sim_save_folder_gate(self, manual=True, what="单帧采集已拒绝"):
             return False
         request_id = new_task_id("single")
         job = {"id": request_id, "phase": "capture"}
@@ -341,14 +360,23 @@ class AcquisitionMixin:
             SimMainWindow._finish_single_capture(self, error=str(exc))
             return False
 
-    def _release_single_capture_camera(self):
-        self._single_capture_job["phase"] = "save"
+    def _restore_capture_controls(self) -> bool:
+        """按当前状态放开单帧采集和 Load 等硬件结果期间锁住的三组控件，返回这次是否放开。
+
+        三组：相机控件、Z-Scan/正式采集控件、手动采集输入（含 DAQ 线位、设备和 Refresh）。关窗中或相机
+        故障时保持禁用。单帧收尾和 Load 结束等待时共用（方案第二步第 6 项第 7 步）；不改单帧任务的状态。
+        """
         closing = getattr(self, "_sim_stage_position_closing", False)
         enable = not closing and not getattr(self, "_single_capture_camera_fault", False)
         self.set_sim_camera_controls_enabled(self.sim_camera_connected and enable)
         self._set_zscan_formal_controls_enabled(enable)
         SimMainWindow._set_manual_capture_inputs_enabled(self, enable)
         self.update_sim_camera_action_buttons()
+        return enable
+
+    def _release_single_capture_camera(self):
+        self._single_capture_job["phase"] = "save"
+        SimMainWindow._restore_capture_controls(self)
 
     def _clear_single_capture_camera_fault(self):
         if getattr(self, "_single_capture_camera_fault", False):
@@ -472,7 +500,15 @@ class AcquisitionMixin:
     def trigger_widefield_acquisition(self):
         if SimMainWindow._widefield_cleanup_pending(self):
             return SimMainWindow._retry_widefield_cleanup(self)
-        if (getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._sim_runtime_busy(self)
+        # 关窗开始后不再开始新任务；“重试关光”是停止类，上面照常可用。
+        if getattr(self, "_sim_stage_position_closing", False):
+            return False
+        # DAQ 线位还没同步到 controller：宽场按 controller 的线位出光，拒绝，且不能先发关光请求。
+        if SimMainWindow._reject_when_daq_unsynced(self, manual=True, what="宽场采集已拒绝"):
+            return False
+        if not SimMainWindow._sim_save_folder_gate(self, manual=True, what="宽场采集已拒绝"):
+            return False
+        if (SimMainWindow._sim_runtime_busy(self)
                 or SimMainWindow._block_during_sim_alignment(self)):
             return False
         if not (self.sim_camera_connected and self.sim_slm_connected):
@@ -487,11 +523,17 @@ class AcquisitionMixin:
         if not runtime_ready or not (self.sim_camera_connected and self.sim_slm_connected):
             return False
         config = self.sim_app_config
+        z_config = copy.copy(config.z_scan)
+        objective_id = SimMainWindow._current_sim_objective_id(self)
+        # 检查通过的这一刻就预留编号：后面等关光和停预览时会处理界面事件，文件夹和编号可能被改。
+        # 编号、文件夹和后缀跟着快照走；准备阶段中止或启动失败时这个号空着不用。
+        save_spec = self._reserve_next_sim_save_spec(z_scan_config=z_config, objective_id=objective_id)
         self._widefield_config_snapshot = (
             SimTaskConfig(laser_wavelength_nm=config.selected_laser_nm,
                           camera=copy.copy(config.camera), timing=copy.copy(config.timing)),
-            copy.copy(config.z_scan),
-            SimMainWindow._current_sim_objective_id(self),
+            z_config,
+            objective_id,
+            save_spec,
         )
         self._widefield_preparing = "illumination"
         self.sim_acquisition_in_progress = True
@@ -520,10 +562,9 @@ class AcquisitionMixin:
         return SimMainWindow._launch_widefield_worker(self)
 
     def _launch_widefield_worker(self):
-        task, z_config, objective_id = self._widefield_config_snapshot
+        task, z_config, objective_id, save_spec = self._widefield_config_snapshot
         self._widefield_preparing = "dispatch"
         try:
-            save_spec = self._reserve_next_sim_save_spec(z_scan_config=z_config, objective_id=objective_id)
             filename = self._sim_save_filename_for_number(
                 save_spec["number"], suffix=save_spec["suffix"],
                 wavelength_nm=task.laser_wavelength_nm, exposure_us=task.camera.exposure_us,
@@ -615,6 +656,9 @@ class AcquisitionMixin:
 
     # 正式 SIM 采集会先停止 live preview，再把当前 UI/config 快照交给后台 controller。
     def trigger_sim_formal_acquisition(self, trigger_source="manual", raw_only=False):
+        # 关窗开始后不再开始新任务（手动和单片机触发都一样）；放在最前面，先于任何硬件和界面状态的改动。
+        if getattr(self, "_sim_stage_position_closing", False):
+            return False
         if SimMainWindow._block_during_sim_alignment(self):
             return False
         if SimMainWindow._sim_runtime_busy(self):
@@ -650,6 +694,21 @@ class AcquisitionMixin:
             print(f"SIM acquisition blocked ({trigger_source}): {message}")
             qw.QMessageBox.information(self, "Z-Scan", message)
             return
+        # DAQ 线位还没同步到 controller：任务里的 DAQ 线位快照取自 controller 自己的线位，必须拒绝。
+        # 与存图编号门槛相邻、都在先关光之前；单片机触发只打印一行，手动触发另在状态标签上写原因。
+        if SimMainWindow._reject_when_daq_unsynced(
+            self, manual=not str(trigger_source).startswith("mcu"),
+            what=f"SIM acquisition blocked ({trigger_source})",
+        ):
+            return False
+        # 保存文件夹还在核对或读不了时不开始存图：放在先关光之前，被拒时硬件和界面状态都不动。
+        # 单片机触发也走这里，只打印一行；手动触发另在状态标签上写原因。
+        if not SimMainWindow._sim_save_folder_gate(
+            self, manual=not str(trigger_source).startswith("mcu"),
+            what=f"SIM acquisition blocked ({trigger_source})",
+        ):
+            return False
+        save_location = SimMainWindow._sim_save_location_token(self)
         # 正式采集前必须先关找样品激光：SIM9 波形自己驱动激光线，且 set_line 整 port 写
         # 绝不能与波形并存。此处只关光不清空 immediate RO 列表，采集后仍可继续找样品。
         stop_immediate = getattr(self, "stop_immediate_live_mode", None)
@@ -766,11 +825,19 @@ class AcquisitionMixin:
                 series_save_spec = reserve_series_spec(
                     z_scan_config=app_config_snapshot.z_scan,
                     mask_radius_mm=task.mask_radius_mm,
+                    expected_location=save_location,
                 )
                 series_paths = build_series_paths(
                     series_save_spec,
                     kind="zstack" if z_scan_mode == "z_stack" else "zfocus",
                     app_config=app_config_snapshot,
+                )
+            elif raw_only and callable(reserve_series_spec):
+                # SIM9 原图的编号在启动采集之前预留，拿到任务号后再绑定；预留时再核对一次保存位置，
+                # 变了就按启动失败处理（这时还没启动采集）。
+                series_save_spec = reserve_series_spec(
+                    z_scan_config=app_config_snapshot.z_scan,
+                    expected_location=save_location,
                 )
             if raw_only:
                 raw_reconstruction_config = copy.copy(app_config_snapshot.reconstruction)
@@ -820,13 +887,6 @@ class AcquisitionMixin:
                 assign_raw_spec = getattr(self, "_assign_sim_raw_save_spec_to_task", None)
                 if series_save_spec is not None and callable(assign_raw_spec):
                     assign_raw_spec(self.sim_current_task_id, series_save_spec)
-                else:
-                    reserve_raw_path = getattr(self, "_reserve_sim_raw_save_path_for_task", None)
-                    if callable(reserve_raw_path):
-                        reserve_raw_path(
-                            self.sim_current_task_id,
-                            z_scan_config=app_config_snapshot.z_scan,
-                        )
             print(f"SIM acquisition started from {trigger_source}: {self.sim_current_task_id}")
         except Exception as e:
             self.sim_acquisition_in_progress = False

@@ -13,7 +13,7 @@ from dataclasses import asdict
 from datetime import datetime
 import time
 from threading import Event
-from sim_control.config_store import save_app_config
+
 from sim_control.daq_testing import TEST_CAPTURE_ROOT
 from sim_control.models import (
     Z_SCAN_CENTER_DIRECTIONS,
@@ -400,7 +400,7 @@ class ZScanMixin:
             return
         self._persist_main_zscan_config_from_ui()
         try:
-            save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+            SimMainWindow._submit_sim_config_snapshot(self)
         except Exception as exc:
             print(f"SIM z-scan config save failed: {exc}")
         controller = getattr(self, "sim_acquisition_controller", None)
@@ -516,6 +516,9 @@ class ZScanMixin:
                 stop_event.set()
             self.ui.btn_main_zscan_run.setEnabled(False)
             self.ui.lbl_main_zscan_status.setText("Cancelling Z-Scan...")
+            return
+        # 关窗开始后不再开始新的位置测试（取消分支是停止类，上面照常）。
+        if getattr(self, "_sim_stage_position_closing", False):
             return
         if SimMainWindow._block_during_sim_alignment(self):
             return

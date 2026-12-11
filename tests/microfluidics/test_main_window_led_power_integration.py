@@ -4,7 +4,7 @@
 
 - LED 两个按钮在微流控两列布局的滚动区（``cellsorting_scroll_area``）里滚动后都在视口内；
 - 第二次关窗走完整个收尾：经过微流控的单片机/高速相机收尾钩子（``MCUTriggerThread``、
-  ``FastCameraThread``）并保存参数文件（``save_current_settings_to_default``）；
+  ``FastCameraThread``），最终配置经写盘线程写成一次、窗口内容容器被禁用；
 - 关窗重试超时后，高速相机枚举线程（``_legacy_camera_refresh_*``）的引用原样保留。
 
 LED 接线、提示和关灯顺序本身只碰 SIM，留在根目录那个文件里。宿主按微流控主窗口的
@@ -17,11 +17,13 @@ import importlib
 import sys
 import time
 import types
+from pathlib import Path
 from unittest import mock
 
 import pytest
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtTest, QtWidgets
 
+from sim_control.config_writer import ConfigWriter
 from sim_control.main_window import SimMainWindow
 from sim_control.models import AppConfig
 from tests.sim_main_window_support import load_windows_gui_fonts
@@ -99,6 +101,7 @@ class Host(QtWidgets.QWidget):
     _system_busy_threads = legacy_main.MainWindow._system_busy_threads
     _close_system_workers = legacy_main.MainWindow._close_system_workers
     _close_system_final = legacy_main.MainWindow._close_system_final
+    _content_widget = legacy_main.MainWindow._content_widget
     # 微流控 _build_content 用它把共用 SIM 面板装进表单里的 panel_sim 容器。
     _setup_sim_panel = SimMainWindow._setup_sim_panel
 
@@ -143,34 +146,63 @@ def test_led_buttons_are_reachable_in_cellsorting_scroll_area(app):
 
 
 def test_close_reentry_finishes_cleanup_after_led_shutdown(host):
+    """第二次关窗走完整个收尾：微流控的单片机/高速相机收尾钩子，然后最终配置经写盘线程写成一次。"""
+    saved = []
+    writer = ConfigWriter("final_config.json", save_func=lambda config, path: saved.append((config, Path(path))))
+    host._config_writer = writer
+    host._config_lock = None
     host.persist_sim_app_config_from_ui = mock.Mock()
-    host.save_current_settings_to_default = mock.Mock()
+    host.sync_sim_camera_config_from_ui = mock.Mock()
+    host._persist_main_recon_config_from_ui = mock.Mock()
+    host._persist_main_zscan_config_from_ui = mock.Mock()
     host.stop_immediate_live_mode = mock.Mock()
     host.MCUTriggerThread = None
     host.FastCameraThread = None
     host.sim_preview_controller = mock.Mock()
     host.shutdown_sim_raw_stack_save_worker = mock.Mock()
     host.shutdown_sim_reconstruction_worker = mock.Mock()
-    first, second = mock.Mock(), mock.Mock()
-    legacy_main.MainWindow.closeEvent(host, first)
-    first.ignore.assert_called_once()
-    controller = host.led_power_controller
-    controller.is_shutdown = True
-    with mock.patch.object(QtCore.QTimer, "singleShot") as later:
-        controller.shutdown_finished.emit()
-    later.assert_called_once_with(0, host.close)
-    with mock.patch.object(time, "sleep"), mock.patch.object(
-        QtWidgets.QMessageBox, "warning",
-    ) as warning:
-        legacy_main.MainWindow.closeEvent(host, second)
-    warning.assert_not_called()
-    second.accept.assert_called_once()
-    controller.shutdown.assert_called_once()
-    host.persist_sim_app_config_from_ui.assert_called_once()
-    host.save_current_settings_to_default.assert_called_once()
-    host.sim_preview_controller.shutdown.assert_called_once()
-    host.shutdown_sim_raw_stack_save_worker.assert_called_once()
-    host.shutdown_sim_reconstruction_worker.assert_called_once()
+    final_config = AppConfig()
+    final_config.save.next_number = 4242
+    first = mock.Mock()
+    try:
+        with mock.patch.object(SimMainWindow, "_build_sim_config_snapshot", return_value=final_config):
+            legacy_main.MainWindow.closeEvent(host, first)
+            first.ignore.assert_called_once()
+            # 等 LED 关灯这一阶段还没有最终快照，内容容器仍可用。
+            assert getattr(host, "_close_final_save", None) is None
+            assert host.cellsorting_content_widget.isEnabled()
+            assert saved == []
+            controller = host.led_power_controller
+            controller.is_shutdown = True
+            with mock.patch.object(QtCore.QTimer, "singleShot") as later:
+                controller.shutdown_finished.emit()
+            later.assert_called_once_with(0, host.close)
+            # 最终保存阶段：写盘线程写完之前窗口保持打开，之后才接受关闭。
+            accepted = None
+            deadline = time.monotonic() + 5
+            with mock.patch.object(time, "sleep"), mock.patch.object(
+                QtWidgets.QMessageBox, "warning",
+            ) as warning:
+                while time.monotonic() < deadline:
+                    accepted = mock.Mock()
+                    legacy_main.MainWindow.closeEvent(host, accepted)
+                    if accepted.accept.called:
+                        break
+                    QtTest.QTest.qWait(10)
+            warning.assert_not_called()
+            accepted.accept.assert_called_once()
+            controller.shutdown.assert_called_once()
+            # 最终快照只写了一次，由写盘线程写成；写盘线程之后已退出。
+            assert [config.save.next_number for config, _path in saved] == [4242]
+            assert writer.is_stopped
+            assert not host.cellsorting_content_widget.isEnabled()
+            host.persist_sim_app_config_from_ui.assert_not_called()
+            # 等写盘期间每次再进入关窗都会重新提交这三个（幂等的）关闭请求。
+            host.sim_preview_controller.shutdown.assert_called_with(wait=False)
+            host.shutdown_sim_raw_stack_save_worker.assert_called()
+            host.shutdown_sim_reconstruction_worker.assert_called()
+    finally:
+        writer.stop(2.0)
 
 
 def test_close_retry_timeout_keeps_legacy_camera_refresh_references(app):

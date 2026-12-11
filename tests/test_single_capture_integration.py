@@ -21,7 +21,7 @@ from PyQt5 import QtTest, QtWidgets
 from sim_control.adapters import HardwareError
 from sim_control.errors import SingleCaptureCleanupError
 from sim_control.main_window import SimMainWindow
-from sim_control.models import AppConfig, BackendConfig, CameraConfig, ZScanConfig
+from sim_control.models import AppConfig, BackendConfig, CameraConfig, SaveSettings, ZScanConfig
 from sim_control.preview import SimPreviewController
 from tests.sim_main_window_support import load_windows_gui_fonts, patch_window_global
 
@@ -181,18 +181,19 @@ def window(app, monkeypatch, tmp_path):
         patch_window_global("RuntimeDiagnostics", mock.Mock()),
     ):
         # 原来还补了微流控的 btn_refresh_camera_function（高速相机枚举），SimMainWindow 没有它；
-        # 两个参数文件方法在 SimMainWindow 上是空实现，照旧补掉，防止以后换成真实现后写盘。
-        for name in (
-            "_refresh_initial_sim_devices",
-            "load_configure_settings", "save_current_settings_to_default",
-        ):
+        # 写配置都走后台写盘线程，上面已替换 window.py 的 save_app_config。
+        for name in ("_refresh_initial_sim_devices",):
             monkeypatch.setattr(SimMainWindow, name, mock.Mock())
         monkeypatch.setattr(QtWidgets.QMessageBox, "warning", mock.Mock())
         window = SimMainWindow()
         window.ensure_sim_runtime()
         window.sim_stage_position_timer.stop()
-        window.ui.edit_main_savePath_folder.setText(str(tmp_path))
-        window.ui.edit_main_savePath_prefix.setText("grating")
+        # 保存位置按配置里的 save 段填，并等后台扫描核对完（核对中或读不了时不开始存图）。
+        SimMainWindow._apply_sim_save_settings(
+            window, SaveSettings(folder=str(tmp_path), suffix="grating", start_number=1, next_number=1),
+            reason="test",
+        )
+        wait_for(app, lambda: window._sim_save_state.check == "ok")
         controller = window.sim_acquisition_controller
         controller.camera_adapter.connect()
         window.sim_camera_connected = True

@@ -80,7 +80,7 @@ def test_sim_acquisition_app_preserves_standalone_sim_gui_entrypoint():
 
 
 def test_microfluidics_main_runs_the_shared_launcher():
-    """微流控入口把“系统 = 微流控、主窗口 = 集成主界面”交给共用启动流程。"""
+    """微流控入口把“系统 = 微流控、主窗口 = 集成主界面、微流控参数检查”交给共用启动流程。"""
     import systems.launcher
     from systems import MICROFLUIDICS
     from systems.microfluidics import app as microfluidics_app
@@ -89,7 +89,36 @@ def test_microfluidics_main_runs_the_shared_launcher():
         exit_code = microfluidics_app.main(argv=["start_mf"])
 
     assert exit_code == 3
-    run.assert_called_once_with(MICROFLUIDICS, microfluidics_app.create_main_window, argv=["start_mf"])
+    run.assert_called_once_with(
+        MICROFLUIDICS,
+        microfluidics_app.create_main_window,
+        argv=["start_mf"],
+        check_system_settings=microfluidics_app.check_microfluidics_settings,
+    )
+
+
+def test_microfluidics_window_factory_hands_the_strict_config_and_the_lock_to_the_window():
+    """窗口用启动流程严格读取的那份配置，不再自己按默认路径读；配置锁交给窗口，由关窗流程释放。
+
+    用替身模块代替 ``control_wangbo.main``，不加载高速相机 DLL。
+    """
+    import sys
+    import types
+
+    from systems import MICROFLUIDICS
+    from systems.launcher import LaunchContext
+    from systems.microfluidics import app as microfluidics_app
+
+    window_class = mock.Mock()
+    fake_main = types.ModuleType("control_wangbo.main")
+    fake_main.MainWindow = window_class
+    config, lock = object(), object()
+    context = LaunchContext(MICROFLUIDICS, Path("E:/mf/sim_control_config.json"), config, lock)
+    with mock.patch.dict(sys.modules, {"control_wangbo.main": fake_main}):
+        window = microfluidics_app.create_main_window(context)
+
+    window_class.assert_called_once_with(config=config, config_lock=lock)
+    assert window is window_class.return_value
 
 
 def test_retired_start_script_only_points_to_the_new_launchers():

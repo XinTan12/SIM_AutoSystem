@@ -105,13 +105,9 @@ def window(app, main, monkeypatch, tmp_path):
         patch_main_window_global("save_app_config", mock.Mock()),
         patch_main_window_global("RuntimeDiagnostics", mock.Mock()),
     ):
-        # 高速相机枚举和参数文件（lastConfiguration.json）的方法在微流控 MainWindow 上；
+        # 高速相机枚举的方法在微流控 MainWindow 上；
         # 启动时刷新 SIM 设备是 SIM 方法，补在 SimMainWindow 上。
-        for name in (
-            "btn_refresh_camera_function",
-            "load_configure_settings", "save_current_settings_to_default",
-        ):
-            monkeypatch.setattr(main.MainWindow, name, mock.Mock())
+        monkeypatch.setattr(main.MainWindow, "btn_refresh_camera_function", mock.Mock())
         monkeypatch.setattr(SimMainWindow, "_refresh_initial_sim_devices", mock.Mock())
         monkeypatch.setattr(QtWidgets.QMessageBox, "warning", mock.Mock())
         # ROI 记录目录按 main.py 的 __file__ 定位：指到临时目录，不在源码目录里建当天的文件夹。

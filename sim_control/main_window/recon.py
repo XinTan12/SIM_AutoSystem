@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import PyQt5.QtWidgets as qw
 from pathlib import Path
-from sim_control.config_store import DEFAULT_RECONSTRUCTION_OUTPUT_DIR, save_app_config
+from sim_control.config_store import DEFAULT_RECONSTRUCTION_OUTPUT_DIR
 from sim_control.illumination_na import effective_reconstruction_config
 from sim_control.models import SIM_OBJECTIVES, supported_lasers_for
 
@@ -166,7 +166,7 @@ class ReconMixin:
             return
         self._persist_main_recon_config_from_ui()
         try:
-            save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+            SimMainWindow._submit_sim_config_snapshot(self)
         except Exception as exc:
             print(f"SIM recon config save failed: {exc}")
         # B6：经常驻 recon worker 的 queued slot 下发配置快照（ensure_* 内部 emit；不裸 setter）。

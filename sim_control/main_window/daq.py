@@ -6,15 +6,23 @@
 from __future__ import annotations
 
 import copy
+import logging
 from PyQt5.QtCore import QObject, QThread, Qt, pyqtSlot, QTimer
 import PyQt5.QtWidgets as qw
 import time
 from threading import Event
-from sim_control.config_store import app_config_from_dict, app_config_to_dict, save_app_config
+from sim_control.config_store import app_config_from_dict, app_config_to_dict
 from sim_control.daq_testing import DaqTestRunner, _PulseTestWorker, build_daq_test_target_items
 from sim_control.gui import populate_daq_line_combos, read_daq_config_from_line_combos
 from sim_control.models import LASER_ROLE_MAP
 from sim_control.main_window.helpers import _ConnectWorker, _GuiCallbackBridge
+from sim_control.main_window.settings import _LoadSession
+
+
+logger = logging.getLogger(__name__)
+
+DAQ_UNSYNCED_REASON = "DAQ 线位还没有同步到硬件控制，请点 Refresh 重试"
+DAQ_CONTROLS_UNSYNCED_TEXT = "DAQ 控件没有同步成功，请点 Refresh 重试"
 
 
 # 方法体里用 ``SimMainWindow.xxx(self, ...)`` 显式调用同一窗口的方法（搬家前写作
@@ -27,6 +35,239 @@ class DaqMixin:
 
     方法体从微流控主窗口原样搬来；``SimMainWindow`` 把各个混入类组合成完整的主界面。
     """
+
+    # ===================== DAQ 同步状态（第二步 C5，方案第 6 项第 6、7 步） =====================
+    # 三种状态，由 Load 的收尾和 Refresh 维护：
+    #   - “等硬件结果”：Load 的硬件命令还没处理完，DAQ 控件锁住，改值只从配置重填；
+    #   - “DAQ 控件未同步”（``_daq_controls_unsynced``）：收尾刷新控件出错，下拉框里可能还留着候选线位；
+    #   - “controller 未同步”：补同步（``_daq_resync_pending``）排队中或在途（``_daq_resync_inflight``），或失败
+    #     （``_daq_controller_desynced``）；会按 controller 当前线位出光或输出 TTL 的入口都拒绝。
+    # 状态属性都用 ``getattr`` 取默认值：测试里当 ``self`` 用的假对象没有这些属性。
+
+    def _daq_output_block_reason(self) -> str | None:
+        """“DAQ 未同步”时返回拒绝原因，否则返回 None。
+
+        会按 controller 当前线位出光或输出 TTL 的入口（找样品、宽场、正式采集等）开头调用它，
+        返回原因就拒绝（方案第二步第 6 项第 7 步“DAQ 未同步”）。状态由 Load 收尾和 Refresh 维护。
+        Load 的硬件命令还没处理完时 controller 的线位正在变，也拒绝。
+        """
+        if SimMainWindow._daq_waiting_for_load(self):
+            return "正在加载设置，DAQ 线位还没有确定，请等加载完成"
+        if SimMainWindow._daq_controller_unsynced(self):
+            return DAQ_UNSYNCED_REASON
+        return None
+
+    def _daq_sync_uses_async_command(self) -> bool:
+        """DAQ 线位要不要走后台硬件命令（真实后端 + 真实 controller）；否则同步执行。"""
+        backend = getattr(getattr(self, "sim_app_config", None), "backend", None)
+        return bool(
+            SimMainWindow._async_sim_hardware_available(self)
+            and backend is not None
+            and not bool(getattr(backend, "simulation_mode", True))
+        )
+
+    def _daq_waiting_for_load(self) -> bool:
+        """Load 处于“等硬件结果”状态。"""
+        session = getattr(self, "_load_session", None)
+        return bool(isinstance(session, _LoadSession) and session.waiting)
+
+    def _daq_controls_locked(self) -> bool:
+        """DAQ 控件现在不接受用户改动：等硬件结果，或控件没同步成功。"""
+        return bool(
+            SimMainWindow._daq_waiting_for_load(self)
+            or getattr(self, "_daq_controls_unsynced", False) is True
+        )
+
+    def _daq_controller_unsynced(self) -> bool:
+        """controller 的线位没有确认和配置一致：补同步排队、在途，或已失败。"""
+        return bool(
+            isinstance(getattr(self, "_daq_resync_pending", None), dict)
+            or getattr(self, "_daq_resync_inflight", False) is True
+            or getattr(self, "_daq_controller_desynced", False) is True
+        )
+
+    def _daq_resync_in_progress(self) -> bool:
+        """补同步还没做完：待办还在、命令在途，或它的命令线程引用还没清空。"""
+        if isinstance(getattr(self, "_daq_resync_pending", None), dict):
+            return True
+        if getattr(self, "_daq_resync_inflight", False) is True:
+            return True
+        thread = getattr(self, "_daq_resync_thread", None)
+        return thread is not None and getattr(self, "_sim_hardware_command_thread", None) is thread
+
+    def _refill_main_daq_controls_from_config(self, *, mark_unsynced: bool) -> bool:
+        """在防回环守卫下用配置重填 DAQ 控件；出错返回 False（``mark_unsynced`` 时进“DAQ 控件未同步”）。"""
+        previous_loading = bool(getattr(self, "_loading_configure_settings", False))
+        self._loading_configure_settings = True
+        try:
+            self._init_daq_module_from_config()
+            return True
+        except Exception:
+            logger.exception("用配置刷新 DAQ 控件出错")
+            if mark_unsynced:
+                SimMainWindow._mark_daq_controls_unsynced(self)
+            return False
+        finally:
+            self._loading_configure_settings = previous_loading
+
+    def _mark_daq_controls_unsynced(self) -> None:
+        """进入“DAQ 控件未同步”：线位、设备下拉框和 DAQ 测试按钮保持禁用，Refresh 作为重试入口。"""
+        self._daq_controls_unsynced = True
+        SimMainWindow._apply_daq_unsynced_widget_state(self)
+
+    def _apply_daq_unsynced_widget_state(self) -> None:
+        """“DAQ 控件未同步”时把线位、设备下拉框和测试按钮禁用，Refresh 保持可用（等硬件结果时仍锁住）。"""
+        if getattr(self, "_daq_controls_unsynced", False) is not True:
+            return
+        ui = getattr(self, "ui", None)
+        if ui is None or not hasattr(ui, "cmb_main_daq_device"):
+            return
+        for combo in getattr(self, "main_daq_line_combos", {}).values():
+            combo.setEnabled(False)
+        for name in ("cmb_main_daq_device", "cmb_main_daq_test_target", "btn_main_daq_test"):
+            widget = getattr(ui, name, None)
+            if widget is not None:
+                widget.setEnabled(False)
+        refresh = getattr(ui, "btn_main_daq_refresh", None)
+        if refresh is not None:
+            refresh.setEnabled(not getattr(self, "_sim_stage_position_closing", False)
+                               and not SimMainWindow._daq_waiting_for_load(self))
+        label = getattr(ui, "lbl_main_daq_status", None)
+        if label is not None:
+            label.setText(DAQ_CONTROLS_UNSYNCED_TEXT)
+
+    def _register_daq_resync(self, daq) -> None:
+        """登记一次补同步（把 ``daq`` 同步给 controller）并推进。"""
+        self._daq_resync_pending = {"daq": copy.deepcopy(daq)}
+        SimMainWindow._advance_pending_daq_resync(self)
+
+    def _drop_pending_daq_resync(self) -> None:
+        """丢掉还没派发的补同步（关窗时）；在途的命令不管。"""
+        self._daq_resync_pending = None
+
+    def _advance_pending_daq_resync(self):
+        """推进补同步，再看 Load 能不能收尾。
+
+        两处调用：登记待办之后；``runtime.py`` 的线程结束处理做完它现有的后续动作之后。依次判断：没有待办就
+        什么都不做；已开始关窗就丢掉待办（已确认的线位已在配置里）；命令槽位空着就派发（仿真后端当场执行）；
+        槽位被占着就等下一次线程结束。不抛异常：出错只记日志。
+        """
+        try:
+            SimMainWindow._dispatch_pending_daq_resync(self)
+        except Exception:
+            logger.exception("补同步 DAQ 线位出错")
+        try:
+            SimMainWindow._load_try_finish(self)
+        except Exception:
+            logger.exception("Load 收尾出错")
+        # Refresh 重试：补同步做完（命令线程引用也清空了）才退出“DAQ 未同步”状态。
+        if getattr(self, "_daq_resync_exit_when_done", False) is True and not SimMainWindow._daq_resync_in_progress(self):
+            self._daq_resync_exit_when_done = False
+            SimMainWindow._exit_daq_unsynced(self)
+
+    def _dispatch_pending_daq_resync(self) -> None:
+        thread = getattr(self, "_daq_resync_thread", None)
+        if thread is not None and getattr(self, "_sim_hardware_command_thread", None) is not thread:
+            self._daq_resync_thread = None
+        pending = getattr(self, "_daq_resync_pending", None)
+        if not isinstance(pending, dict):
+            return
+        if getattr(self, "_sim_stage_position_closing", False):
+            self._daq_resync_pending = None
+            return
+        if getattr(self, "_sim_hardware_command_thread", None) is not None:
+            return    # 槽位被占：等下一次线程结束
+        controller = getattr(self, "sim_acquisition_controller", None)
+        daq = copy.deepcopy(pending["daq"])
+        self._daq_resync_pending = None
+        if controller is None:
+            # controller 已不在：新建的 controller 会拿配置里的线位，没有什么要同步。
+            SimMainWindow._on_daq_resync_result(self, True, "")
+            return
+        if not SimMainWindow._daq_sync_uses_async_command(self):
+            try:
+                controller.apply_daq_config(daq)
+            except Exception as exc:
+                SimMainWindow._on_daq_resync_result(self, False, str(exc))
+                return
+            SimMainWindow._on_daq_resync_result(self, True, "")
+            return
+        self._daq_resync_inflight = True
+
+        def operation():
+            controller.apply_daq_config(daq)
+
+        def on_success(_result):
+            self._daq_resync_inflight = False
+            SimMainWindow._on_daq_resync_result(self, True, "")
+
+        def on_error(message):
+            self._daq_resync_inflight = False
+            SimMainWindow._on_daq_resync_result(self, False, str(message))
+
+        try:
+            started = SimMainWindow._start_sim_hardware_command(self, operation, on_success, on_error, "DAQ resync")
+        except Exception as exc:
+            self._daq_resync_inflight = False
+            SimMainWindow._on_daq_resync_result(self, False, f"派发同步命令时出错：{exc}")
+            return
+        if started is not True:
+            # 派发返回 False 只说明槽位刚被占：待办保留，等下一次线程结束。
+            self._daq_resync_inflight = False
+            self._daq_resync_pending = pending
+            return
+        if getattr(self, "_daq_resync_inflight", False) is True:
+            self._daq_resync_thread = getattr(self, "_sim_hardware_command_thread", None)
+
+    def _on_daq_resync_result(self, ok: bool, message: str) -> None:
+        """补同步的结局：成功清掉“controller 未同步”，失败进入（或留在）“DAQ 未同步”。"""
+        self._daq_controller_desynced = not ok
+        if not ok:
+            self._daq_resync_exit_when_done = False
+        if getattr(self, "_sim_stage_position_closing", False):
+            return
+        if not ok:
+            logger.warning("DAQ 线位同步给 controller 失败：%s", message)
+            label = getattr(getattr(self, "ui", None), "lbl_main_daq_status", None)
+            if label is not None:
+                label.setText(f"DAQ 线位同步失败：{message}。{DAQ_UNSYNCED_REASON}")
+
+    def _retry_daq_sync(self) -> None:
+        """Refresh 在“DAQ 未同步”状态下的重试入口：先从配置重填控件（不枚举设备），再把配置线位同步给
+        controller；两边都成功才退出状态，再按共用的启用条件放开。"""
+        if getattr(self, "_sim_stage_position_closing", False):
+            return
+        label = getattr(getattr(self, "ui", None), "lbl_main_daq_status", None)
+
+        def say(text):
+            if label is not None:
+                label.setText(text)
+
+        if SimMainWindow._daq_resync_in_progress(self):
+            say("DAQ 线位正在同步，请稍候。")
+            return
+        if SimMainWindow._sim_runtime_busy(self):
+            say("SIM 硬件正忙，请稍后再点 Refresh。")
+            return
+        if getattr(self, "_daq_controls_unsynced", False) is True:
+            if not SimMainWindow._refill_main_daq_controls_from_config(self, mark_unsynced=False):
+                say(DAQ_CONTROLS_UNSYNCED_TEXT)
+                return
+            self._daq_controls_unsynced = False
+        if getattr(self, "_daq_controller_desynced", False) is True:
+            self._daq_resync_exit_when_done = True
+            SimMainWindow._register_daq_resync(self, self.sim_app_config.daq)
+            return
+        SimMainWindow._exit_daq_unsynced(self)
+
+    def _exit_daq_unsynced(self) -> None:
+        """两边都同步成功：按共用的启用条件放开控件。"""
+        if getattr(self, "_daq_controls_unsynced", False) is True or SimMainWindow._daq_controller_unsynced(self):
+            return
+        SimMainWindow._restore_capture_controls(self)
+        label = getattr(getattr(self, "ui", None), "lbl_main_daq_status", None)
+        if label is not None:
+            label.setText("DAQ configuration applied.")
 
     # ===================== DAQ 模块（主 GUI 一级 DAQ 接线 + 诊断测试） =====================
     def setup_sim_daq_module(self):
@@ -132,7 +373,9 @@ class DaqMixin:
             combo.blockSignals(False)
         if hasattr(self.ui, "btn_main_daq_test"):
             self.ui.btn_main_daq_test.setEnabled(
-                combo.count() > 0 and getattr(self, "_daq_test_thread", None) is None
+                combo.count() > 0
+                and getattr(self, "_daq_test_thread", None) is None
+                and not SimMainWindow._daq_controls_locked(self)
             )
 
     def _daq_test_role_for_wavelength(self, wavelength_nm):
@@ -168,8 +411,18 @@ class DaqMixin:
         return getattr(controller, "daq_adapter", None) if controller is not None else None
 
     def _refresh_main_daq_devices(self):
-        """枚举 DAQ 设备并刷新设备下拉，随后刷新线位（点击 Refresh 时调用）。"""
+        """枚举 DAQ 设备并刷新设备下拉，随后刷新线位（点击 Refresh 时调用）。
+
+        关窗后直接返回；等 Load 的硬件结果时不动；“DAQ 未同步”时 Refresh 是重试入口（``_retry_daq_sync``）。
+        """
+        if getattr(self, "_sim_stage_position_closing", False):
+            return
         if SimMainWindow._manual_capture_owns_hardware(self) or SimMainWindow._block_during_sim_alignment(self):
+            return
+        if SimMainWindow._daq_waiting_for_load(self):
+            return
+        if getattr(self, "_daq_controls_unsynced", False) is True or SimMainWindow._daq_controller_unsynced(self):
+            SimMainWindow._retry_daq_sync(self)
             return
         adapter = self._shared_main_daq_adapter()
         if adapter is None:
@@ -218,6 +471,10 @@ class DaqMixin:
         """按当前设备枚举 port0 线位灌入 8 个角色下拉（复用 populate_daq_line_combos）。"""
         if SimMainWindow._manual_capture_owns_hardware(self):
             return
+        if getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._daq_controls_locked(self):
+            # 设备下拉框改值的路径：关窗后、等 Load 硬件结果、控件没同步成功时都只从配置重填。
+            SimMainWindow._refill_main_daq_controls_from_config(self, mark_unsynced=False)
+            return
         if SimMainWindow._sim_alignment_engaged(self):
             self._init_daq_module_from_config()
             SimMainWindow._block_during_sim_alignment(self)
@@ -259,6 +516,8 @@ class DaqMixin:
         self._apply_main_daq_lines(lines, selected_device)
 
     def _start_main_daq_refresh(self, operation, on_success):
+        if getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._daq_controls_locked(self):
+            return False
         thread = QThread(self)
         worker = _ConnectWorker(operation)
         worker.moveToThread(thread)
@@ -361,6 +620,10 @@ class DaqMixin:
             return
         if not getattr(self, "_daq_module_wired", False):
             return
+        if getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._daq_controls_locked(self):
+            # 关窗后、等 Load 的硬件结果、DAQ 控件没同步成功：改动一律还原成配置里的值，不写配置、不派发命令。
+            SimMainWindow._refill_main_daq_controls_from_config(self, mark_unsynced=False)
+            return
         if SimMainWindow._sim_alignment_engaged(self):
             self._init_daq_module_from_config()
             SimMainWindow._block_during_sim_alignment(self)
@@ -375,7 +638,7 @@ class DaqMixin:
             return
         self.sim_app_config.daq = daq_config
         try:
-            save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+            SimMainWindow._submit_sim_config_snapshot(self)
         except Exception as exc:
             print(f"SIM daq config save failed: {exc}")
         controller = getattr(self, "sim_acquisition_controller", None)
@@ -413,13 +676,26 @@ class DaqMixin:
             refresh_summary()
 
     def _set_main_daq_inputs_enabled(self, enabled):
-        """启用/禁用 DAQ 模块输入控件（测试按钮除外，运行期作取消按钮保持可点）。"""
+        """启用/禁用 DAQ 模块输入控件（测试按钮除外，运行期作取消按钮保持可点）。
+
+        “DAQ 控件未同步”时，启用只放开 Refresh（重试入口）：线位、设备下拉框、测试目标和测试按钮保持禁用。
+        """
+        enabled = bool(enabled)
+        controls_ok = enabled and getattr(self, "_daq_controls_unsynced", False) is not True
         for combo in self.main_daq_line_combos.values():
-            combo.setEnabled(bool(enabled))
-        for name in ("cmb_main_daq_device", "btn_main_daq_refresh", "cmb_main_daq_test_target"):
+            combo.setEnabled(controls_ok)
+        for name, value in (
+            ("cmb_main_daq_device", controls_ok),
+            ("btn_main_daq_refresh", enabled),
+            ("cmb_main_daq_test_target", controls_ok),
+        ):
             widget = getattr(self.ui, name, None)
             if widget is not None:
-                widget.setEnabled(bool(enabled))
+                widget.setEnabled(value)
+        if enabled and not controls_ok:
+            test_button = getattr(self.ui, "btn_main_daq_test", None)
+            if test_button is not None:
+                test_button.setEnabled(False)
 
     def on_main_daq_test_clicked(self):
         """运行 DAQ 测试：运行中再点为取消；否则按 B1 安全互锁后台执行选中测试。"""
@@ -430,6 +706,14 @@ class DaqMixin:
                 worker.cancel()
             self.ui.btn_main_daq_test.setEnabled(False)
             self.ui.lbl_main_daq_status.setText("Cancelling DAQ test...")
+            return
+        # 新测试：关窗后不再启动；等 Load 的硬件结果或控件没同步成功时直接拒绝（它从下拉框读线位）。
+        if getattr(self, "_sim_stage_position_closing", False):
+            return
+        if SimMainWindow._daq_controls_locked(self):
+            self.ui.lbl_main_daq_status.setText(
+                "DAQ 线位正在加载，请稍后再测试。" if SimMainWindow._daq_waiting_for_load(self) else DAQ_CONTROLS_UNSYNCED_TEXT
+            )
             return
         if SimMainWindow._block_during_sim_alignment(self):
             return
@@ -589,12 +873,16 @@ class DaqMixin:
         self.update_sim_slm_controls()
         if hasattr(self.ui, "btn_main_daq_test"):
             self.ui.btn_main_daq_test.setText(getattr(self, "_daq_test_btn_text", "Test"))
-            self.ui.btn_main_daq_test.setEnabled(True)
+            self.ui.btn_main_daq_test.setEnabled(not SimMainWindow._daq_controls_locked(self))
         self._set_main_daq_inputs_enabled(True)
-        # B1：测试前若暂停了 live preview，结束后安全恢复。
+        # B1：测试前若暂停了 live preview，结束后安全恢复（已开始关窗就不再启动预览）。
         if getattr(self, "_daq_test_resume_preview", False):
             self._daq_test_resume_preview = False
-            if self.sim_camera_connected and not self.sim_acquisition_in_progress:
+            if (
+                self.sim_camera_connected
+                and not self.sim_acquisition_in_progress
+                and not getattr(self, "_sim_stage_position_closing", False)
+            ):
                 self.start_sim_preview()
         delete_later = getattr(thread, "deleteLater", None)
         if callable(delete_later):

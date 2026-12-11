@@ -559,19 +559,42 @@ class ReconstructionConfig:
 
 
 @dataclass
+class SaveSettings:
+    """存图设置：保存文件夹、文件名后缀、起始号和下一个号（schema v25 新增）。
+
+    这几项原来存在共用的 ``lastConfiguration.json`` 的 ``sim_save_*`` 里，v25 起放进各系统自己的配置。
+
+    维护要点：
+        - ``folder`` 是相对路径时由窗口按仓库根解析；空字符串也表示默认文件夹。
+        - ``start_number`` / ``next_number`` 都是不小于 1 的整数；存图文件名以编号开头。
+    """
+    folder: str = "data/sim_9frames"
+    suffix: str = ""
+    start_number: int = 1
+    next_number: int = 1
+
+
+@dataclass
 class AppConfig:
     """聚合 SIM GUI 的完整配置，是 JSON 配置读写和界面同步的根对象。
 
     职责：
-        - 持有四个子配置（``daq`` / ``camera`` / ``timing`` / ``backend``）。
+        - 持有各子配置（``daq`` / ``camera`` / ``timing`` / ``backend`` / ``led_power`` /
+          ``z_scan`` / ``reconstruction``）。
         - 记录用户级选择（``selected_laser_nm`` / ``selected_running_order`` /
           ``pattern_files``）、机器与系统身份（``red_laser_nm`` / ``system``）和元信息
           （``config_version`` / ``config_path``）。
+        - 存图设置 ``save``（schema v25 新增，见 ``SaveSettings``）。
+        - 系统专用参数 ``system_settings``（schema v25 新增）：一个 JSON 对象，共用核心只原样
+          读写、不解释内容；微流控把它的界面参数放在这里，FLM 现在为空。
         - 提供 ``resolved_config_path()`` 帮调用方拿到合法 ``Path``。
 
     维护要点：
         - ``config_version`` 升一档时务必在 ``config_store._MIGRATIONS`` 加迁移函数。
-        - ``config_path`` 用作"上次保存的位置"提示，不参与 JSON schema 校验。
+        - ``config_path`` 用作"上次保存的位置"提示，不写进 JSON，也不参与严格读取的字段检查。
+        - 字段的类型注解同时是严格读取（``config_store.check_raw_app_config``）检查原始 JSON 的
+          依据：新增字段用那里认得的类型（数据类、str、int、float、bool、``X | None``、
+          ``list[X]``、``tuple[...]``、``dict``）。
     """
     daq: DaqLineConfig = field(default_factory=DaqLineConfig)
     camera: CameraConfig = field(default_factory=CameraConfig)
@@ -591,10 +614,14 @@ class AppConfig:
     # 决定用哪套入口、配置文件和以后的系统专用代码；第四路红光波长仍由 ``red_laser_nm`` 决定。
     # 共用核心只校验格式（``config_store.app_config_from_dict``），系统登记表在 ``systems/``。
     system: str = DEFAULT_SYSTEM
+    # 存图设置（schema v25 新增）：保存文件夹、文件名后缀、起始号和下一个号。
+    save: SaveSettings = field(default_factory=SaveSettings)
+    # 系统专用参数（schema v25 新增）：共用核心只原样读写（深拷贝），内容由各系统自己检查和解释。
+    system_settings: dict = field(default_factory=dict)
     # 默认值必须与 ``config_store.CURRENT_CONFIG_VERSION`` 保持一致（由
     # ``test_legacy_sim_config_migration`` 钉死）；写盘路径 ``app_config_to_dict``
     # 另有强制兜底，即使此处漂移也不会写出过期版本号。
-    config_version: int = 24
+    config_version: int = 25
     config_path: str = ""
 
     def resolved_config_path(self) -> Path | None:

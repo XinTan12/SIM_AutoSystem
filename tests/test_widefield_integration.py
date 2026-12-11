@@ -374,10 +374,14 @@ def test_gui_waits_for_preview_and_uses_click_time_snapshot(app, monkeypatch, tm
     host.sync_sim_camera_config_from_ui.assert_called_once_with(save_to_disk=False)
     controller.start_widefield_acquisition.assert_not_called()
     assert host._widefield_preparing == "preview"
+    # 检查通过的那一刻就预留编号（后面等关光和停预览时会处理界面事件），文件夹、后缀也记进快照。
+    host._reserve_next_sim_save_spec.assert_called_once()
 
     config.camera.exposure_us = 3333
     config.reconstruction.objective_id = "wi_60x"
     assert window._launch_widefield_worker(host)
+    # 启动时直接用快照里的编号，不再预留第二个。
+    host._reserve_next_sim_save_spec.assert_called_once()
     capture_call = controller.start_widefield_acquisition.call_args
     assert capture_call.args[0].camera.exposure_us == 1375
     assert capture_call.kwargs["z_scan_config"].enabled is z_scan_enabled

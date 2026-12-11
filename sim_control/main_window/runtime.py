@@ -5,10 +5,14 @@
 
 from __future__ import annotations
 
+import copy
+import threading
+
+from PyQt5 import sip
 from PyQt5.QtCore import QObject, QThread, Qt, pyqtSlot, QTimer
 import PyQt5.QtWidgets as qw
 from pathlib import Path
-from sim_control.config_store import app_config_from_dict, app_config_to_dict, save_app_config
+from sim_control.config_store import app_config_from_dict, app_config_to_dict
 from sim_control.controller import SimAcquisitionController
 from sim_control.gui import create_camera_adapter_for_backend, create_daq_adapter_for_backend
 from sim_control.models import supported_lasers_for
@@ -19,6 +23,70 @@ from sim_control.main_window.helpers import (
     _ConnectWorker,
     _GuiCallbackBridge,
 )
+
+
+# 硬件命令线程“标为运行却一直没开始执行”的等待时间（毫秒）；到时仍没开始就作废。测试里可以改小。
+_SIM_HARDWARE_COMMAND_START_TIMEOUT_MS = 2000
+# 合成的出错信息前缀：线程没能启动，命令没有执行（硬件没有被碰过）。
+SIM_HARDWARE_COMMAND_NOT_STARTED_MESSAGE = "SIM 硬件命令线程没有启动，命令未执行"
+
+
+def _create_sim_hardware_command_thread(parent):
+    """建硬件命令线程；单独成函数，测试用它换成“不启动”的线程替身。"""
+    return QThread(parent)
+
+
+class _SimHardwareDispatch:
+    """一次硬件命令派发的记录：worker 有没有开始执行，以及结果有没有被认领。
+
+    状态三种：待定（线程已建，worker 还没开始）、运行（worker 已开始，操作将要或正在执行）、
+    作废（线程没能启动，命令不会执行）。状态由一把锁保护：worker 线程开始时把待定改成运行，
+    界面线程发现线程没起来时把待定改成作废，两者只有一个成立——作废之后 worker 不会再碰硬件，
+    已经开始执行的也不会被作废。``claimed`` 只在界面线程里读写：真实回调到达或作废的那一刻
+    先到的认领，另一条路径的结果丢弃，保证每次派发只处理一次完成。
+    """
+
+    PENDING = "pending"
+    RUNNING = "running"
+    VOID = "void"
+
+    def __init__(self, thread, on_error=None, title=""):
+        self.thread = thread
+        self.on_error = on_error
+        self.title = title
+        self.claimed = False
+        self._lock = threading.Lock()
+        self._state = self.PENDING
+
+    def begin(self) -> bool:
+        """worker 线程开始执行时调用：待定 → 运行；已作废则返回 ``False``，不得执行操作。"""
+        with self._lock:
+            if self._state == self.PENDING:
+                self._state = self.RUNNING
+            return self._state == self.RUNNING
+
+    def void_if_pending(self) -> bool:
+        """界面线程发现线程没起来时调用：待定 → 作废；已经开始执行则返回 ``False``。"""
+        with self._lock:
+            if self._state == self.PENDING:
+                self._state = self.VOID
+                return True
+            return False
+
+    @property
+    def is_pending(self) -> bool:
+        with self._lock:
+            return self._state == self.PENDING
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._state == self.RUNNING
+
+    @property
+    def is_void(self) -> bool:
+        with self._lock:
+            return self._state == self.VOID
 
 
 # 方法体里用 ``SimMainWindow.xxx(self, ...)`` 显式调用同一窗口的方法（搬家前写作
@@ -52,6 +120,9 @@ class RuntimeMixin:
 
     def _start_sim_device_refresh(self, kind, operation, show_dialog_on_error=False):
         """在共享 controller 上串行执行一次真实设备枚举。"""
+        # 关窗开始后不再启动枚举 worker。
+        if getattr(self, "_sim_stage_position_closing", False):
+            return False
         if getattr(self, "_sim_device_refresh_thread", None) is not None:
             return False
         kind = str(kind)
@@ -137,51 +208,133 @@ class RuntimeMixin:
             self.update_sim_slm_controls()
 
     def _start_sim_hardware_command(self, operation, on_success, on_error, title):
-        """串行提交一次真实 SIM 硬件命令，GUI 只处理完成信号。"""
+        """串行提交一次真实 SIM 硬件命令，GUI 只处理完成信号。
+
+        只在命令槽位被占时返回 ``False``，之后不会有任何回调；其余情况都返回 ``True``，并保证之后
+        恰好一次完成回调（``on_success(result)`` 或 ``on_error(message)``）和恰好一次线程结束处理。
+        线程没能启动（登记引用之后、``thread.start()`` 之前抛错；``start()`` 返回后线程不在运行；
+        标为运行却一直没开始执行）时不抛异常，当作“命令立即出错”：引用照旧登记，随后先投递出错回调、
+        再投递线程结束处理，调用方沿用各自的出错处理。
+        """
         if getattr(self, "_sim_hardware_command_thread", None) is not None:
             return False
-        thread = QThread(self)
-        worker = _ConnectWorker(operation)
+        thread = _create_sim_hardware_command_thread(self)
+        record = _SimHardwareDispatch(thread, on_error=on_error, title=title)
+
+        def _guarded_operation():
+            # worker 线程一开始执行就在锁内把待定改成运行；已经作废就不执行操作。
+            if not record.begin():
+                raise RuntimeError(
+                    f"{SIM_HARDWARE_COMMAND_NOT_STARTED_MESSAGE}：线程迟到启动，命令已作废"
+                )
+            return operation()
+
+        worker = _ConnectWorker(_guarded_operation)
         worker.moveToThread(thread)
         self._sim_hardware_command_thread = thread
         self._sim_hardware_command_worker = worker
-        self.update_sim_slm_controls()
+        self._sim_hardware_command_dispatch = record
+        try:
+            self.update_sim_slm_controls()
 
-        def _success(result):
-            try:
-                on_success(result)
-            except Exception as exc:
-                print(f"SIM {title} completion handling failed: {exc}")
+            def _success(result):
+                if record.claimed:
+                    return
+                record.claimed = True
+                try:
+                    on_success(result)
+                except Exception as exc:
+                    print(f"SIM {title} completion handling failed: {exc}")
 
-        def _error(message):
-            on_error(str(message))
+            def _error(message):
+                if record.claimed:
+                    return
+                record.claimed = True
+                on_error(str(message))
 
-        def _on_finished():
-            thread.quit()
-            QTimer.singleShot(
-                0,
-                lambda thread=thread: SimMainWindow._poll_sim_hardware_command_thread_finished(self, thread),
+            def _on_finished():
+                thread.quit()
+                QTimer.singleShot(
+                    0,
+                    lambda thread=thread: SimMainWindow._poll_sim_hardware_command_thread_finished(self, thread),
+                )
+
+            bridge_parent = self if isinstance(self, QObject) else None
+            bridge = _GuiCallbackBridge(
+                on_success=_success,
+                on_error=_error,
+                on_finished=_on_finished,
+                parent=bridge_parent,
             )
+            self._sim_hardware_command_bridge = bridge
+            worker.signal_success.connect(bridge.slot_success)
+            worker.signal_error.connect(bridge.slot_error)
+            worker.signal_finished.connect(bridge.slot_finished)
+            worker.signal_finished.connect(thread.quit, Qt.DirectConnection)
+            thread.finished.connect(worker.deleteLater)
+            thread.started.connect(worker.run)
+            thread.start()
+        except Exception as exc:
+            SimMainWindow._fail_sim_hardware_command_launch(self, record, f"启动线程时出错：{exc}")
+            return True
+        if not thread.isRunning():
+            # Qt 5 的 Windows 实现建线程失败时只记告警、把线程标成已结束就返回，之后不会有 finished。
+            # worker 已经开始执行的（线程极短就跑完）状态是“运行”，不会被误判。
+            SimMainWindow._fail_sim_hardware_command_launch(self, record, "start() 返回后线程不在运行")
+        elif record.is_pending:
+            # ResumeThread() 失败时 isRunning() 仍为真，线程一直挂起；2 秒兜底，误判（线程只是调度得慢）
+            # 也安全：硬件操作不执行，按命令出错处理。
+            QTimer.singleShot(
+                int(_SIM_HARDWARE_COMMAND_START_TIMEOUT_MS),
+                lambda: SimMainWindow._check_sim_hardware_command_started(self, record),
+            )
+        return True
 
-        bridge_parent = self if isinstance(self, QObject) else None
-        bridge = _GuiCallbackBridge(
-            on_success=_success,
-            on_error=_error,
-            on_finished=_on_finished,
-            parent=bridge_parent,
+    def _check_sim_hardware_command_started(self, record):
+        """超时兜底：线程标为运行，到时 worker 仍没开始执行，就作废这次命令。"""
+        SimMainWindow._fail_sim_hardware_command_launch(
+            self,
+            record,
+            f"线程已标为运行，但 {_SIM_HARDWARE_COMMAND_START_TIMEOUT_MS / 1000:g} 秒内 worker 没有开始执行",
         )
-        self._sim_hardware_command_bridge = bridge
-        worker.signal_success.connect(bridge.slot_success)
-        worker.signal_error.connect(bridge.slot_error)
-        worker.signal_finished.connect(bridge.slot_finished)
-        worker.signal_finished.connect(thread.quit, Qt.DirectConnection)
-        thread.finished.connect(worker.deleteLater)
-        thread.started.connect(worker.run)
-        thread.start()
+
+    def _fail_sim_hardware_command_launch(self, record, reason):
+        """作废一次没能启动的派发，并投递“命令立即出错”：先出错回调，再线程结束处理。
+
+        作废的这一刻就认领结果，不等合成回调真正投递：之后线程万一真的跑起来，真实回调到达时被丢弃。
+        已经开始执行的（状态不是待定）不处理，返回 ``False``。
+        """
+        if not record.void_if_pending():
+            return False
+        record.claimed = True
+        message = f"{SIM_HARDWARE_COMMAND_NOT_STARTED_MESSAGE}：{reason}"
+        thread = record.thread
+
+        def _window_gone():
+            return isinstance(self, QObject) and sip.isdeleted(self)
+
+        def _deliver_finished():
+            if _window_gone():
+                return
+            SimMainWindow._on_sim_hardware_command_thread_finished(self, thread)
+
+        def _deliver_error():
+            if _window_gone():
+                return
+            try:
+                if record.on_error is not None:
+                    record.on_error(message)
+            except Exception as exc:
+                print(f"SIM {record.title} launch failure handling failed: {exc}")
+            finally:
+                QTimer.singleShot(0, _deliver_finished)
+
+        QTimer.singleShot(0, _deliver_error)
         return True
 
     def _poll_sim_hardware_command_thread_finished(self, thread):
         if getattr(self, "_sim_hardware_command_thread", None) is not thread:
+            SimMainWindow._poll_retained_sim_hardware_command_thread(self, thread)
             return
         if thread.isRunning():
             QTimer.singleShot(
@@ -191,39 +344,111 @@ class RuntimeMixin:
             return
         self._on_sim_hardware_command_thread_finished(thread)
 
+    def _poll_retained_sim_hardware_command_thread(self, thread):
+        """保留列表里的线程日后真的跑完了：移出列表并销毁（它们没碰过硬件）。"""
+        retained = getattr(self, "_sim_hardware_command_retained", None)
+        if not retained:
+            return
+        entry = next((item for item in retained if item[0] is thread), None)
+        if entry is None:
+            return
+        if sip.isdeleted(thread):
+            retained.remove(entry)
+            return
+        if thread.isRunning():
+            QTimer.singleShot(
+                10,
+                lambda thread=thread: SimMainWindow._poll_retained_sim_hardware_command_thread(self, thread),
+            )
+            return
+        retained.remove(entry)
+        thread.deleteLater()
+        SimMainWindow._delete_sim_hardware_command_bridge(entry[2])
+
+    @staticmethod
+    def _delete_sim_hardware_command_bridge(bridge):
+        if isinstance(bridge, QObject) and not sip.isdeleted(bridge):
+            bridge.deleteLater()
+
+    def _release_sim_hardware_command_thread(self, thread, worker, bridge, record):
+        """命令槽位清空后处理线程对象：正常销毁，或者（线程其实还挂着）移进保留列表。
+
+        前两种没能启动的线程没有运行，同步删除线程对象，并把已移到它名下的 worker 拉回当前线程后删除
+        （worker 的 ``deleteLater`` 在没有事件循环的线程里不会执行）。第三种线程标为运行，析构它会让 Qt 中止进程
+        （“QThread: Destroyed while thread is still running”）：去掉父对象、交给 C++，窗口销毁和进程
+        退出时都不析构；它日后真的跑起来，worker 看到作废就不执行操作，线程结束后再销毁。
+        """
+        if record is not None and record.is_void and thread.isRunning():
+            retained = getattr(self, "_sim_hardware_command_retained", None)
+            if retained is None:
+                retained = []
+                self._sim_hardware_command_retained = retained
+            thread.setParent(None)
+            sip.transferto(thread, None)
+            if isinstance(worker, QObject):
+                sip.transferto(worker, None)
+            retained.append((thread, worker, bridge, record))
+            return
+        if record is not None and record.is_void:
+            # 线程从没运行（或作废后才跑完）。worker 已移到这个线程：线程没有事件循环，worker 的
+            # deleteLater 不会执行，Python 回收时 PyQt 对“不在当前线程”的对象也只会再排一个 deleteLater，
+            # C++ 对象会一直留着。线程没运行，没有任何人再碰它们：先同步删线程（对象就没有线程归属了），
+            # 再把 worker 拉回当前线程，直接删。
+            if not sip.isdeleted(thread):
+                sip.delete(thread)
+            if isinstance(worker, QObject) and not sip.isdeleted(worker):
+                worker.moveToThread(QThread.currentThread())
+                sip.delete(worker)
+        else:
+            thread.deleteLater()
+        SimMainWindow._delete_sim_hardware_command_bridge(bridge)
+
     def _on_sim_hardware_command_thread_finished(self, thread):
         if getattr(self, "_sim_hardware_command_thread", None) is not thread:
             return
+        worker = getattr(self, "_sim_hardware_command_worker", None)
+        bridge = getattr(self, "_sim_hardware_command_bridge", None)
+        record = getattr(self, "_sim_hardware_command_dispatch", None)
+        if record is not None and getattr(record, "thread", None) is not thread:
+            record = None
         self._sim_hardware_command_thread = None
         self._sim_hardware_command_worker = None
         self._sim_hardware_command_bridge = None
+        self._sim_hardware_command_dispatch = None
         preview_cancel = getattr(self, "_sim_preview_activation_cancel", None)
         self._sim_preview_activation_cancel = None
-        thread.deleteLater()
-        deferred_live_stop = getattr(self, "_sim_live_stop_pending", False)
-        if deferred_live_stop:
-            self.stop_immediate_live_mode()
-            if self._sim_hardware_command_thread is not None:
-                return
-        self.update_sim_camera_action_buttons()
-        self.update_sim_slm_controls()
-        if getattr(self, "_sim_stage_position_closing", False):
-            # 即使等待超时，迟到的激活完成也必须触发关光。
-            if SimMainWindow._sim_alignment_engaged(self) and not getattr(self, "_sim_alignment_fault", False):
-                SimMainWindow._request_sim_alignment(self, None)
-                return
-            if not SimMainWindow._sim_alignment_engaged(self) and getattr(self, "_close_retry_timeout_reported", False):
-                self._close_retry_started_at = None
-                self._close_retry_timeout_reported = False
-            SimMainWindow._schedule_close_retry(self, delay_ms=50)
-        elif getattr(self, "_sim_alignment_disconnect_pending", False):
-            SimMainWindow.toggle_sim_slm_connection(self)
-        elif getattr(self, "_widefield_preparing", None) == "illumination":
-            SimMainWindow._continue_widefield_after_illumination(self)
-        elif not deferred_live_stop and preview_cancel is not None and preview_cancel.is_set():
-            self.stop_immediate_live_mode()
+        SimMainWindow._release_sim_hardware_command_thread(self, thread, worker, bridge, record)
+        try:
+            deferred_live_stop = getattr(self, "_sim_live_stop_pending", False)
+            if deferred_live_stop:
+                self.stop_immediate_live_mode()
+                if self._sim_hardware_command_thread is not None:
+                    return
+            self.update_sim_camera_action_buttons()
+            self.update_sim_slm_controls()
+            if getattr(self, "_sim_stage_position_closing", False):
+                # 即使等待超时，迟到的激活完成也必须触发关光。
+                if SimMainWindow._sim_alignment_engaged(self) and not getattr(self, "_sim_alignment_fault", False):
+                    SimMainWindow._request_sim_alignment(self, None)
+                    return
+                if not SimMainWindow._sim_alignment_engaged(self) and getattr(self, "_close_retry_timeout_reported", False):
+                    self._close_retry_started_at = None
+                    self._close_retry_timeout_reported = False
+                SimMainWindow._schedule_close_retry(self, delay_ms=50)
+            elif getattr(self, "_sim_alignment_disconnect_pending", False):
+                SimMainWindow.toggle_sim_slm_connection(self)
+            elif getattr(self, "_widefield_preparing", None) == "illumination":
+                SimMainWindow._continue_widefield_after_illumination(self)
+            elif not deferred_live_stop and preview_cancel is not None and preview_cancel.is_set():
+                self.stop_immediate_live_mode()
+        finally:
+            # 做完上面这些后续动作（关光重试、待断开的 SLM、宽场续步等）之后，推进补同步（命令槽位已清空）；
+            # 同一处也推动进行中的 Load 收尾（C5）。上面任何一个分支提前返回都要走到这里。
+            SimMainWindow._advance_pending_daq_resync(self)
 
     def btn_sCMOS_refresh_function(self):
+        if getattr(self, "_sim_stage_position_closing", False):
+            return
         self.refresh_sim_camera_devices(show_dialog_on_error=True)
 
     def _sim_runtime_busy(self):
@@ -474,6 +699,8 @@ class RuntimeMixin:
         )
         self.sim_acquisition_controller.z_scan_config = self.sim_app_config.z_scan
         self.sim_acquisition_controller.reconstruction_config = self.sim_app_config.reconstruction
+        # 新建（或重建）的 controller 一开始就用配置里的 DAQ 线位，不再停在默认线位上等改下拉框或 Load。
+        SimMainWindow._apply_configured_daq_to_new_controller(self, self.sim_acquisition_controller)
         self.sim_acquisition_controller.signal_status_changed.connect(self.slot_handle_sim_acquisition_status)
         shutdown_signal = getattr(self.sim_acquisition_controller, "signal_shutdown_finished", None)
         if shutdown_signal is not None and hasattr(shutdown_signal, "connect"):
@@ -510,6 +737,17 @@ class RuntimeMixin:
         self.sim_preview_backend_signature = signature
         if hasattr(self, "sim_stage_position_timer") and not self.sim_stage_position_timer.isActive():
             self.sim_stage_position_timer.start()
+
+    def _apply_configured_daq_to_new_controller(self, controller):
+        """把配置 DAQ 段的深拷贝交给刚建好的 controller。
+
+        ``apply_daq_config`` 只做校验、赋值和发一个状态信号，不碰硬件；此时状态信号还没接线。
+        校验失败（正式配置已经过严格读取，只会出现在手工构造的配置里）就打印一行日志，保持默认线位。
+        """
+        try:
+            controller.apply_daq_config(copy.deepcopy(self.sim_app_config.daq))
+        except Exception as exc:
+            print(f"SIM controller DAQ line config rejected, keeping default lines: {exc}")
 
     def detect_real_sim_hardware(self, probe_camera=True):
         backend = self.sim_app_config.backend
@@ -552,7 +790,7 @@ class RuntimeMixin:
         if app_config_to_dict(updated_config) != app_config_to_dict(self.sim_app_config):
             self.sim_app_config = updated_config
             if save_to_disk:
-                save_app_config(self.sim_app_config, self.sim_app_config.config_path)
+                SimMainWindow._submit_sim_config_snapshot(self)
         else:
             self.sim_app_config = updated_config
         return camera_devices, slm_devices, daq_devices

@@ -85,6 +85,7 @@ from .config_store import (
     app_config_to_dict,
     default_config_path,
     load_app_config,
+    load_app_config_strict,
     save_app_config,
     validate_app_config,
 )
@@ -387,11 +388,23 @@ class SimControlWindow(QMainWindow):
     signal_reconstruction_config_changed = pyqtSignal(object)
     signal_reconstruction_shutdown_requested = pyqtSignal()
 
-    def __init__(self, config_path: str | None = None, parent: QWidget | None = None):
+    def __init__(
+        self,
+        config_path: str | None = None,
+        parent: QWidget | None = None,
+        *,
+        config: AppConfig | None = None,
+    ):
         # 1) 调父类构造让 QMainWindow 接管生命周期。
         super().__init__(parent)
-        # 2) 加载配置；缺失文件 ``load_app_config`` 会自建默认。
-        self.config = load_app_config(config_path or default_config_path())
+        # 2) 给了已经严格读取的配置（独立 SIM 采集 GUI 入口）就直接用，``config_path`` 只用来记保存位置；
+        #    没给照旧加载，缺失文件 ``load_app_config`` 会自建默认。
+        if config is not None:
+            self.config = config
+            if config_path:
+                self.config.config_path = str(config_path)
+        else:
+            self.config = load_app_config(config_path or default_config_path())
         self.config.selected_running_order = ""
         # 3) 创建采集控制器并接管所有硬件 adapter（真实/仿真由 backend 决定）。
         self.controller = SimAcquisitionController(
@@ -877,8 +890,13 @@ class SimControlWindow(QMainWindow):
 
     @_catch_to_error
     def _load_config_from_disk(self) -> None:
-        """Load Config 按钮：从磁盘重读配置 → 写回控件 → 刷新线位。"""
-        self.config = load_app_config(self.config.config_path or default_config_path())
+        """Load Config 按钮：严格重读磁盘配置 → 写回控件 → 刷新线位。
+
+        文件缺失、版本不对或内容不合格时 ``load_app_config_strict`` 抛 ``StrictConfigError``，
+        经 ``_catch_to_error`` 报到错误标签；此时 ``self.config`` 和控件都不变，也不新建文件。
+        """
+        config = load_app_config_strict(self.config.config_path or default_config_path())
+        self.config = config
         self.config.selected_running_order = ""
         self.controller.red_laser_nm = int(self.config.red_laser_nm)
         self.controller.z_scan_config = self.config.z_scan
