@@ -357,10 +357,10 @@ class SaveIdentityReadInsideTheLockTests(G1Base):
 
             @contextlib.contextmanager
             def recording_acquire(path):
-                with real_acquire(path):
+                with real_acquire(path) as lock:
                     events.append("lock acquired")
                     try:
-                        yield
+                        yield lock
                     finally:
                         events.append("lock released")
 
@@ -384,10 +384,10 @@ class SaveIdentityReadInsideTheLockTests(G1Base):
 
             @contextlib.contextmanager
             def recording_acquire(path):
-                with real_acquire(path):
+                with real_acquire(path) as lock:
                     events.append("lock acquired")
                     try:
-                        yield
+                        yield lock
                     finally:
                         events.append("lock released")
 

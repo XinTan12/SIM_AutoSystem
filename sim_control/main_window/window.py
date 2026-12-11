@@ -907,28 +907,31 @@ class SimMainWindow(
         """生成并提交最终快照；成功后封口。顺序是先提交、后恢复写盘线程：暂停期间排着的旧快照被取代。"""
         writer = self._config_writer
         sealed_now = True
+        version = None
+        failure = ""
         try:
             snapshot = SimMainWindow._build_sim_config_snapshot(self)
+            # ``submit`` 先深拷贝快照，它抛错与生成失败同样处理：不能让异常穿出关窗回调、留下一份没人核对的“未提交”状态。
+            version = writer.submit(snapshot)
         except Exception as exc:
-            logger.exception("关窗时生成配置快照失败")
-            state.version = None
-            state.outcome = "failed"
-            state.reason = f"生成最终配置快照失败：{exc}"
+            logger.exception("关窗时生成或提交配置快照失败")
+            failure = f"生成或提交最终配置快照失败：{exc}"
             # 没有新快照：暂停期间排着的旧快照可能带着没确认的线位，不能让它落盘。
             writer.discard_pending()
             sealed_now = False
         else:
-            version = writer.submit(snapshot)
             if version is None:
-                state.version = None
-                state.outcome = "failed"
-                state.reason = "配置写盘线程已封口或已停止，最终配置没有交给它。"
+                failure = "配置写盘线程已封口或已停止，最终配置没有交给它。"
                 # 与生成失败一样：暂停期间排着的旧快照可能带着没确认的线位，恢复写盘前先丢掉。
                 writer.discard_pending()
-            else:
-                state.version = version
-                state.outcome = None
-                state.reason = ""
+        if failure:
+            state.version = None
+            state.outcome = "failed"
+            state.reason = failure
+        else:
+            state.version = version
+            state.outcome = None
+            state.reason = ""
         if writer.paused:
             writer.resume()
         if sealed_now:

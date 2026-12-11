@@ -101,15 +101,21 @@ class RuntimeMixin:
     """
 
     def refresh_sim_settings_summary(self):
-        sim_config = app_config_from_dict(app_config_to_dict(self.sim_app_config))
-        runtime_timing = dict(getattr(self, "sim_runtime_timing_snapshot", {}) or {})
-        self.ui.pte_simSummary.setPlainText(
-            build_sim_settings_summary(
+        # 严格读取只查格式和控件收得下的范围，不查业务范围：业务上不合法的值（不在预设表里的 Z-Scan 曝光预设、
+        # 负的采样率等）可能让摘要生成抛错。这里不外抛，不能让建窗或 Load 回填因此中断；
+        # 摘要框里写明原因，正式采集前 worker 仍会用 ``validate_app_config`` 拒绝这些设置。
+        try:
+            sim_config = app_config_from_dict(app_config_to_dict(self.sim_app_config))
+            runtime_timing = dict(getattr(self, "sim_runtime_timing_snapshot", {}) or {})
+            text = build_sim_settings_summary(
                 sim_config,
                 runtime_timing=runtime_timing,
                 z_scan_timing_records=SimMainWindow.get_sim_zscan_timing_records(self),
             )
-        )
+        except Exception as exc:
+            print(f"SIM settings summary failed: {type(exc).__name__}: {exc}")
+            text = f"SIM 设置摘要生成失败：{type(exc).__name__}: {exc}。正式采集前会再检查这些设置。"
+        self.ui.pte_simSummary.setPlainText(text)
 
     def _refresh_initial_sim_devices(self):
         self.refresh_sim_camera_devices()

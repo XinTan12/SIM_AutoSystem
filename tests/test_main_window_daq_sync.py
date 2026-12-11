@@ -834,6 +834,36 @@ class RefillFailureTests(SyncBase):
             self.assertNotIn("没有同步成功", ui.lbl_main_daq_status.text())
 
 
+class ResyncRefilledFlagTests(SyncBase):
+    def test_a_failed_resync_recomputes_the_test_button_after_an_edit_was_reverted_during_it(self):
+        """补同步在途时改线位被还原（重填把测试按钮当“已锁住”禁用），随后补同步失败：
+
+        Refresh 的“做完就退出”此时没有登记，只有 ``_daq_resync_refilled`` 能让测试按钮按当前状态重算。
+        按 ``_refresh_main_daq_test_targets`` 的条件：只有“控件未同步 / 等 Load / 补同步在途”会锁住按钮，
+        controller 未同步（补同步失败）本身不锁，所以失败后测试按钮应当可用。
+        """
+        with async_world(self.root) as (world, controller):
+            window = world.window
+            ui = window.ui
+            self.make_config_b_controller_a(world, controller)
+            self.assertTrue(ui.btn_main_daq_test.isEnabled())
+            gate = Gate(controller, "apply_daq_config", fail="设备被占用")
+            self.addCleanup(gate.stop)
+            SimMainWindow._register_daq_resync(window, window.sim_app_config.daq)
+            self.assertTrue(wait_for_qt_condition(gate.entered.is_set))
+            self.assertTrue(SimMainWindow._daq_resync_in_progress(window))
+            # 在途时改线位：被还原回配置，测试按钮因“已锁住”被禁用。
+            edit_line(window, "slm_enable_line", f"{BASE_DEVICE}/port0/line14")
+            self.assertEqual(window.main_daq_line_combos["slm_enable_line"].currentText(), LINE_13)
+            self.assertFalse(ui.btn_main_daq_test.isEnabled())
+            self.assertIsNot(getattr(window, "_daq_resync_exit_when_done", False), True, "这个场景没有 Refresh 的“做完就退出”")
+            gate.release()
+            wait_slot_empty(window)
+            self.assertTrue(wait_for_qt_condition(lambda: window._daq_controller_desynced is True))
+            self.assertFalse(SimMainWindow._daq_resync_in_progress(window))
+            self.assertTrue(ui.btn_main_daq_test.isEnabled(), "补同步失败后按钮应按当前状态重算")
+
+
 class SettleForCloseTests(SyncBase):
     def test_settle_with_a_pending_command_keeps_the_confirmed_lines_and_does_not_resume_the_writer(self):
         path = self.candidate_file()

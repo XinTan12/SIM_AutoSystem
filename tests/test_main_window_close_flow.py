@@ -292,6 +292,50 @@ def test_write_failure_shows_one_dialog_and_retry_writes_again_then_closes():
         assert window._config_lock.releases == 1 and window._config_lock.writer_stopped_at_release == [True]
 
 
+def test_submit_raising_on_close_enters_the_write_failed_flow_drops_the_queued_snapshot_and_retry_closes():
+    """关窗时 ``writer.submit`` 本身抛错（深拷贝失败等）：与生成快照失败同样处理，不卡在等版本，重试能再提交。"""
+    with built_window() as (window, save, _dialogs):
+        skip_led(window)
+        mark_final(window)
+        window._config_lock = FakeLock(window)
+        writer = window._config_writer
+        # 暂停着、排着一份旧快照：提交失败时它必须被丢掉，恢复写盘后不能落盘。
+        stale = SimMainWindow._build_sim_config_snapshot(window)
+        stale.save.next_number = 111
+        writer.pause()
+        writer.submit(stale)
+        original_submit = writer.submit
+        broken = {"on": True}
+
+        def flaky_submit(snapshot):
+            if broken["on"]:
+                raise RuntimeError("深拷贝失败")
+            return original_submit(snapshot)
+
+        writer.submit = flaky_submit
+        with mock.patch.object(SimMainWindow, "_show_final_config_write_failed") as shown:
+            window.close()
+            assert wait_for_qt_condition(lambda: shown.call_count == 1, 5)
+            state = window._close_final_save
+            assert state.outcome == "failed" and state.version is None
+            assert "深拷贝失败" in state.reason and "深拷贝失败" in shown.call_args.args[0]
+            assert not writer.has_pending and not writer.paused
+            assert not writer.sealed, "没有交出快照，不能封口，重试才能再提交"
+            assert not close_accepted(window)
+            # 弹窗开着时再次进入只忽略。
+            window.close()
+            wait_for_qt_condition(lambda: False, 0.2)
+            assert shown.call_count == 1
+            # 重试：这次提交成功，最终快照落盘后关闭。
+            broken["on"] = False
+            window._on_final_config_write_choice("retry")
+            assert wait_for_qt_condition(lambda: close_accepted(window), 5)
+            assert shown.call_count == 1
+        assert [marker[0] for marker in save.done] == [FINAL_MARKER]
+        assert all(marker[0] != 111 for marker in save.calls)
+        assert window._config_lock.releases == 1 and window._config_lock.writer_stopped_at_release == [True]
+
+
 def test_discard_without_a_write_in_progress_stops_the_writer_releases_the_lock_and_closes():
     with built_window() as (window, save, _dialogs):
         skip_led(window)

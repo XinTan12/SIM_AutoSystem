@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import threading
+from time import monotonic as _monotonic
 from dataclasses import dataclass, field
 from PyQt5.QtCore import QRegExp, pyqtSlot
 from PyQt5.QtGui import QRegExpValidator
@@ -37,6 +38,11 @@ SAVE_CHECK_CHECKING = "checking"
 SAVE_CHECK_OK = "ok"
 SAVE_CHECK_UNREADABLE = "unreadable"
 
+# 在途扫描的年龄上限（秒）。扫描线程卡在失效的网络盘上时，系统调用可能很久才返回；超过这个时间，
+# 门槛就不再复用这次在途扫描，允许再发一次新请求（新请求号会作废旧的）。取 30 秒：慢盘或刚插回的
+# 硬盘做一次目录列举通常远小于这个时间，而操作者重新触发采集时不会被一次卡死的旧调用拖到一分钟以上。
+SAVE_SCAN_INFLIGHT_MAX_AGE_S = 30.0
+
 
 def _save_folder_key(folder) -> str:
     """文件夹在“本次已预留最大号”表里的键：绝对路径并统一大小写（Windows 不分大小写）。"""
@@ -51,8 +57,10 @@ class SaveLocationState:
     - ``generation``：编号代次；手动改起始号、启动和 Load 都加一，扫描结果只有代次对得上才改“下一个号”。
     - ``check`` / ``reason``：核对状态（核对中、已核对、读不了）和读不了的原因。
     - ``current_request``：当前请求号；0 表示没有，扫描结果的请求号不是它就整个丢弃。
-    - ``inflight``：还没回来的那次扫描的 ``(请求号, 文件夹, 编号代次)``；结果被认领或关窗作废后清空。
-      门槛的重扫只在没有同文件夹、同代次的在途扫描时才发新请求，免得新请求号把上一次作废。
+    - ``inflight``：还没回来的那次扫描的 ``(请求号, 文件夹, 编号代次, 开始时刻)``（开始时刻是
+      ``time.monotonic()``）；线程 ``start()`` 成功后才记，结果被认领或关窗作废后清空。
+      门槛的重扫只在没有同文件夹、同代次、且没超过 ``SAVE_SCAN_INFLIGHT_MAX_AGE_S`` 的在途扫描时才发新请求，
+      免得新请求号把上一次作废；超龄的在途扫描（卡在失效的网络盘上）不再被复用。
     - ``reserved_max``：每个文件夹（按 ``_save_folder_key``）本次运行预留过的最大号。SIM9 原图交给写图
       线程后文件可能还没写出来，扫描看不到，靠它补上。
     """
@@ -404,7 +412,6 @@ class SavePathMixin:
         state.request_counter += 1
         request_id = state.request_counter
         state.current_request = request_id
-        state.inflight = (request_id, state.folder, state.generation)
         if mark_checking:
             state.check = SAVE_CHECK_CHECKING
             state.reason = ""
@@ -422,7 +429,18 @@ class SavePathMixin:
             except RuntimeError:
                 pass  # 窗口已销毁，没有接收者了。
 
-        threading.Thread(target=worker, name=f"sim-save-scan-{request_id}", daemon=True).start()
+        try:
+            threading.Thread(target=worker, name=f"sim-save-scan-{request_id}", daemon=True).start()
+        except Exception as exc:
+            # 线程没起来：不留在途记录，核对状态按“读不了”处理（门槛每次被拒绝都会重扫），不能卡在“核对中”。
+            state.inflight = None
+            state.check = SAVE_CHECK_UNREADABLE
+            state.reason = f"无法启动保存文件夹扫描线程：{exc}"
+            print(f"SIM save folder scan could not start: {exc}")
+            return request_id
+        # start() 成功之后才记在途：本函数在界面线程里跑，扫描结果经排队信号回到界面线程才被认领，
+        # 所以这里先 start()、后记录不会和结果的认领（清 inflight）发生竞态。
+        state.inflight = (request_id, state.folder, state.generation, _monotonic())
         return request_id
 
     def _cancel_sim_save_folder_scans(self) -> None:
@@ -459,7 +477,7 @@ class SavePathMixin:
                 print(f"SIM save numbering persistence failed: {exc}")
 
     def _sim_save_scan_inflight_for_current_location(self) -> bool:
-        """有没有一次还没回来、且文件夹和编号代次都与当前一致的扫描（它的请求号也还是当前的）。"""
+        """有没有一次还没回来、且文件夹和编号代次都与当前一致的扫描（它的请求号也还是当前的，也没超过年龄上限）。"""
         state = getattr(self, "_sim_save_state", None)
         inflight = None if state is None else state.inflight
         return (
@@ -467,6 +485,7 @@ class SavePathMixin:
             and inflight[0] == state.current_request
             and inflight[1] == state.folder
             and inflight[2] == state.generation
+            and _monotonic() - inflight[3] <= SAVE_SCAN_INFLIGHT_MAX_AGE_S
         )
 
     def _sim_save_folder_gate(self, *, manual: bool, what: str) -> bool:

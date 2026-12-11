@@ -241,7 +241,8 @@ class SettingsMixin:
         own_system = str(getattr(self.sim_app_config, "system", "") or "")
         # 先按路径拒绝：目标就是另一套系统的本机配置（文件还不存在、损坏或带 BOM 时内容判断看不出来）。
         chosen = _normalized_path(path)
-        for foreign_system, foreign_path in dict(getattr(self, "_foreign_config_paths", None) or {}).items():
+        foreign_paths = dict(getattr(self, "_foreign_config_paths", None) or {})
+        for foreign_system, foreign_path in foreign_paths.items():
             if chosen == _normalized_path(foreign_path):
                 SimMainWindow._show_settings_message(
                     self, "warning", SAVE_TITLE,
@@ -250,20 +251,35 @@ class SettingsMixin:
                 return
         # 快照是深拷贝：``save_app_config`` 会改传进去那个对象的 config_path，运行中配置的路径不变。
         snapshot = SimMainWindow._build_sim_config_snapshot(self)
+        other_system: str | None = None
         try:
-            with acquire_config_lock(path):
+            with acquire_config_lock(path) as lock:
                 # 按文件里已有的 system 判断身份要在拿到互斥量之后读：拿锁之前读，另一个程序可能在
                 # 读和写之间写入再放锁，这次导出就会基于过时的身份覆盖它。
-                other_system = SimMainWindow._existing_config_system(path)
-                if other_system is not None and other_system != own_system:
-                    SimMainWindow._show_settings_message(
-                        self, "warning", SAVE_TITLE,
-                        f"{path} 是另一套系统（{other_system}）的配置，不能覆盖。请换一个文件名。",
-                    )
-                    return
-                save_app_config(snapshot, path)
+                # 锁里读身份和写入都用拿锁时固定下来的 realpath（``lock.path``）：用户选的路径若是链接，
+                # 不再各自解析一次（链接可能在两次解析之间改指别处，锁和读写就落在不同文件上）。
+                # 按锁记下的路径再查一次是不是另一套系统的本机配置：链接可能在上面那次按路径检查之后、
+                # 拿锁之前改指过去（那份文件还不存在时，下面按内容看不出身份）。
+                locked = os.path.normcase(os.fspath(lock.path))
+                other_system = next(
+                    (name for name, foreign_path in foreign_paths.items() if locked == _normalized_path(foreign_path)),
+                    None,
+                )
+                if other_system is None:
+                    existing = SimMainWindow._existing_config_system(lock.path)
+                    if existing is not None and existing != own_system:
+                        # 只记结果、出了锁再弹窗：真机上弹窗是模态的，用户不点掉就一直占着锁。
+                        other_system = existing
+                    else:
+                        save_app_config(snapshot, lock.path)
         except ConfigLockError as exc:
             SimMainWindow._show_settings_message(self, "warning", SAVE_TITLE, exc.message)
+            return
+        if other_system is not None:
+            SimMainWindow._show_settings_message(
+                self, "warning", SAVE_TITLE,
+                f"{path} 是另一套系统（{other_system}）的配置，不能覆盖。请换一个文件名。",
+            )
             return
         SimMainWindow._show_settings_message(self, "information", SAVE_TITLE, f"已导出到：{path}")
 
@@ -802,7 +818,7 @@ class SettingsMixin:
                 )
             else:
                 if outcome == "unwritten":
-                    tail = "配置文件没有写入（写盘线程已停止）。"
+                    tail = "配置文件没有写入（最终配置没有交给写盘线程）。"
                 elif outcome == "merged":
                     tail = "配置文件已写入（连同之后的改动）。"
                 else:

@@ -511,24 +511,27 @@ def _write_target(
         raise _Refused(
             str(exc), "请先关掉主界面、独立 SIM 采集 GUI 或另一个迁移命令，再重新运行本命令。"
         ) from exc
+    # 拿到锁之后的核对、写入、读回一律用锁记下的真实路径：符号链接在等用户输入期间被改指也不会锁住 A、写入 B。
+    # 给用户看的仍是命令行里的原路径 ``target``。
+    pinned = lock.path
     try:
         changed = (
             "拿到锁之后重新读目标，发现它与预览时不同（有人改动了目标）。为避免覆盖别人的改动，已中止；请重新运行本命令。"
         )
-        if _snapshot(target) != snapshot:
+        if _snapshot(pinned) != snapshot:
             raise _Refused(changed)
         if not _ask(input_func, f"确认写入 {target}？(y/N) "):
             console.say("没有确认，已停止；没有写入任何文件。")
             raise _Declined
         # 提问期间目标也可能被改动：写之前再核对一次。
-        if _snapshot(target) != snapshot:
+        if _snapshot(pinned) != snapshot:
             raise _Refused(changed.replace("拿到锁之后重新读目标，发现它", "确认之后重新读目标，发现它"))
         try:
-            save_app_config(result, target)
+            save_app_config(result, pinned)
         except Exception as exc:  # 写不进去（权限、占用重试用完等）：目标保持原样
             raise _Refused(f"写入 {target} 失败：{type(exc).__name__}: {exc}", "目标文件保持原样。") from exc
         try:
-            loaded = load_app_config_strict(target, system=info.key, check_system_settings=check)
+            loaded = load_app_config_strict(pinned, system=info.key, check_system_settings=check)
         except StrictConfigError as exc:
             raise _Refused(f"写入后读回核对没有通过，{target} 的内容不可信：", str(exc), written=True) from exc
         if json.loads(json.dumps(app_config_to_dict(loaded))) != payload:

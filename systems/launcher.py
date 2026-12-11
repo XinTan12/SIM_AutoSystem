@@ -20,6 +20,8 @@
     - 不在这里 import 任何系统专用代码；主窗口由入口以工厂函数传入。
     - 锁：每个提前返回的分支都先 ``release()``；工厂抛异常也先释放再抛出；事件循环返回后在 ``finally``
       里释放（幂等，窗口关闭时可能已先自己释放）。
+    - 拿到锁之后读取、新建、``set_default_config_path`` 和交给窗口的 ``config_path`` 都用 ``ConfigLock.path``
+      （拿锁时解析好的真实路径），不再按原路径解析第二次：符号链接在弹窗期间被改指也不会锁住 A、读写 B。
     - 弹窗经 ``StartupUi`` 注入，测试里换成假对象：真实模态框会阻塞测试，而且在 Windows 上，
       offscreen 平台一显示 ``QMessageBox`` 进程就会崩溃。
 """
@@ -126,7 +128,13 @@ def run(
         ui.refuse(title, exc.message)
         return EXIT_REFUSED
     try:
-        plan = plan_startup(system, repo_root=repo_root, check_system_settings=check_system_settings)
+        # 拿到锁之后一律用锁记下的真实路径：读取、新建、交给窗口的都是它，不再按原路径解析第二次。
+        plan = plan_startup(
+            system,
+            repo_root=repo_root,
+            check_system_settings=check_system_settings,
+            config_path=config_lock.path,
+        )
         if plan.refusal is not None:
             ui.refuse(title, plan.refusal)
             return EXIT_REFUSED

@@ -63,10 +63,17 @@ def plan_startup(
     *,
     repo_root: Path | None = None,
     check_system_settings: Callable[[dict], list[str]] | None = None,
+    config_path: Path | None = None,
 ) -> StartupPlan:
-    """检查本次启动要用的本机配置，返回结论；只读，不写、不建任何文件或目录。"""
+    """检查本次启动要用的本机配置，返回结论；只读，不写、不建任何文件或目录。
+
+    ``config_path`` 是启动流程拿锁之后固定下来的真实路径（``ConfigLock.path``）：给了就读它、
+    新建也建在它那里，``StartupPlan.config_path`` 也是它，免得符号链接在弹窗期间被改指而锁住 A、读写 B；
+    不给就按登记表的路径（默认行为不变）。给用户看的提示仍写登记表里的相对路径。
+    """
     root = Path(repo_root) if repo_root is not None else REPO_ROOT
-    config_path = system.config_path_in(root)
+    if config_path is None:
+        config_path = system.config_path_in(root)
     config_relpath = system.config_relpath.as_posix()
 
     try:

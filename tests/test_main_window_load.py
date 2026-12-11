@@ -417,7 +417,7 @@ class LoadReportWordingTests(unittest.TestCase):
     def test_unwritten_outcome_with_problems(self):
         level, text = self.report("unwritten", "", ["处理硬件结果时出错：bug"])
         self.assertEqual(level, "warning")
-        self.assertEqual(text, "已加载，但有问题：处理硬件结果时出错：bug。配置文件没有写入（写盘线程已停止）。")
+        self.assertEqual(text, "已加载，但有问题：处理硬件结果时出错：bug。配置文件没有写入（最终配置没有交给写盘线程）。")
 
     def test_failed_write_keeps_its_own_wording_and_separates_the_problems(self):
         level, text = self.report("failed", "磁盘已满", ["处理硬件结果时出错：bug"])

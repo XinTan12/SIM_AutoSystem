@@ -274,7 +274,8 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual((on_disk.system, on_disk.red_laser_nm), ("flm", 647))
         window = self.windows[0]
         self.assertEqual(app_config_to_dict(window.context.config), app_config_to_dict(on_disk))
-        self.assertEqual(window.config_path_seen, config_path)
+        # 拿锁之后窗口拿到的是锁记下的真实路径（照 realpath 比较，临时目录路径本身不一定是规范形式）
+        self.assertEqual(window.config_path_seen, Path(os.path.realpath(config_path)))
         self.assertEqual(window.title, "Intelligent Super-Resolution Imaging - SIM-FLM")
         self.assertEqual([path.name for path in config_path.parent.iterdir()], ["sim_control_config.json"])
         self.assert_lock_released(FLM_CONFIG)
@@ -312,16 +313,17 @@ class LauncherTests(unittest.TestCase):
         window = self.windows[0]
         context = window.context
         self.assertIs(context.system, MICROFLUIDICS)
-        self.assertEqual(context.config_path, config_path)
+        pinned = Path(os.path.realpath(config_path))  # 拿锁之后用的固定路径
+        self.assertEqual(context.config_path, pinned)
         self.assertEqual(json.loads(json.dumps(app_config_to_dict(context.config))), raw)
-        self.assertEqual(context.config.config_path, str(config_path))
+        self.assertEqual(context.config.config_path, str(pinned))
         self.assertTrue(window.lock_held_at_creation)
-        self.assertEqual(context.config_lock.path, Path(os.path.realpath(config_path)))
+        self.assertEqual(context.config_lock.path, pinned)
         self.assertEqual(lock_during_loop, [1])
         self.assertTrue(window.shown)
         self.assertEqual(window.title, "Intelligent Super-Resolution Imaging - SIM-Microfluidics")
-        self.assertEqual(window.config_path_seen, config_path)
-        self.assertEqual(default_config_path(), config_path)
+        self.assertEqual(window.config_path_seen, pinned)
+        self.assertEqual(default_config_path(), pinned)
         # 事件循环返回后释放锁；启动本身不写文件。
         self.assertFalse(context.config_lock.held)
         self.assert_lock_released(MF_CONFIG)

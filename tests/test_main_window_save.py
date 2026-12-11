@@ -24,7 +24,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from sim_control.config_lock import acquire_config_lock  # noqa: E402
-from sim_control.main_window import SimMainWindow  # noqa: E402
+from sim_control.main_window import SimMainWindow, settings as settings_module  # noqa: E402
 from tests.load_save_support import (  # noqa: E402
     BASE_DEVICE,
     base_config,
@@ -187,6 +187,146 @@ class SaveExportTests(SaveTestBase):
             world.save(target)
             world.wait_idle()
             self.assertTrue(target.exists())
+
+
+class SaveLinkedTargetTests(SaveTestBase):
+    """目标是符号链接：锁里读身份和写入都用拿锁时固定的 realpath，链接只解析一次；弹窗出了锁才弹。
+
+    不依赖建链接的特权：让 ``os.path.realpath`` 把“链接路径”映射到真实文件，计它被问了几次。
+    """
+
+    def link_to(self, real: Path):
+        link = self.root / "link_dir" / "link.json"
+        link.parent.mkdir()
+        real_realpath = os.path.realpath
+        calls = {"link": 0}
+
+        def fake_realpath(path, *args, **kwargs):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(link)):
+                calls["link"] += 1
+                return os.fspath(real)
+            return real_realpath(path, *args, **kwargs)
+
+        return link, calls, mock.patch("os.path.realpath", fake_realpath)
+
+    def test_identity_check_and_write_both_land_on_the_real_file_and_the_link_is_resolved_only_by_the_lock(self):
+        real = self.root / "real_dir" / "real.json"
+        real.parent.mkdir()
+        link, calls, patcher = self.link_to(real)
+        seen = {}
+        original_acquire = settings_module.acquire_config_lock
+        original_save = settings_module.save_app_config
+        original_existing = SimMainWindow._existing_config_system
+
+        def acquire(path):
+            lock = original_acquire(path)
+            seen["after_lock"] = calls["link"]
+            seen["lock_path"] = lock.path
+            return lock
+
+        def save(config, path=None):
+            seen["save_path"] = Path(path)
+            seen["save_link_calls"] = calls["link"]
+            return original_save(config, path)
+
+        def existing(path):
+            seen["identity_path"] = Path(path)
+            return original_existing(path)
+
+        with load_world(self.root) as world, patcher, mock.patch.object(
+            settings_module, "acquire_config_lock", acquire,
+        ), mock.patch.object(settings_module, "save_app_config", save), mock.patch.object(
+            SimMainWindow, "_existing_config_system", staticmethod(existing),
+        ):
+            world.save(link)
+            world.wait_idle()
+            self.assertEqual(world.levels(), ["information"], world.messages)
+            self.assertIn(str(link), world.texts()[0], "给用户看的提示仍写他选的路径")
+            self.assertEqual(seen["lock_path"], real)
+            self.assertEqual(seen["identity_path"], real)
+            self.assertEqual(seen["save_path"], real)
+            # 拿锁以后不再解析链接：读身份、写入都用锁记下的路径。
+            self.assertEqual(seen["save_link_calls"], seen["after_lock"])
+            self.assertEqual(calls["link"], seen["after_lock"])
+        self.assertEqual(json.loads(real.read_text(encoding="utf-8"))["system"], "microfluidics")
+        self.assertFalse(link.exists())
+
+    def test_identity_is_read_from_the_real_file_so_another_systems_config_behind_the_link_is_refused(self):
+        real = self.root / "real_dir" / "real.json"
+        real.parent.mkdir()
+        write_payload(real, v25_payload(candidate_config(system="flm", red_laser_nm=647)))
+        before = real.read_bytes()
+        link, _calls, patcher = self.link_to(real)
+        with load_world(self.root) as world, patcher:
+            world.save(link)
+            world.wait_idle()
+            self.assertEqual(world.levels(), ["warning"], world.messages)
+            self.assertIn("flm", world.texts()[0])
+            self.assertIn(str(link), world.texts()[0])
+        self.assertEqual(real.read_bytes(), before)
+
+    def test_another_systems_warning_is_shown_after_the_lock_is_released(self):
+        target = self.root / "flm_config.json"
+        write_payload(target, v25_payload(candidate_config(system="flm", red_laser_nm=647)))
+        held_at_prompt = []
+        locks = []
+        original_acquire = settings_module.acquire_config_lock
+
+        def acquire(path):
+            lock = original_acquire(path)
+            locks.append(lock)
+            return lock
+
+        with load_world(self.root) as world:
+            previous = SimMainWindow._show_settings_message
+
+            def show(owner, level, title, text):
+                held_at_prompt.append([lock.held for lock in locks])
+                previous(owner, level, title, text)
+
+            with mock.patch.object(settings_module, "acquire_config_lock", acquire), mock.patch.object(
+                SimMainWindow, "_show_settings_message", show,
+            ):
+                world.save(target)
+                world.wait_idle()
+            self.assertEqual(world.levels(), ["warning"], world.messages)
+            self.assertIn("flm", world.texts()[0])
+        self.assertEqual(held_at_prompt, [[False]], "弹窗时锁已经释放")
+
+    def test_link_repointed_to_the_other_systems_config_before_the_lock_is_refused_by_path_inside_the_lock(self):
+        # 按路径的检查先在锁外做一次；链接若在这之后、拿锁之前改指到另一套系统的本机配置（文件还不存在，
+        # 按内容看不出身份），锁里按锁记下的路径再查一次，照样拒绝，不写出那份文件。
+        harmless = self.root / "real_dir" / "real.json"
+        harmless.parent.mkdir()
+        foreign = self.root / "flm" / "config" / "sim_control_config.json"
+        foreign.parent.mkdir(parents=True)
+        link = self.root / "link_dir" / "link.json"
+        link.parent.mkdir()
+        real_realpath = os.path.realpath
+        repointed = {"now": False}
+
+        def fake_realpath(path, *args, **kwargs):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(link)):
+                return os.fspath(foreign if repointed["now"] else harmless)
+            return real_realpath(path, *args, **kwargs)
+
+        original_acquire = settings_module.acquire_config_lock
+
+        def acquire(path):
+            repointed["now"] = True  # 锁外的检查都做完了，链接在拿锁之前改指
+            return original_acquire(path)
+
+        with load_world(self.root, foreign_config_paths={"flm": str(foreign)}) as world, mock.patch(
+            "os.path.realpath", fake_realpath,
+        ), mock.patch.object(settings_module, "acquire_config_lock", acquire):
+            world.save(link)
+            world.wait_idle()
+            self.assertEqual(world.levels(), ["warning"], world.messages)
+            self.assertIn("flm", world.texts()[0])
+            self.assertIn(str(link), world.texts()[0], "给用户看的提示仍写他选的路径")
+        self.assertTrue(repointed["now"], "确实走到了拿锁那一步")
+        self.assertFalse(foreign.exists(), "另一套系统的本机配置不能被写出")
+        self.assertFalse(harmless.exists())
 
 
 class SaveOwnConfigTests(SaveTestBase):

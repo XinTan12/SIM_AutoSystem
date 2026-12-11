@@ -304,8 +304,8 @@ def test_bounds_and_kinds_match_cellsorting_ui():
         widget_class, bounds = widgets[spec.widget][0]
         assert spec.kind == KIND_FOR_WIDGET_CLASS[widget_class], spec.key
         if widget_class == "QComboBox":
-            # 下拉框选项来自设备枚举：空着是 -1，不设上限。
-            assert (spec.minimum, spec.maximum) == (-1, None), spec.key
+            # 下拉框选项来自设备枚举：空着是 -1；上限是 setCurrentIndex(int) 收得下的 32 位有符号整数最大值。
+            assert (spec.minimum, spec.maximum) == (-1, 2**31 - 1), spec.key
             continue
         default_min, default_max = QT_DEFAULT_RANGE[widget_class]
         assert spec.minimum == bounds.get("minimum", default_min), spec.key

@@ -26,7 +26,7 @@
           （``QDoubleSpinBox``）收整数和小数，原样保留。都拒绝布尔、字符串、null、列表、对象和
           非有限值（NaN、Infinity）。
         - 上下限：有控件的照抄 ``CellSorting_ui.ui``，没写的用 Qt 的默认值（``QSpinBox`` 0–99，
-          ``QDoubleSpinBox`` 0–99.99）；下拉框下限 -1、不设上限。没有控件、赋给属性的 11 项
+          ``QDoubleSpinBox`` 0–99.99）；下拉框 -1 到 2147483647（32 位有符号整数）。没有控件、赋给属性的 11 项
           按使用处的要求定，理由写在各项的 ``note`` 里。超出就报错，不夹。
 
 协作关系：
@@ -43,7 +43,7 @@
     - 应用解析结果（主窗口）：有控件的 ``setValue`` / ``setCurrentIndex``；
       ``spb_sCMOS_morphologyKernel_size`` 先用 ``cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (n, n))``
       生成核，再赋给属性 ``sCMOS_morphologyKernel``；其余没有控件的直接赋给属性（属性名见各项 ``note``）。
-      下拉框序号超出当前枚举结果时，窗口照现有做法处理，这里不拒绝。
+      下拉框序号只限 -1 到 2147483647（控件收不下更大的值）；不超过上限但超出当前枚举结果时，窗口照现有做法处理，这里不拒绝。
 """
 
 from __future__ import annotations
@@ -52,6 +52,10 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+# 下拉框序号的上限：界面控件 ``setCurrentIndex(int)`` 只收 32 位有符号整数（与
+# ``sim_control.config_store.INT32_MAX`` 同值；这里不导入它，免得本模块拖进共用核心的依赖）。
+_INT32_MAX = 2**31 - 1
 
 
 @dataclass(frozen=True)
@@ -93,11 +97,12 @@ def _double(key, default, minimum, maximum, *, fallback_keys=(), note=""):
 def _combo(key, device_text):
     """``QComboBox`` 序号的项；控件名与键名相同。"""
     note = (
-        f"{device_text}下拉框的序号最小是 -1（不选），不设上限。选项来自设备枚举：没有设备时控件是 -1，"
-        "collect_current_settings 照写 -1；序号超出现有选项时 setCurrentIndex 也落到 -1，不抛错，"
-        "越界时窗口照现有做法处理。"
+        f"{device_text}下拉框的序号必须在 -1（不选）到 2147483647 之间。上限来自 32 位有符号整数："
+        "回填用 setCurrentIndex(int)，更大的值 PyQt 在参数转换处抛 OverflowError。选项来自设备枚举：没有设备时控件是 -1，"
+        "collect_current_settings 照写 -1；不超过上限的序号超出现有选项时 setCurrentIndex 落到 -1，不抛错，"
+        "这种越界窗口照现有做法处理，这里不拒绝。"
     )
-    return SettingSpec(key, "index", 0, -1, None, (), key, note)
+    return SettingSpec(key, "index", 0, -1, _INT32_MAX, (), key, note)
 
 
 def _attribute(key, kind, default, minimum, maximum, *, fallback_keys=(), note):

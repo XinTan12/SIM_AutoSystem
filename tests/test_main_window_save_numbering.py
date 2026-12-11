@@ -32,6 +32,7 @@ from PyQt5 import QtWidgets  # noqa: E402
 
 from sim_control.main_window import SimMainWindow  # noqa: E402
 from sim_control.models import AppConfig, BackendConfig, SaveSettings  # noqa: E402
+from sim_control.main_window.save_path import SAVE_SCAN_INFLIGHT_MAX_AGE_S  # noqa: E402
 from sim_control.save_numbering import ScanResult  # noqa: E402
 from tests.sim_main_window_support import patch_window_global, wait_for_qt_condition  # noqa: E402
 from tests.test_main_window_config_writer import built_window, qt_app  # noqa: E402
@@ -387,6 +388,94 @@ class SaveNumberingWindowTests(unittest.TestCase):
                 SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
             self.assertEqual(state.request_counter, counter + 1)
             hold.set()
+
+    def test_gate_retry_reuses_a_young_scan_but_replaces_one_older_than_the_age_limit(self):
+        # 扫描线程卡在失效的网络盘上时，盘恢复以后不能只等那次旧调用返回：在途扫描超过年龄上限，
+        # 门槛就再发一次新请求（新请求号会把旧的作废）；没超过时仍复用在途那次。
+        window, _save, _dialogs = self.window()
+        hold = threading.Event()
+        scans = []
+
+        def scan(path):
+            index = len(scans)
+            scans.append(path)
+            if index == 0:
+                return ScanResult("unreadable", None, "盘符不在")
+            hold.wait(10)
+            return ScanResult("unreadable", None, "盘符不在")
+
+        clock = [1000.0]
+        self.addCleanup(hold.set)
+        with patch_window_global("scan_folder_max_number", side_effect=scan), \
+                patch_window_global("_monotonic", side_effect=lambda: clock[0]):
+            SimMainWindow._apply_sim_save_settings(window, save_settings(self.root / "Z"), reason="t")
+            wait_scan_done(window)
+            state = window._sim_save_state
+            with mock.patch("builtins.print"):
+                SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")     # 第二次扫描，t=1000 起算
+            self.assertTrue(wait_for_qt_condition(lambda: len(scans) == 2))
+            counter = state.request_counter
+            clock[0] = 1000.0 + SAVE_SCAN_INFLIGHT_MAX_AGE_S - 1
+            with mock.patch("builtins.print"):
+                SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
+            self.assertEqual(state.request_counter, counter, "没超过上限：复用在途的那次")
+            clock[0] = 1000.0 + SAVE_SCAN_INFLIGHT_MAX_AGE_S + 1
+            with mock.patch("builtins.print"):
+                SimMainWindow._sim_save_folder_gate(window, manual=False, what="x")
+            self.assertEqual(state.request_counter, counter + 1, "超过上限：发新请求")
+            self.assertTrue(wait_for_qt_condition(lambda: len(scans) == 3))
+            self.assertEqual(state.inflight[0], state.current_request, "在途记录换成了新请求")
+            hold.set()
+
+    def test_thread_that_cannot_start_leaves_no_inflight_record_and_the_gate_scans_again(self):
+        window, _save, _dialogs = self.window()
+        scans = []
+
+        def scan(path):
+            scans.append(path)
+            return ScanResult("unreadable", None, "盘符不在") if len(scans) == 1 else ScanResult("ok", None, "")
+
+        class CannotStart:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        with patch_window_global("scan_folder_max_number", side_effect=scan):
+            SimMainWindow._apply_sim_save_settings(window, save_settings(self.root / "Z"), reason="t")
+            wait_scan_done(window)
+            state = window._sim_save_state
+            self.assertEqual(state.check, "unreadable")
+            counter = state.request_counter
+            with mock.patch.object(threading, "Thread", CannotStart), mock.patch("builtins.print"):
+                self.assertFalse(SimMainWindow._sim_save_folder_gate(window, manual=True, what="测试采集"))
+            self.assertIsNone(state.inflight, "线程没起来，不能留在途记录")
+            self.assertEqual(state.check, "unreadable")
+            self.assertEqual(state.request_counter, counter + 1)
+            # 之后再触发门槛会重新发起扫描，这次成功。
+            with mock.patch("builtins.print"):
+                self.assertFalse(SimMainWindow._sim_save_folder_gate(window, manual=True, what="测试采集"))
+            self.assertEqual(state.request_counter, counter + 2)
+            self.assertTrue(wait_for_qt_condition(lambda: state.check == "ok"))
+            self.assertTrue(SimMainWindow._sim_save_folder_gate(window, manual=True, what="测试采集"))
+
+    def test_thread_that_cannot_start_when_applying_settings_becomes_unreadable_not_stuck_checking(self):
+        window, _save, _dialogs = self.window()
+
+        class CannotStart:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        with mock.patch.object(threading, "Thread", CannotStart), mock.patch("builtins.print"):
+            SimMainWindow._apply_sim_save_settings(window, save_settings(self.root / "Y"), reason="t")
+        state = window._sim_save_state
+        self.assertIsNone(state.inflight)
+        self.assertEqual(state.check, "unreadable")
+        self.assertIn("can't start new thread", state.reason)
 
     def test_browse_after_close_started_neither_scans_nor_opens_the_dialog(self):
         window, _save, _dialogs = self.window()
