@@ -477,5 +477,42 @@ class SaveLockedPathBecameLinkTests(SaveTestBase):
         self.assertEqual(sorted(p.name for p in target.parent.iterdir() if p.name.endswith(".tmp")), [])
 
 
+class SaveLockedPathReplacedTests(SaveTestBase):
+    """锁里读身份时，固定路径在检查之后、打开之前被换成了别的普通文件（codex 第 5 轮 blocking）。
+
+    ``read_pinned_bytes`` 发现打开的不是检查过的那个文件，抛 ``ConfigTargetLinkError``。身份没核对成就不能写：
+    写入前的链接检查对普通文件放行，被换进来的另一套系统配置会被覆盖。本机用替身模拟：``os.fstat`` 对这个
+    文件的句柄报另一个 ``st_ino``。应报保存失败，目标文件字节不变，也不留临时文件。
+    """
+
+    def test_target_replaced_between_check_and_open_is_a_save_failure_and_is_not_overwritten(self):
+        target = self.root / "replaced.json"
+        write_payload(target, v25_payload(candidate_config(system="flm", red_laser_nm=647)))
+        before = target.read_bytes()
+        identity = os.stat(target)
+        real_fstat = os.fstat
+
+        def fake_fstat(fd, *args, **kwargs):
+            result = real_fstat(fd, *args, **kwargs)
+            if (result.st_dev, result.st_ino) != (identity.st_dev, identity.st_ino):
+                return result
+            return os.stat_result(
+                (
+                    result.st_mode, result.st_ino + 1, result.st_dev, result.st_nlink, result.st_uid,
+                    result.st_gid, result.st_size, int(result.st_atime), int(result.st_mtime), int(result.st_ctime),
+                )
+            )
+
+        with load_world(self.root) as world, mock.patch.object(os, "fstat", fake_fstat):
+            world.save(target)
+            world.wait_idle()
+            self.assertEqual(world.levels(), ["critical"], world.messages)
+            self.assertIn("保存失败", world.texts()[0])
+            self.assertIn("换成了另一个文件", world.texts()[0])
+            self.assertNotIn("另一套系统", world.texts()[0])
+        self.assertEqual(target.read_bytes(), before, "被换进来的文件不能被覆盖")
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir() if p.name.endswith(".tmp")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

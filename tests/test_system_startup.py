@@ -389,9 +389,20 @@ class StrictReadArgumentsTests(StartupTestCase):
             plan = plan_startup(FLM, repo_root=self.root, check_system_settings=kernel_check)
 
         self.assertIsNone(plan.refusal)
+        # 没给锁路径（直接调用）：按登记表路径读，照旧跟随链接。
         strict.assert_called_once_with(
-            self.root / FLM_CONFIG, system="flm", check_system_settings=kernel_check, pinned=True
+            self.root / FLM_CONFIG, system="flm", check_system_settings=kernel_check, pinned=False
         )
+
+    def test_strict_read_is_pinned_when_given_the_lock_path(self):
+        self.write(FLM_CONFIG, payload("flm", 647))
+        locked = self.root / FLM_CONFIG
+
+        with mock.patch("systems.startup.load_app_config_strict", wraps=load_app_config_strict) as strict:
+            plan = plan_startup(FLM, repo_root=self.root, check_system_settings=kernel_check, config_path=locked)
+
+        self.assertIsNone(plan.refusal)
+        strict.assert_called_once_with(locked, system="flm", check_system_settings=kernel_check, pinned=True)
 
 
 if __name__ == "__main__":

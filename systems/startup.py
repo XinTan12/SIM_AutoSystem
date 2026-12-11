@@ -75,14 +75,16 @@ def plan_startup(
     """
     root = Path(repo_root) if repo_root is not None else REPO_ROOT
     registered_path = system.config_path_in(root)
+    # 只有拿锁时固定下来的路径才不跟随末级链接；不给时按登记表路径读，照旧跟随链接（默认行为不变）。
+    pinned = config_path is not None
     if config_path is None:
         config_path = registered_path
     config_relpath = system.config_relpath.as_posix()
 
     try:
-        # 读的是拿锁时固定下来的路径：不跟随末级符号链接（``pinned=True``），现在是链接就拒绝。
+        # 给了锁路径时读的是拿锁时固定下来的路径：不跟随末级符号链接（``pinned=True``），现在是链接就拒绝。
         config = load_app_config_strict(
-            config_path, system=system.key, check_system_settings=check_system_settings, pinned=True
+            config_path, system=system.key, check_system_settings=check_system_settings, pinned=pinned
         )
     except StrictConfigError as exc:
         # 新建要求两处都没有东西：锁记下的路径，和登记表路径（后者上有断开的符号链接等也算有，照旧拒绝）。

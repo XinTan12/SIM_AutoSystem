@@ -49,7 +49,7 @@ from pathlib import Path
 import PyQt5.QtWidgets as qw
 
 from sim_control.config_lock import ConfigLockError, acquire_config_lock
-from sim_control.config_store import read_pinned_bytes, save_app_config
+from sim_control.config_store import ConfigTargetLinkError, read_pinned_bytes, save_app_config
 from sim_control.legacy_settings import (
     LegacyCameraValues,
     SettingsCandidate,
@@ -305,11 +305,14 @@ class SettingsMixin:
         """目标文件已存在、能读成顶层带 ``system`` 字符串的 JSON 时返回这个 system，否则返回 None。
 
         只在 Save 导出的锁里、以 ``lock.path``（拿锁时固定下来的路径）调用：用 ``read_pinned_bytes`` 读，不跟随
-        末级符号链接。现在是链接（``ConfigTargetLinkError`` 是 ``OSError``）也返回 None，之后写入会因为
-        链接抛错，Save 报“保存失败”并说明链接，不会误读链接另一头的身份。
+        末级符号链接。现在是链接、或在检查之后打开之前被换成了别的文件（``ConfigTargetLinkError``）时不返回
+        None，把错误交给 Save 按钮的兜底报“保存失败”：身份没核对成就不能写，写入前的链接检查对换进来的
+        普通文件放行，那份文件（可能是另一套系统的配置）会被覆盖。其余读不了（不存在、权限、损坏）照旧返回 None。
         """
         try:
             raw = json.loads(read_pinned_bytes(path).decode("utf-8-sig"))
+        except ConfigTargetLinkError:
+            raise
         except (OSError, ValueError):
             return None
         system = raw.get("system") if isinstance(raw, dict) else None

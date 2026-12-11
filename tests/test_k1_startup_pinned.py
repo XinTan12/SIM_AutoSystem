@@ -131,6 +131,16 @@ class PinnedStartupReadTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(missing.exists())
 
+    def test_without_a_lock_path_the_registered_link_is_still_followed(self):
+        """不给 ``config_path``（直接调用、没有拿锁）：按登记表路径读，照旧跟随链接，不按固定路径拒绝。"""
+        registered = self.root / FLM_CONFIG
+        registered.parent.mkdir(parents=True)
+        registered.write_text(json.dumps(flm_payload()), encoding="utf-8")
+        with lstat_says_link(registered):
+            plan = plan_startup(FLM, repo_root=self.root)
+        self.assertIsNone(plan.refusal)
+        self.assertFalse(plan.needs_create)
+
     def test_plain_missing_config_still_asks_to_create(self):
         plan = plan_startup(FLM, repo_root=self.root, config_path=self.pinned)
 
