@@ -485,13 +485,23 @@ class UiRegressionTests(unittest.TestCase):
                 window.controller.slm_adapter.load_repertoire(1.2)
                 window.controller.connect_slm()
                 original_profile = window.controller.require_slm_repertoire()
+                # Load Config 是严格读取：必须写合法的 v25（旧写法的 v21 会被拒绝，异常被
+                # ``_catch_to_error`` 吞掉，``window.config`` 根本没换，后面的断言空转）。
+                # 多出来的 ``mask_radius_mm`` 只记日志不拒绝；``selected_running_order`` 是 v25 字段。
+                original_config = window.config
                 payload = app_config_to_dict(window.config)
-                payload.update(config_version=21, mask_radius_mm=1.75,
-                               selected_running_order="488_1.75_2d_10ms")
+                payload.update(mask_radius_mm=1.75, selected_running_order="488_1.75_2d_10ms")
+                payload["camera"]["exposure_us"] = int(window.config.camera.exposure_us) + 1000
                 config_path.write_text(json.dumps(payload), encoding="utf-8")
 
                 window._load_config_from_disk()
 
+                # 先确认配置真的被磁盘上的新文件替换了，再看“忽略半径和 RO”。
+                self.assertEqual(window.lbl_current_error.text(), "-")  # 无错误时的占位
+                self.assertIsNot(window.config, original_config)
+                self.assertEqual(
+                    window.config.camera.exposure_us, original_config.camera.exposure_us + 1000
+                )
                 self.assertIs(window.controller.require_slm_repertoire(), original_profile)
                 self.assertEqual(window._task_from_current_config().mask_radius_mm, 1.2)
                 self.assertEqual(window.config.selected_running_order, "")

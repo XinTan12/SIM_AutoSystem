@@ -5,8 +5,8 @@
 作用：
     - **Save**（SIM Summary 和微流控隐藏区的两个按钮都接到 ``btn_saveConfigureSettings_function``）：
       先把控件状态写回配置，再生成快照。选定的是本系统自己的配置：不另写文件，提交快照后按写盘结局提示；
-      选定的是别的文件：先看它是不是另一套系统的配置、再持有它的互斥量，写的是快照副本，运行中配置的
-      ``config_path`` 不变。
+      选定的是别的文件：先看它是不是另一套系统的配置（按路径：入口工厂传进来的另一套系统本机配置路径；
+      按内容：文件里已有的 ``system``）、再持有它的互斥量，写的是快照副本，运行中配置的 ``config_path`` 不变。
     - **Load**（两个 Load 按钮都接到 ``btn_loadConfigureSettings_function``）：读文件、识别格式和身份、在内存里
       解析并校验候选设置（任一项不通过整份拒绝）→ 互锁 → 先关找样品激光 → 暂停写盘线程并回填界面
       （SIM 部分 → 保存路径 → 系统参数）→ 锁住相机/Z-Scan/手动输入三组控件、发硬件命令（有 SIM 候选时）→
@@ -29,6 +29,9 @@
     - 硬件命令的结果走 ``_load_on_hw_success`` / ``_load_on_hw_error``；“恰好一次回调 + 一次线程结束处理”由
       ``runtime.py`` 的派发保证。结果回调里先校正、不放开控件；放开要等线程引用清空，由 ``runtime.py`` 的线程
       结束处理末尾调 ``_advance_pending_daq_resync`` 推动。
+    - Load 收尾时 controller 的线位等于已确认的线位（或没有 controller）就清掉“controller 未同步”，收尾刷新 DAQ 控件
+      成功就清掉“DAQ 控件未同步”，不再要用户去点 Refresh（旧状态的残留）。
+    - 提示里每条问题自带句号；有问题时开头是“已加载，但有问题：”，没有问题才是“已加载。”。
     - 已确认的线位只看这次命令里 ``apply_daq_config`` 有没有执行成功（``_LoadHardwareRecord``），不看线程有没有
       启动、也不单看 controller 的线位等于候选。
     - 对话框只经 ``_choose_settings_file`` 和 ``_show_settings_message`` 两个方法，测试替换它们。
@@ -110,12 +113,19 @@ class _LoadSession:
     finished: bool = False                    # 收尾函数已经执行（只执行一次）
     confirmed_daq: DaqLineConfig | None = None
     no_controller: bool = False               # 派发时没有 controller：没有要同步的硬件
+    unsynced_cleared: bool = False            # 这次 Load 清掉了“DAQ 控件未同步”或“controller 未同步”
     problems: list = field(default_factory=list)   # 提示里要说明的问题（中文，一条一句）
     ro_name: str = ""
 
 
 def _closing(window) -> bool:
     return bool(getattr(window, "_sim_stage_position_closing", False))
+
+
+def _as_sentence(text: str) -> str:
+    """提示里的一条问题：末尾没有句末标点就补“。”，拼在一起才分得清每一条。"""
+    text = str(text).rstrip()
+    return text if text.endswith(("。", "！", "？", ".", "!", "?")) else text + "。"
 
 
 def _normalized_path(path) -> str:
@@ -210,22 +220,34 @@ class SettingsMixin:
             self._save_pending = True
 
             def done(outcome: str, detail: str) -> None:
-                self._save_pending = False
-                self._settings_op = None
-                if _closing(self):
-                    return
-                if outcome == "failed":
-                    SimMainWindow._show_settings_message(
-                        self, "warning", SAVE_TITLE,
-                        f"写盘失败：{detail}。设置已在界面上生效，关窗时会再写一次，也可以再点一次 Save。",
-                    )
-                    return
-                suffix = "（连同之后的改动）" if outcome == "merged" else ""
-                SimMainWindow._show_settings_message(self, "information", SAVE_TITLE, f"已写入{suffix}：{path}")
+                # 与 Load 一样：提示之后这次 Save 才算结束（提示弹出期间再点 Save/Load 仍被拒绝）。
+                try:
+                    if _closing(self):
+                        return
+                    if outcome == "failed":
+                        SimMainWindow._show_settings_message(
+                            self, "warning", SAVE_TITLE,
+                            f"写盘失败：{detail}。设置已在界面上生效，关窗时会再写一次，也可以再点一次 Save。",
+                        )
+                        return
+                    suffix = "（连同之后的改动）" if outcome == "merged" else ""
+                    SimMainWindow._show_settings_message(self, "information", SAVE_TITLE, f"已写入{suffix}：{path}")
+                finally:
+                    self._save_pending = False
+                    self._settings_op = None
 
             SimMainWindow._watch_config_write(self, version, done)
             return
         own_system = str(getattr(self.sim_app_config, "system", "") or "")
+        # 先按路径拒绝：目标就是另一套系统的本机配置（文件还不存在、损坏或带 BOM 时内容判断看不出来）。
+        chosen = _normalized_path(path)
+        for foreign_system, foreign_path in dict(getattr(self, "_foreign_config_paths", None) or {}).items():
+            if chosen == _normalized_path(foreign_path):
+                SimMainWindow._show_settings_message(
+                    self, "warning", SAVE_TITLE,
+                    f"{path} 是另一套系统（{foreign_system}）的本机配置，不能覆盖。请换一个文件名。",
+                )
+                return
         other_system = SimMainWindow._existing_config_system(path)
         if other_system is not None and other_system != own_system:
             SimMainWindow._show_settings_message(
@@ -646,7 +668,11 @@ class SettingsMixin:
         if session.candidate_daq is None:
             return
         self.sim_app_config.daq = copy.deepcopy(confirmed)
-        SimMainWindow._refill_main_daq_controls_from_config(self, mark_unsynced=True)
+        refilled = SimMainWindow._refill_main_daq_controls_from_config(self, mark_unsynced=True)
+        if refilled and getattr(self, "_daq_controls_unsynced", False) is True:
+            # 控件已按配置重填成功：之前的“DAQ 控件未同步”（旧的残留）到此为止。
+            self._daq_controls_unsynced = False
+            session.unsynced_cleared = True
 
     def _load_correct_and_resync(self, session: _LoadSession) -> None:
         """校正配置的 DAQ 段；controller 的线位不等于已确认的线位就登记补同步并推进。"""
@@ -657,6 +683,11 @@ class SettingsMixin:
         confirmed = session.confirmed_daq
         if controller is not None and getattr(controller, "daq_config", None) != confirmed:
             SimMainWindow._register_daq_resync(self, confirmed)
+        elif getattr(self, "_daq_controller_desynced", False) is True:
+            # controller 的线位已经等于已确认的线位（或没有 controller、新建时拿配置里的线位）：
+            # 之前的“controller 未同步”（旧的残留）到此为止，不必再等一次补同步。
+            self._daq_controller_desynced = False
+            session.unsynced_cleared = True
 
     # ------------------------------------------------------------------
     # Load：第 8 步（收尾：放开控件、最终快照、恢复写盘、提示）
@@ -696,9 +727,11 @@ class SettingsMixin:
             SimMainWindow._end_settings_op(self, session)
             return
         try:
-            if session.locked_controls:
+            if session.locked_controls or session.unsynced_cleared:
                 SimMainWindow._restore_capture_controls(self)
                 SimMainWindow._apply_daq_unsynced_widget_state(self)
+            if session.unsynced_cleared:
+                SimMainWindow._say_daq_synced_after_load(self)
         except Exception:
             logger.exception("Load 收尾放开控件出错")
         version = None
@@ -741,12 +774,13 @@ class SettingsMixin:
                 problems.append("DAQ 线位还没有同步到硬件控制，请点 DAQ 的 Refresh 重试。")
             if getattr(self, "_daq_controls_unsynced", False) is True:
                 problems.append("DAQ 控件没有同步成功，请点 DAQ 的 Refresh 重试。")
+            problems = [_as_sentence(item) for item in problems]
             if outcome == "failed":
                 text = "".join(
                     [
                         f"设置已加载到界面，但配置文件写入失败：{detail}。设置已在界面上生效，",
                         "关窗时会再写一次，也可以再点一次 Save。",
-                        *problems,
+                        *(["另外有问题：", *problems] if problems else []),
                     ]
                 )
             else:
@@ -756,7 +790,8 @@ class SettingsMixin:
                     tail = "配置文件已写入（连同之后的改动）。"
                 else:
                     tail = "配置文件已写入。"
-                text = "".join(["已加载。", *problems, tail])
+                opening = "已加载，但有问题：" if problems else "已加载。"
+                text = "".join([opening, *problems, tail])
             level = "information" if outcome in ("written", "merged") and not problems else "warning"
             SimMainWindow._show_settings_message(self, level, LOAD_TITLE, text)
         finally:

@@ -18,7 +18,15 @@
        自动筛选的 Function 回调，单片机线程没收到新指令；停止类分支（再点一次关掉冲洗、再点一次关掉
        筛选、断开单片机）照常执行。
 
-    入口清单（新动作分支 / 停止分支 / 关窗后的处理）在 ``ENTRY_TABLE`` 里，测试按它逐个调用。
+    4. 录像、截图、保存类入口（``VIDEO_ENTRY_TABLE``）：背景提取、进入录像保存模式、漏检事件录像、
+       高速相机截图、触发保存视频（含单片机线程经 ``signal_sendTriggerforVideoSaving`` 触发的那一路）、
+       保存实验信息、导出 ROI 数据、开启保存 ROI 图片，以及已停用的 sCMOS 三个入口：关窗后不再动手
+       （不改状态、不写文件、不碰高速相机缓冲、不弹框）；退出录像模式、关掉漏检事件录像和 ROI 图片保存、
+       录像保存完成后的收尾（``slot_handle_save_video_finished``）这些停止分支照常。晚到的 ROI 图像结果
+       是关窗前已拍到的数据，关窗收尾之前照常经 ``save_ROI_image`` 写盘；写盘线程池在
+       ``_close_system_final`` 关掉之后再到的，只记一行日志丢弃，不抛错。
+
+    入口清单（新动作分支 / 停止分支 / 关窗后的处理）在 ``ENTRY_TABLE`` 和 ``VIDEO_ENTRY_TABLE`` 里，测试按它们逐个调用。
 
 协作关系：
     上游：pytest、PyQt5；环境类和替身从 ``test_main_window_hooks_integration`` 导入。
@@ -34,7 +42,12 @@ from PyQt5.QtCore import Q_ARG, QMetaObject, Qt
 
 from tests.sim_main_window_support import wait_for_qt_condition
 
-from .test_main_window_hooks_integration import app, harness, legacy_main  # noqa: F401  (fixtures)
+from .test_main_window_hooks_integration import (  # noqa: F401  (fixtures: app, harness, legacy_main)
+    app,
+    harness,
+    legacy_main,
+    make_roi_record,
+)
 
 
 def settle(ms=150):
@@ -408,3 +421,246 @@ def test_refresh_entries_start_no_enumeration_after_close_began(harness):
     assert [window.ui.cmb_singleChip.itemText(i) for i in range(window.ui.cmb_singleChip.count())] == ports
     assert [window.ui.cmb_fastCamera.itemText(i) for i in range(window.ui.cmb_fastCamera.count())] == cameras
     assert window.ui.btn_refresh.isEnabled()
+
+
+# ---- 4. 录像、截图、保存类入口 ----
+
+# 入口清单：(入口函数, 新动作分支, 停止分支, 关窗后的处理)。第一列同时是测试的参数。
+VIDEO_ENTRY_TABLE = [
+    ("btn_backgroundExtract_function", "总是：置“提取背景”标志，并把图像处理参数发给识别线程", "无", "直接返回"),
+    ("btn_enterSaveModel_function", "状态为关：进入录像保存模式（高速相机缓冲开始记录触发前帧）", "状态为开：退出（连带关掉漏检事件录像）", "新动作分支直接返回，停止分支照常"),
+    ("btn_missEventVideoSaveModel_function", "状态为关：开启漏检事件录像（并退出手动录像模式）", "状态为开：关闭", "新动作分支直接返回，停止分支照常"),
+    ("btn_snap_function", "总是：让高速相机存一张单帧图", "无", "直接返回"),
+    ("btn_triggerSaveVideo_function", "录像模式开着：触发一次保存视频（单片机每次 Capture 也经信号走这里）", "无", "直接返回，不触发保存、不改按钮"),
+    ("btn_saveExperimentInfo_function", "总是：把实验信息写成文本文件", "无", "直接返回，不建目录、不写文件"),
+    ("btn_exportROIData_function", "队列有记录：交给写盘线程导出 CSV", "无", "直接返回，不提交写盘、不弹框"),
+    ("btn_saveROIImage_function", "状态为关：开启保存 ROI 图片", "状态为开：关闭", "新动作分支直接返回，停止分支照常"),
+    ("btn_sCMOS_enterSaveModel_function", "已停用：弹提示框", "无", "直接返回，不弹框"),
+    ("btn_sCMOS_snap_function", "已停用：弹提示框", "无", "直接返回，不弹框"),
+    ("btn_sCMOS_videoSave_function", "已停用：弹提示框", "无", "直接返回，不弹框"),
+]
+VIDEO_ENTRIES = [row[0] for row in VIDEO_ENTRY_TABLE]
+
+
+def video_state(harness, window):
+    """录像、截图、保存类入口会改动的全部可观察状态（不含弹框计数）。"""
+    camera_worker = window.FastCameraThread.camera_worker
+    processor = window.FastCameraThread.image_processor
+    return {
+        "enterVideoSaveModel": window.btn_enterVideoSaveModel_state,
+        "missEventVideoSaveModel": window.btn_missEventVideoSaveModel_state,
+        "saveROIImage": window.btn_saveROIImage_state,
+        "backgroundExtract": window.btn_backgroundExtract_state,
+        "buffer_saving_model": camera_worker.trigger_buffer.btn_videoSavingModel_state,
+        "buffer_trigger_events": camera_worker.trigger_buffer.trigger_event_calls,
+        "snap_requested": camera_worker.cameraSnap_state,
+        "snap_enabled": window.ui.btn_snap.isEnabled(),
+        "triggerSaveVideo_enabled": window.ui.btn_triggerSaveVideo.isEnabled(),
+        "triggerSaveVideo_style": window.ui.btn_triggerSaveVideo.styleSheet(),
+        "enterSaveModel_style": window.ui.btn_enterSaveModel.styleSheet(),
+        "missEvent_style": window.ui.btn_missEventVideoSaveModel.styleSheet(),
+        "saveROIImage_style": window.ui.btn_saveROIImage.styleSheet(),
+        "processing_parameters": len(processor.parameters),
+        "roi_export_future": window._roi_export_future,
+        "roi_queue": len(window.roi_data_queue),
+        "information_dialogs": harness.dialogs["information"].call_count,
+    }
+
+
+def prepare_video_window(harness, window, monkeypatch, tmp_path):
+    """连上单片机和高速相机；工作目录指到临时目录（保存实验信息按当前目录写文件）；ROI 队列里放一条记录。"""
+    monkeypatch.chdir(tmp_path)
+    connect(harness, window)
+    with window.lock:
+        window.roi_data_queue.append(make_roi_record(1))
+    # 构造和连接时的弹框、参数下发都不算：这里只看后面入口的动作。
+    harness.dialogs["information"].reset_mock()
+
+
+def files_written(tmp_path):
+    return sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*") if path.is_file())
+
+
+def test_video_entry_table_lists_every_entry_tested_below():
+    assert len(set(VIDEO_ENTRIES)) == len(VIDEO_ENTRIES) == 11
+    assert all(len(row) == 4 for row in VIDEO_ENTRY_TABLE)
+    assert not set(VIDEO_ENTRIES) & set(NEW_ACTION_ENTRIES)
+
+
+def test_video_entries_do_act_before_closing(harness, monkeypatch, tmp_path):
+    """对照组：关窗之前这些入口都真的动了手（否则“关窗后没动”什么都证明不了）。"""
+    window = harness.build_window()
+    prepare_video_window(harness, window, monkeypatch, tmp_path)
+    camera_worker = window.FastCameraThread.camera_worker
+    information = harness.dialogs["information"]
+
+    before = video_state(harness, window)
+    window.btn_backgroundExtract_function()
+    assert window.btn_backgroundExtract_state is True
+    assert len(window.FastCameraThread.image_processor.parameters) == before["processing_parameters"] + 1
+    window.btn_backgroundExtract_state = False
+
+    window.btn_enterSaveModel_function()  # 进入录像模式
+    assert window.btn_enterVideoSaveModel_state is True
+    assert camera_worker.trigger_buffer.btn_videoSavingModel_state is True
+    assert window.ui.btn_snap.isEnabled() and window.ui.btn_triggerSaveVideo.isEnabled()
+
+    window.btn_snap_function()
+    assert camera_worker.cameraSnap_state is True
+
+    window.btn_triggerSaveVideo_function()
+    assert camera_worker.trigger_buffer.trigger_event_calls == 1
+    assert not window.ui.btn_triggerSaveVideo.isEnabled()
+    window.ui.btn_triggerSaveVideo.setEnabled(True)
+    # 单片机线程每次 Capture 发的触发信号走同一个入口。
+    harness.mcu_threads[0].worker.signal_sendTriggerforVideoSaving.emit()
+    assert camera_worker.trigger_buffer.trigger_event_calls == 2
+
+    window.btn_missEventVideoSaveModel_function()  # 开启漏检事件录像，同时退出手动录像模式
+    assert window.btn_missEventVideoSaveModel_state is True
+    assert window.btn_enterVideoSaveModel_state is False
+
+    window.btn_saveROIImage_function()
+    assert window.btn_saveROIImage_state is True
+
+    assert files_written(tmp_path) == []
+    window.btn_saveExperimentInfo_function()
+    assert len(files_written(tmp_path)) == 1 and files_written(tmp_path)[0].endswith(".txt")
+
+    window.btn_exportROIData_function()
+    assert wait_for_qt_condition(lambda: information.call_count >= 1, 5), "导出完成后没有提示"
+    assert any(name.endswith(".csv") for name in files_written(tmp_path))
+
+    information.reset_mock()
+    window.btn_sCMOS_enterSaveModel_function()
+    window.btn_sCMOS_snap_function()
+    window.btn_sCMOS_videoSave_function()
+    assert information.call_count == 3
+
+
+@pytest.mark.parametrize("name", VIDEO_ENTRIES)
+def test_video_entry_is_rejected_after_close_began(harness, monkeypatch, tmp_path, name):
+    window = harness.build_window()
+    prepare_video_window(harness, window, monkeypatch, tmp_path)
+    if name == "btn_triggerSaveVideo_function":
+        # 对照组里它只在录像模式开着时才触发保存：先进入录像模式，再关窗。
+        window.btn_enterSaveModel_function()
+    before = video_state(harness, window)
+    files_before = files_written(tmp_path)
+
+    window._close_system_requested()
+    mark_closing(window)
+    getattr(window, name)()
+    QtTest.QTest.qWait(100)
+
+    assert video_state(harness, window) == before
+    assert files_written(tmp_path) == files_before
+    assert window._roi_export_future is None
+
+
+def test_trigger_signal_from_mcu_thread_does_not_save_video_after_close_began(harness, monkeypatch, tmp_path):
+    """关窗前已接单的一轮 Capture 还会经单片机线程的触发信号走到 btn_triggerSaveVideo_function。"""
+    window = harness.build_window()
+    prepare_video_window(harness, window, monkeypatch, tmp_path)
+    window.btn_enterSaveModel_function()
+    camera_worker = window.FastCameraThread.camera_worker
+    worker = harness.mcu_threads[0].worker
+
+    window._close_system_requested()
+    mark_closing(window)
+    worker.signal_sendTriggerforVideoSaving.emit()
+
+    assert camera_worker.trigger_buffer.trigger_event_calls == 0
+    assert window.ui.btn_triggerSaveVideo.isEnabled()
+    assert "4EEE94" not in window.ui.btn_triggerSaveVideo.styleSheet()
+
+
+def test_video_stop_branches_still_run_after_close_began(harness, monkeypatch, tmp_path):
+    window = harness.build_window()
+    prepare_video_window(harness, window, monkeypatch, tmp_path)
+    camera_worker = window.FastCameraThread.camera_worker
+    # 关窗之前：开着录像保存模式、保存 ROI 图片；另一组里开着漏检事件录像。
+    window.btn_enterSaveModel_function()
+    window.btn_saveROIImage_function()
+    assert window.btn_enterVideoSaveModel_state and window.btn_saveROIImage_state
+
+    window._close_system_requested()
+    mark_closing(window)
+    window.btn_enterSaveModel_function()  # 停止分支：退出录像保存模式
+    window.btn_saveROIImage_function()  # 停止分支：关闭保存 ROI 图片
+
+    assert window.btn_enterVideoSaveModel_state is False
+    assert camera_worker.trigger_buffer.btn_videoSavingModel_state is False
+    assert not window.ui.btn_snap.isEnabled() and not window.ui.btn_triggerSaveVideo.isEnabled()
+    assert window.btn_saveROIImage_state is False
+    assert "4EEE94" not in window.ui.btn_saveROIImage.styleSheet()
+
+
+def test_miss_event_video_stop_branch_still_runs_after_close_began(harness, monkeypatch, tmp_path):
+    window = harness.build_window()
+    prepare_video_window(harness, window, monkeypatch, tmp_path)
+    window.btn_missEventVideoSaveModel_function()
+    assert window.btn_missEventVideoSaveModel_state is True
+
+    window._close_system_requested()
+    mark_closing(window)
+    window.btn_missEventVideoSaveModel_function()  # 停止分支：关闭漏检事件录像（图像处理线程关它时也走这里）
+
+    assert window.btn_missEventVideoSaveModel_state is False
+    assert "4EEE94" not in window.ui.btn_missEventVideoSaveModel.styleSheet()
+
+
+def test_video_save_finished_slot_still_leaves_save_mode_after_close_began(harness, monkeypatch, tmp_path):
+    """一轮录像存完后的收尾（退出录像模式）是停止类：关窗后照常执行，并且把按钮恢复成可用。"""
+    window = harness.build_window()
+    prepare_video_window(harness, window, monkeypatch, tmp_path)
+    window.btn_enterSaveModel_function()
+    window.btn_triggerSaveVideo_function()
+    assert not window.ui.btn_triggerSaveVideo.isEnabled()
+    window.slot_closeVideoSavingModel()
+
+    window._close_system_requested()
+    mark_closing(window)
+    window.slot_handle_save_video_finished(1)
+
+    assert window.btn_enterVideoSaveModel_state is False
+    assert window.FastCameraThread.camera_worker.trigger_buffer.btn_videoSavingModel_state is False
+    assert window.ui.btn_triggerSaveVideo.styleSheet() == "background-color: #E1E1E1"
+
+
+def test_late_roi_image_result_is_still_written_while_close_is_in_progress(harness, monkeypatch, tmp_path):
+    """晚到的 ROI 图像结果是关窗前已拍到的数据：关窗开始后、写盘线程池关掉之前照常提交写盘。"""
+    import numpy as np
+    from unittest import mock
+
+    window = harness.build_window()
+    prepare_video_window(harness, window, monkeypatch, tmp_path)
+    frame = np.zeros((4, 4), dtype=np.uint8)
+    with mock.patch.object(window._roi_image_executor, "submit") as submit:
+        window.save_ROI_image(frame, "capture", "Original")  # 对照：关窗之前提交
+        assert submit.call_count == 1
+
+        window._close_system_requested()
+        mark_closing(window)
+        window.save_ROI_image(frame, "capture", "Original")
+        assert submit.call_count == 2
+
+
+def test_late_roi_image_result_after_writer_shutdown_is_dropped_without_error(harness, monkeypatch, tmp_path, capsys):
+    """写盘线程池在关窗收尾（``_close_system_final``）关掉之后再到的 ROI 图像：不抛错（槽里抛错会让进程退出），
+    不写文件，只记一行日志。"""
+    import numpy as np
+
+    window = harness.build_window()
+    prepare_video_window(harness, window, monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    frame = np.zeros((4, 4), dtype=np.uint8)
+    window._close_system_requested()
+    mark_closing(window)
+    window._close_system_final()
+
+    window.save_ROI_image(frame, "capture", "Original")
+
+    assert list(tmp_path.glob("*_image")) == []
+    assert "丢弃" in capsys.readouterr().out
+

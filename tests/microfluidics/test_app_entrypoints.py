@@ -105,7 +105,7 @@ def test_microfluidics_window_factory_hands_the_strict_config_and_the_lock_to_th
     import sys
     import types
 
-    from systems import MICROFLUIDICS
+    from systems import FLM, MICROFLUIDICS
     from systems.launcher import LaunchContext
     from systems.microfluidics import app as microfluidics_app
 
@@ -117,7 +117,10 @@ def test_microfluidics_window_factory_hands_the_strict_config_and_the_lock_to_th
     with mock.patch.dict(sys.modules, {"control_wangbo.main": fake_main}):
         window = microfluidics_app.create_main_window(context)
 
-    window_class.assert_called_once_with(config=config, config_lock=lock)
+    # 另一套系统（FLM）的本机配置路径交给窗口，Save 按路径拒绝覆盖它。
+    window_class.assert_called_once_with(
+        config=config, config_lock=lock, foreign_config_paths={"flm": str(FLM.config_path)},
+    )
     assert window is window_class.return_value
 
 

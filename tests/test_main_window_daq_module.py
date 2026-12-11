@@ -135,9 +135,6 @@ class _DaqHost(QtWidgets.QWidget):
     def on_main_daq_setting_changed(self, *args):
         SimMainWindow.on_main_daq_setting_changed(self, *args)
 
-    def _persist_main_daq_config_from_ui(self):
-        SimMainWindow._persist_main_daq_config_from_ui(self)
-
     def _set_main_daq_inputs_enabled(self, enabled):
         SimMainWindow._set_main_daq_inputs_enabled(self, enabled)
 

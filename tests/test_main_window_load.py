@@ -26,6 +26,7 @@ import copy
 import json
 import os
 import threading
+import types
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,6 +35,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from sim_control.main_window import SimMainWindow  # noqa: E402
+from sim_control.main_window.settings import _LoadSession  # noqa: E402
 from sim_control.models import AppConfig  # noqa: E402
 from tests.load_save_support import (  # noqa: E402
     BASE_DEVICE,
@@ -129,6 +131,24 @@ class LoadRejectionTests(LoadTestBase):
             world.wait_idle()
             self.assert_nothing_changed(world, *before)
             self.assertIn("身份", world.texts()[0])
+
+    def test_values_that_cannot_be_filled_back_into_the_controls_reject_the_whole_file(self):
+        # 回填要用的换算（SIM 相机值、保存路径）在候选上先跑一遍：任何一个抛错，整份拒绝、什么都不动。
+        path = write_config_file(self.root / "candidate.json", candidate_config())
+        for name in ("_compute_sim_control_values", "_compute_save_control_values"):
+            with self.subTest(name), TemporaryDirectory() as directory, load_world(Path(directory)) as world:
+                window = world.window
+                before = (world.config_dump(), world.ui_snapshot(), window._config_writer.latest_version)
+                stop = mock.Mock()
+                with mock.patch.object(window, "stop_immediate_live_mode", stop), \
+                        mock.patch.object(SimMainWindow, name, side_effect=ValueError("换算出错")):
+                    world.load(path)
+                    world.wait_idle()
+                self.assert_nothing_changed(world, *before)
+                self.assertIn("设置里的值没法回填到界面", world.texts()[0])
+                self.assertIn("换算出错", world.texts()[0])
+                self.assertFalse(stop.called, "拒绝发生在关光之前")
+                self.assertIsNone(window._load_session)
 
     def test_cancelling_the_file_dialog_does_nothing(self):
         with load_world(self.root) as world:
@@ -353,6 +373,60 @@ class LoadFailureBeforeHardwareTests(LoadTestBase):
             world.save(self.root / "export.json")
             world.wait_idle()
             self.assertTrue((self.root / "export.json").exists())
+
+
+class LoadReportWordingTests(unittest.TestCase):
+    """``_load_report`` 拼出来的整句：每条问题自带句号，有问题时开头不说“已加载。”。
+
+    用不带真窗口的替身当 ``self``：``_load_report`` 只用到提示框、DAQ 同步标志和结束进行中状态这几项。
+    """
+
+    def report(self, outcome: str, detail: str, problems: list[str]):
+        shown = []
+        host = types.SimpleNamespace(_settings_op="load", _load_session=None, _save_pending=False)
+        session = _LoadSession(
+            candidate=None, parsed_system=None, has_sim=False, base_daq=daq_config(BASE_DEVICE),
+        )
+        session.problems.extend(problems)
+        host._load_session = session
+        with mock.patch.object(
+            SimMainWindow, "_show_settings_message", lambda _self, level, title, text: shown.append((level, text)),
+        ):
+            SimMainWindow._load_report(host, session, outcome, detail)
+        self.assertIsNone(host._settings_op, "提示之后这次 Load 才结束")
+        self.assertEqual(len(shown), 1)
+        return shown[0]
+
+    def test_without_problems_it_is_a_plain_success(self):
+        self.assertEqual(self.report("written", "", []), ("information", "已加载。配置文件已写入。"))
+        self.assertEqual(
+            self.report("merged", "", []), ("information", "已加载。配置文件已写入（连同之后的改动）。"),
+        )
+
+    def test_problems_end_with_a_full_stop_and_the_opening_admits_them(self):
+        level, text = self.report(
+            "written", "",
+            ["硬件命令没有完成：派发硬件命令时出错：dispatch boom", "回填界面时出错：控件没了。"],
+        )
+        self.assertEqual(level, "warning")
+        self.assertEqual(
+            text,
+            "已加载，但有问题：硬件命令没有完成：派发硬件命令时出错：dispatch boom。回填界面时出错：控件没了。配置文件已写入。",
+        )
+
+    def test_unwritten_outcome_with_problems(self):
+        level, text = self.report("unwritten", "", ["处理硬件结果时出错：bug"])
+        self.assertEqual(level, "warning")
+        self.assertEqual(text, "已加载，但有问题：处理硬件结果时出错：bug。配置文件没有写入（写盘线程已停止）。")
+
+    def test_failed_write_keeps_its_own_wording_and_separates_the_problems(self):
+        level, text = self.report("failed", "磁盘已满", ["处理硬件结果时出错：bug"])
+        self.assertEqual(level, "warning")
+        self.assertEqual(
+            text,
+            "设置已加载到界面，但配置文件写入失败：磁盘已满。设置已在界面上生效，关窗时会再写一次，也可以再点一次 Save。"
+            "另外有问题：处理硬件结果时出错：bug。",
+        )
 
 
 if __name__ == "__main__":

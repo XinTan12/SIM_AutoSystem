@@ -293,12 +293,26 @@ class FakeMcuThread(QThread):
         QMetaObject.invokeMethod(self.worker, "slot_shutdown", Qt.QueuedConnection)
 
 
+class FakeTriggerBuffer:
+    """高速相机录像触发缓冲替身：只记“进入录像模式”开关和触发保存的次数。"""
+
+    def __init__(self):
+        self.btn_videoSavingModel_state = False
+        self.trigger_event_calls = 0
+
+    def trigger_event(self):
+        self.trigger_event_calls += 1
+
+
 class FakeCameraWorker(QObject):
     signal_sendFastCameraFrameSnapshot = pyqtSignal(object, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.max_gray = []
+        # 录像、截图入口会读写这两个（真实高速相机 worker 里同名）。
+        self.trigger_buffer = FakeTriggerBuffer()
+        self.cameraSnap_state = False
 
     @pyqtSlot(int)
     def slot_updataFastCamera_maxGray(self, value):

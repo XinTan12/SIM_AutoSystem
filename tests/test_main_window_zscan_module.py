@@ -85,7 +85,6 @@ class _ZScanHost(QtWidgets.QWidget):
         self.stop_sim_preview = mock.Mock(name="stop_sim_preview", return_value=True)
         self.sync_sim_camera_config_from_ui = mock.Mock(name="sync_sim_camera_config_from_ui")
         self.sync_sim_camera_controls_from_config = mock.Mock(name="sync_sim_camera_controls_from_config")
-        self._persist_main_daq_config_from_ui = mock.Mock(name="persist_main_daq")
         self._persist_main_recon_config_from_ui = mock.Mock(name="persist_main_recon")
         self._apply_sim_red_laser_options = mock.Mock(name="apply_red_laser_options")
         self._immediate_live_active_or_pending = mock.Mock(return_value=False)

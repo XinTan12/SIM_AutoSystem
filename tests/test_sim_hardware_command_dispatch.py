@@ -356,6 +356,27 @@ class LaunchFailureTests(DispatchTestBase):
         self.assertEqual(getattr(self.host, "_sim_hardware_command_retained", []), [])
         self.assert_can_dispatch_again()
 
+    def test_late_real_finished_signal_after_the_thread_object_was_deleted_does_not_raise(self):
+        # 作废的线程在合成结束处理之前恰好跑完、线程对象已经被同步删除：迟到的真实 ``finished`` 回调
+        # 不能再对已删除的 QThread 调 ``quit()``（会抛 RuntimeError，在 Qt 槽里可能让进程退出）。
+        captured = {}
+        recording_bridge = runtime._GuiCallbackBridge
+
+        class CapturingBridge(recording_bridge):
+            def __init__(self, *args, **kwargs):
+                captured["on_finished"] = kwargs["on_finished"]
+                super().__init__(*args, **kwargs)
+
+        self.factories.append(NoRunThread)
+        with mock.patch.object(runtime, "_GuiCallbackBridge", CapturingBridge):
+            self.assertTrue(self.dispatch())
+        thread = self.host._sim_hardware_command_thread
+        self.assert_failed_once("不在运行")
+        self.assertTrue(sip.isdeleted(thread), "合成结束处理已把线程对象删除")
+        captured["on_finished"]()      # 迟到的真实 finished：不抛异常
+        pump()
+        self.assert_can_dispatch_again()
+
     def test_synthetic_error_is_delivered_before_thread_finished_handling(self):
         self.factories.append(NoRunThread)
         order = []

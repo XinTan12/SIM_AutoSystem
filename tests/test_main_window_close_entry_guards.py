@@ -8,7 +8,7 @@
     2. 停止类分支（``STOP_ENTRIES``）：关窗开始后仍然执行（选回「无图案」关光、取消 Z 位置测试、断开 LED、
        关灯、停止 Live、宽场“重试关光”）。
     3. “DAQ 未同步”表：``_daq_output_block_reason`` 返回原因时，找样品出光（含全白 Test Pattern）、宽场、
-       正式采集（手动 SIM9、原图 9 帧、单片机触发）都被拒绝：不关光、不调 controller、界面状态不变，
+       正式采集（手动 SIM9、原图 9 帧、Z-stack、自动对焦、单片机触发）都被拒绝：不关光、不调 controller、界面状态不变，
        手动操作在状态标签上写原因；返回 None 后照常。单帧采集和 Z 位置测试不输出 TTL，不拦。
 
 维护要点：
@@ -591,6 +591,14 @@ def prepare_daq_widefield(rig: Rig):
     prepare_daq_formal(rig)
 
 
+def prepare_daq_formal_z_scan(rig: Rig, *, select_focus_plane: bool):
+    """正式采集的 Z-Scan 两种分支：开 Z-Scan 且不选焦面（Z-stack，只有手动原图入口），或开 Z-Scan 且选焦面（自动对焦）。"""
+    prepare_daq_formal(rig)
+    z_scan = rig.window.sim_app_config.z_scan
+    z_scan.enabled = True
+    z_scan.select_focus_plane = select_focus_plane
+
+
 def prepare_daq_immediate(rig: Rig, data):
     prepare_immediate_ro(rig, data)
     rig.window.ui.lbl_main_zscan_status.setText("")
@@ -611,6 +619,14 @@ DAQ_BLOCKED = [
              lambda rig: rig.window.stop_immediate_live_mode.called, manual=True),
     DaqEntry("正式采集：手动原图 9 帧", prepare_daq_formal,
              lambda rig: rig.window.trigger_sim_raw_9frame_acquisition(),
+             lambda rig: rig.window.stop_immediate_live_mode.called, manual=True),
+    DaqEntry("正式采集：Z-stack（手动原图，Z-Scan 开、不选焦面）",
+             lambda rig: prepare_daq_formal_z_scan(rig, select_focus_plane=False),
+             lambda rig: rig.window.trigger_sim_raw_9frame_acquisition(),
+             lambda rig: rig.window.stop_immediate_live_mode.called, manual=True),
+    DaqEntry("正式采集：自动对焦（手动 SIM9，Z-Scan 开、选焦面）",
+             lambda rig: prepare_daq_formal_z_scan(rig, select_focus_plane=True),
+             lambda rig: rig.window.trigger_sim_formal_acquisition(),
              lambda rig: rig.window.stop_immediate_live_mode.called, manual=True),
     DaqEntry("正式采集：单片机触发", prepare_daq_formal,
              lambda rig: rig.window.trigger_sim_formal_acquisition(trigger_source="mcu_function_trigger"),

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import json
 import threading
 from dataclasses import dataclass, field
@@ -38,6 +39,7 @@ from sim_control.models import (
     default_daq_line_name,
 )
 from tests.sim_main_window_support import wait_for_qt_condition
+import tests.test_main_window_config_writer as config_writer_tests
 from tests.test_main_window_config_writer import built_window
 
 # 真实的写盘函数：窗口模块里的同名全局会被替身换掉，这里先留一份。
@@ -165,10 +167,11 @@ class World:
 
 @contextlib.contextmanager
 def load_world(root: Path, *, config: AppConfig | None = None, fail_writes: threading.Event | None = None,
-               window_class=None):
+               foreign_config_paths: dict | None = None):
     """构造窗口并换掉对话框；退出时关窗。
 
-    ``fail_writes`` 置位期间，后台写盘抛 ``OSError``（用来测写盘失败）。
+    ``fail_writes`` 置位期间，后台写盘抛 ``OSError``（用来测写盘失败）；``foreign_config_paths`` 给了就
+    当作入口工厂传给窗口的“另一套系统的本机配置路径”（系统名 -> 路径）。
     """
     if config is None:
         config = base_config()
@@ -188,7 +191,15 @@ def load_world(root: Path, *, config: AppConfig | None = None, fail_writes: thre
             )
         return REAL_SAVE_APP_CONFIG(config_to_write, path)
 
-    with built_window(config, save_side_effect=fake_save, config_path=config_path) as (window, _save, dialogs):
+    with contextlib.ExitStack() as build_stack:
+        if foreign_config_paths is not None:
+            build_stack.enter_context(mock.patch.object(
+                config_writer_tests, "SimMainWindow",
+                functools.partial(SimMainWindow, foreign_config_paths=foreign_config_paths),
+            ))
+        window, _save, dialogs = build_stack.enter_context(
+            built_window(config, save_side_effect=fake_save, config_path=config_path)
+        )
         world = World(window=window, root=root, config_path=config_path, dialogs=dialogs)
         # 窗口构造和启动时的设备刷新可能已经落过盘：只记 Load 开始以后的。
         world.writes.clear()

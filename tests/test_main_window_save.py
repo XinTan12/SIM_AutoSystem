@@ -19,6 +19,7 @@ import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -116,6 +117,55 @@ class SaveExportTests(SaveTestBase):
             self.assertIn("flm", world.texts()[0])
             self.assertEqual(target.read_bytes(), before)
 
+    def foreign_world(self, foreign: Path):
+        return load_world(self.root, foreign_config_paths={"flm": str(foreign)})
+
+    def test_another_systems_local_config_path_is_refused_even_when_the_file_does_not_exist(self):
+        # 目标是另一套系统的本机配置路径，文件还没建：按路径拒绝，不能写出一份本系统内容的配置。
+        foreign = self.root / "flm" / "config" / "sim_control_config.json"
+        foreign.parent.mkdir(parents=True)
+        with self.foreign_world(foreign) as world:
+            world.save(foreign)
+            world.wait_idle()
+            self.assertEqual(world.levels(), ["warning"], world.messages)
+            self.assertIn("flm", world.texts()[0])
+            self.assertIn("本机配置", world.texts()[0])
+            self.assertFalse(foreign.exists(), "不能写出文件")
+            self.assertEqual({item["path"] for item in world.writes}, set())
+
+    def test_another_systems_local_config_path_is_refused_for_other_spellings_and_broken_files(self):
+        foreign = self.root / "flm" / "config" / "sim_control_config.json"
+        foreign.parent.mkdir(parents=True)
+        with self.foreign_world(foreign) as world:
+            # 多一层 ``..`` 的写法。
+            world.save(foreign.parent / ".." / "config" / foreign.name)
+            world.wait_idle()
+            self.assertFalse(foreign.exists())
+            # 文件在，但带 BOM（内容判断读不出 system）：仍按路径拒绝，文件原样。
+            foreign.write_bytes(b"\xef\xbb\xbf{ not json")
+            before = foreign.read_bytes()
+            world.save(foreign)
+            world.wait_idle()
+            self.assertEqual(foreign.read_bytes(), before)
+            self.assertEqual(world.levels(), ["warning", "warning"], world.messages)
+            self.assertTrue(all("flm" in text for text in world.texts()), world.texts())
+
+    def test_a_different_new_file_is_still_exported_when_foreign_paths_are_given(self):
+        foreign = self.root / "flm" / "config" / "sim_control_config.json"
+        target = self.root / "mine.json"
+        with self.foreign_world(foreign) as world:
+            world.save(target)
+            world.wait_idle()
+            self.assertEqual(world.levels(), ["information"], world.messages)
+            self.assertTrue(target.exists())
+
+    def test_window_keeps_the_foreign_config_paths_it_was_built_with(self):
+        foreign = self.root / "flm.json"
+        with self.foreign_world(foreign) as world:
+            self.assertEqual(dict(world.window._foreign_config_paths), {"flm": str(foreign)})
+        with load_world(self.root) as world:
+            self.assertEqual(dict(world.window._foreign_config_paths), {})
+
     def test_unrelated_existing_file_is_overwritten_without_a_system_check(self):
         target = self.root / "notes.json"
         write_payload(target, {"随便": 1})
@@ -178,6 +228,28 @@ class SaveOwnConfigTests(SaveTestBase):
             self.assertEqual(world.levels(), ["warning"], world.messages)
             self.assertIn("写盘失败", world.texts()[0])
             fail.clear()
+
+    def test_the_save_ends_only_after_the_prompt_is_shown(self):
+        # 与 Load 一致：提示弹出期间（对话框还开着）再点 Save/Load 仍被拒绝；提示出错也要结束。
+        for label, error in (("正常", None), ("提示本身出错", RuntimeError("弹窗坏了"))):
+            with self.subTest(label), TemporaryDirectory() as directory, load_world(Path(directory)) as world:
+                window = world.window
+                during = []
+                original = SimMainWindow._show_settings_message
+
+                def show(owner, level, title, text, _error=error):
+                    if "还没有完成" not in text:
+                        during.append((window._settings_op, window._save_pending))
+                    original(owner, level, title, text)
+                    if _error is not None and "还没有完成" not in text:
+                        raise _error
+
+                with mock.patch.object(SimMainWindow, "_show_settings_message", show):
+                    world.save(world.config_path)
+                    wait_for_qt_condition(lambda: bool(during) and window._settings_op is None, 8.0)
+                self.assertEqual(during, [("save", True)], "弹提示时这次 Save 还没有结束")
+                self.assertIsNone(window._settings_op)
+                self.assertFalse(window._save_pending)
 
     def test_second_save_and_load_are_refused_while_a_save_waits_for_the_disk(self):
         with load_world(self.root) as world:

@@ -408,7 +408,6 @@ class FormalAcquisitionNumberingTests(unittest.TestCase):
             _assign_sim_raw_save_spec_to_task=mock.Mock(
                 side_effect=lambda task_id, spec: order.append(("assign", (task_id, spec)))
             ),
-            _reserve_sim_raw_save_path_for_task=mock.Mock(),
             _clear_sim_raw_pending_save_path=mock.Mock(),
             _restore_sim_post_acquisition_routing_after_raw_only=mock.Mock(),
             update_sim_camera_action_buttons=mock.Mock(), set_sim_camera_controls_enabled=mock.Mock(),
@@ -424,7 +423,6 @@ class FormalAcquisitionNumberingTests(unittest.TestCase):
         self.assertEqual([step for step, _ in order], ["reserve", "start", "assign"])
         self.assertEqual(order[0][1]["expected_location"], ("F:/data", 3))
         self.assertEqual(order[2][1], ("raw-task-1", save_spec))
-        host._reserve_sim_raw_save_path_for_task.assert_not_called()
         host._clear_sim_raw_pending_save_path.assert_not_called()
 
     def test_reservation_failure_is_a_start_failure_before_any_acquisition(self):

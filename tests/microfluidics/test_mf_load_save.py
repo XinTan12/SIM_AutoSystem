@@ -148,6 +148,32 @@ def test_old_params_file_without_sim_control_is_accepted_by_microfluidics(harnes
     assert not (harness.control_dir / "lastConfiguration.json").exists()
 
 
+def test_old_file_whose_camera_values_cannot_be_filled_back_is_rejected_whole(harness, dialogs, tmp_path):
+    """旧相机值回填要用的换算（``_compute_legacy_camera_control_values``）出错：整份拒绝，控件、配置、写盘都不动。"""
+    window = harness.build_window()
+    sent = SentParameters(window)
+    before_ui = parameters_ui(window)
+    before_config = app_config_to_dict(window.sim_app_config)
+    version = window._config_writer.latest_version
+    payload = {"spb_triggerCapture_time": 9, "sim_save_suffix": "should-not-apply", "spb_sCMOS_pixelWidth": 1152,
+               "spb_sCMOS_pixelHeight": 1152, "spb_sCMOS_exposureTime": 30}
+    dialogs.paths.append(write_json(tmp_path / "old.json", payload))
+
+    with mock.patch.object(SimMainWindow, "_compute_legacy_camera_control_values", side_effect=ValueError("换算出错")):
+        window.btn_loadConfigureSettings_function()
+        wait_idle(window)
+
+    assert dialogs.levels() == ["warning"], dialogs.messages
+    assert "设置里的值没法回填到界面" in dialogs.texts()[0]
+    assert "已加载" not in dialogs.texts()[0]
+    assert parameters_ui(window) == before_ui
+    assert window.ui.edit_main_savePath_prefix.text() != "should-not-apply"
+    assert app_config_to_dict(window.sim_app_config) == before_config
+    assert sent.items == []
+    assert window._config_writer.latest_version == version
+    assert not window._config_writer.paused
+
+
 @pytest.mark.parametrize(
     "label, patch",
     [

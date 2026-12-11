@@ -253,7 +253,9 @@ class RuntimeMixin:
                 on_error(str(message))
 
             def _on_finished():
-                thread.quit()
+                # 作废的线程可能恰在合成结束处理之前跑完、线程对象已被同步删除：迟到的真实 finished 不能再 quit。
+                if not sip.isdeleted(thread):
+                    thread.quit()
                 QTimer.singleShot(
                     0,
                     lambda thread=thread: SimMainWindow._poll_sim_hardware_command_thread_finished(self, thread),
@@ -742,12 +744,17 @@ class RuntimeMixin:
         """把配置 DAQ 段的深拷贝交给刚建好的 controller。
 
         ``apply_daq_config`` 只做校验、赋值和发一个状态信号，不碰硬件；此时状态信号还没接线。
-        校验失败（正式配置已经过严格读取，只会出现在手工构造的配置里）就打印一行日志，保持默认线位。
+        校验失败（正式配置已经过严格读取，只会出现在手工构造的配置里）时 controller 停在默认线位：打印一行日志，
+        并进入“controller 未同步”（与 Load 收尾补同步失败用同一个标志），会按 controller 线位出光的入口被拦住，
+        点 DAQ 的 Refresh 重试。成功则 controller 与配置一致，清掉可能残留的“controller 未同步”。
         """
         try:
             controller.apply_daq_config(copy.deepcopy(self.sim_app_config.daq))
         except Exception as exc:
             print(f"SIM controller DAQ line config rejected, keeping default lines: {exc}")
+            SimMainWindow._on_daq_resync_result(self, False, str(exc))
+        else:
+            self._daq_controller_desynced = False
 
     def detect_real_sim_hardware(self, probe_camera=True):
         backend = self.sim_app_config.backend

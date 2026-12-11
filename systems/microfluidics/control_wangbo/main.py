@@ -751,6 +751,9 @@ class MainWindow(SimMainWindow):
 
     #保存实验参数TXT
     def btn_saveExperimentInfo_function(self):
+        # 关窗开始后不再写新文件。
+        if _window_closing(self):
+            return
         # 获取文本内容
         text = self.ui.pte_experiment_infomation.toPlainText()
 
@@ -881,6 +884,9 @@ class MainWindow(SimMainWindow):
 
     def btn_exportROIData_function(self):
         """异步导出 ROI CSV；快照完成后才从队列删除已写成功的记录。"""
+        # 关窗开始后不再导出：写盘线程池在关窗收尾时会关掉，再提交会抛错，导出完成还会弹框。
+        if _window_closing(self):
+            return
         with self.lock:
             if not self.roi_data_queue:
                 qw.QMessageBox.information(self, "提示", "队列为空，无数据可处理")
@@ -929,6 +935,9 @@ class MainWindow(SimMainWindow):
             self.btn_saveROIImage_state = False
             self.ui.btn_saveROIImage.setStyleSheet("background-color: #E1E1E1")            
         else:
+            # 关窗开始后不再开启保存 ROI 图片；已开着的照常关（上一支是停止类）。
+            if _window_closing(self):
+                return
             self.btn_saveROIImage_state = True
             self.ui.btn_saveROIImage.setStyleSheet("background-color: #4EEE94")
 
@@ -1079,6 +1088,9 @@ class MainWindow(SimMainWindow):
         """背景提取功能按钮:
            把显示的图像抓出来,复制给给创建的背景图像变量,具体操作在slot_updata_displayFastCameraFrameIndex_FPS()函数中;
            并将背景图片发送给图像处理线程"""
+        # 关窗开始后不再提取背景、不再给识别线程发参数。
+        if _window_closing(self):
+            return
         self.btn_backgroundExtract_state = True
         self.update_image_processing_para()
 
@@ -1975,7 +1987,12 @@ class MainWindow(SimMainWindow):
                 raise OSError(f"OpenCV failed to write {filename}")
             return str(filename)
 
-        self._roi_image_executor.submit(_write)
+        # 晚到的结果是关窗前已拍到的数据，关窗过程中照常写；写盘线程池在关窗收尾
+        # （_close_system_final）关掉之后再到的只能丢弃：submit 会抛 RuntimeError，槽里抛错会让进程退出。
+        try:
+            self._roi_image_executor.submit(_write)
+        except RuntimeError as exc:
+            print(f"ROI 图像写盘线程池已关闭，丢弃 {filename}：{exc}")
 
     # Fast Camera Video Save 模块 
     def btn_enterSaveModel_function(self):
@@ -1986,6 +2003,9 @@ class MainWindow(SimMainWindow):
             self.ui.btn_snap.setEnabled(False)
             self.ui.btn_triggerSaveVideo.setEnabled(False)
         else:
+            # 关窗开始后不再进入录像保存模式；已在模式里的照常退出（上一支是停止类）。
+            if _window_closing(self):
+                return
             # 初始化关闭标识
             self.clouseVideoSivingModel = False
             self.ui.btn_enterSaveModel.setStyleSheet("background-color: #4EEE94")
@@ -2019,6 +2039,9 @@ class MainWindow(SimMainWindow):
             self.btn_missEventVideoSaveModel_state = False
             self.ui.btn_missEventVideoSaveModel.setStyleSheet("background-color: #E1E1E1")
         else:
+            # 关窗开始后不再开启漏检事件录像；已开着的照常关。
+            if _window_closing(self):
+                return
             self.btn_missEventVideoSaveModel_state = True
             self.ui.btn_missEventVideoSaveModel.setStyleSheet("background-color: #4EEE94")
             if self.btn_enterVideoSaveModel_state:
@@ -2054,12 +2077,18 @@ class MainWindow(SimMainWindow):
 
     def btn_snap_function(self):
         """fastCamera保存单张图片"""
+        # 关窗开始后不再截图。
+        if _window_closing(self):
+            return
         self.ui.btn_snap.setEnabled(False)
         self.FastCameraThread.camera_worker.cameraSnap_state = True
         self.ui.btn_snap.setEnabled(True)
 
     def btn_triggerSaveVideo_function(self):
         """触发保存视频"""
+        # 关窗开始后不再触发保存；关窗前已接单的一轮 Capture 经信号走到这里也一样拒绝。
+        if _window_closing(self):
+            return
         if self.btn_enterVideoSaveModel_state:
             try:
                 # 触发保存事件
@@ -2240,12 +2269,19 @@ class MainWindow(SimMainWindow):
             self.ui.btn_rinseChannelRelease.setEnabled(True)
 
     def btn_sCMOS_enterSaveModel_function(self):
+        # 关窗开始后不再弹提示框（这三个入口已停用，不碰硬件）。
+        if _window_closing(self):
+            return
         qw.QMessageBox.information(self, "SIM Preview", "SIM preview mode does not use the old sCMOS save module.")
 
     def btn_sCMOS_snap_function(self):
+        if _window_closing(self):
+            return
         qw.QMessageBox.information(self, "SIM Preview", "Snapshot saving for the legacy sCMOS module has been disabled.")
 
     def btn_sCMOS_videoSave_function(self):
+        if _window_closing(self):
+            return
         qw.QMessageBox.information(self, "SIM Preview", "Video saving for the legacy sCMOS module has been disabled.")
 
     @pyqtSlot(int)

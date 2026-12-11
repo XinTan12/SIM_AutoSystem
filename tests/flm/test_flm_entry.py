@@ -39,14 +39,18 @@ class FlmEntryTests(unittest.TestCase):
         import sim_control.main_window
         from systems.flm import app as flm_app
         from systems.launcher import LaunchContext
-        from systems import FLM
+        from systems import FLM, MICROFLUIDICS
 
         config, lock = object(), object()
         context = LaunchContext(FLM, Path("E:/flm/sim_control_config.json"), config, lock)
         with mock.patch.object(sim_control.main_window, "SimMainWindow") as window_class:
             window = flm_app.create_main_window(context)
 
-        window_class.assert_called_once_with(config=config, config_lock=lock)
+        # 另一套系统（微流控）的本机配置路径交给窗口，Save 按路径拒绝覆盖它。
+        window_class.assert_called_once_with(
+            config=config, config_lock=lock,
+            foreign_config_paths={"microfluidics": str(MICROFLUIDICS.config_path)},
+        )
         self.assertIs(window, window_class.return_value)
 
     def test_flm_app_source_imports_no_microfluidics_code(self):

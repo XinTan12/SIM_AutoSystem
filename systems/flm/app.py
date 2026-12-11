@@ -35,10 +35,13 @@ def create_main_window(context: LaunchContext) -> Any:
     """创建 FLM 主窗口（共用的 ``SimMainWindow``）。启动前检查通过后才由启动流程调用。
 
     窗口用 ``context`` 里严格读取的配置（不再自己读），配置锁也交给窗口，由关窗流程在写盘线程退出后释放。
+    另一套系统的本机配置路径按系统登记表交给窗口（``sim_control`` 不能 import ``systems``），Save 按路径拒绝覆盖它们。
     """
     from sim_control.main_window import SimMainWindow
+    from systems import SYSTEMS
 
-    return SimMainWindow(config=context.config, config_lock=context.config_lock)
+    foreign = {key: str(info.config_path) for key, info in SYSTEMS.items() if key != context.system.key}
+    return SimMainWindow(config=context.config, config_lock=context.config_lock, foreign_config_paths=foreign)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

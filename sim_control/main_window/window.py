@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from PyQt5.QtCore import QEvent, QMetaObject, QSize, Qt, pyqtSlot, pyqtSignal, QTimer
 import PyQt5.QtWidgets as qw
@@ -124,10 +125,19 @@ class SimMainWindow(
     # 保存文件夹的编号扫描在后台线程做，结果（请求号、文件夹、编号代次、ScanResult）经此信号回界面线程。
     signal_sim_save_scan_finished = pyqtSignal(object)
 
-    def __init__(self, *, config: AppConfig | None = None, config_lock: ConfigLock | None = None):
+    def __init__(
+        self,
+        *,
+        config: AppConfig | None = None,
+        config_lock: ConfigLock | None = None,
+        foreign_config_paths: Mapping[str, str] | None = None,
+    ):
         """``config`` 是启动流程已读好的本系统配置，不给就自己 ``load_app_config()``（测试用）；
-        ``config_lock`` 是启动流程拿到的配置锁，由关窗流程释放，不给为 None。"""
+        ``config_lock`` 是启动流程拿到的配置锁，由关窗流程释放，不给为 None；
+        ``foreign_config_paths`` 是另一套系统的本机配置路径（系统名 -> 路径），由各系统入口的窗口工厂按系统
+        登记表传入（``sim_control`` 不能 import ``systems``），Save 按路径拒绝覆盖它们。"""
         super().__init__()
+        self._foreign_config_paths = dict(foreign_config_paths or {})
         # 初始化UI
         self._build_content()
         self.sim_app_config = config if config is not None else load_app_config()

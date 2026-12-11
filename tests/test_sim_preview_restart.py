@@ -666,7 +666,7 @@ class SimPreviewRestartTests(unittest.TestCase):
                     start_number=7,
                     next_number=7,
                 )
-                window._reserve_sim_raw_save_path_for_task("task-1")
+                window._assign_sim_raw_save_spec_to_task("task-1", window._reserve_next_sim_save_spec())
 
                 self.assertEqual(
                     window._sim_raw_pending_save_specs["task-1"],
@@ -689,7 +689,7 @@ class SimPreviewRestartTests(unittest.TestCase):
                 combo = window.ui.cmb_main_savePath_objective
                 combo.setCurrentIndex(combo.findData("wi_60x"))
                 self.assertEqual(window.ui.spb_main_recon_na.value(), 0.79)
-                window._reserve_sim_raw_save_path_for_task("task-2")
+                window._assign_sim_raw_save_spec_to_task("task-2", window._reserve_next_sim_save_spec())
                 self.assertEqual(
                     window._sim_raw_pending_save_specs["task-2"],
                     {
@@ -1485,7 +1485,6 @@ class SimPreviewRestartTests(unittest.TestCase):
             connect_sim_raw_stack_save_worker_to_controller=mock.Mock(),
             _reserve_next_sim_save_spec=mock.Mock(return_value=raw_save_spec),
             _assign_sim_raw_save_spec_to_task=mock.Mock(),
-            _reserve_sim_raw_save_path_for_task=mock.Mock(),
             _clear_sim_raw_pending_save_path=mock.Mock(),
             update_sim_camera_action_buttons=mock.Mock(),
             set_sim_camera_controls_enabled=mock.Mock(),
@@ -1514,7 +1513,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         window._reserve_next_sim_save_spec.assert_called_once()
         self.assertIs(window._reserve_next_sim_save_spec.call_args.kwargs["z_scan_config"], z_scan_snapshot)
         window._assign_sim_raw_save_spec_to_task.assert_called_once_with("raw-task-1", raw_save_spec)
-        window._reserve_sim_raw_save_path_for_task.assert_not_called()
         window._clear_sim_raw_pending_save_path.assert_not_called()
         self.assertTrue(start_kwargs["prepare_running_order"])
         self.assertTrue(start_kwargs["initialize_hardware"])
@@ -1663,7 +1661,6 @@ class SimPreviewRestartTests(unittest.TestCase):
             ),
             _normal_sim_save_folder=lambda folder: folder,
             _assign_sim_raw_save_spec_to_task=mock.Mock(),
-            _reserve_sim_raw_save_path_for_task=mock.Mock(),
             _clear_sim_raw_pending_save_path=mock.Mock(),
             update_sim_camera_action_buttons=mock.Mock(),
             set_sim_camera_controls_enabled=mock.Mock(),
@@ -1683,7 +1680,6 @@ class SimPreviewRestartTests(unittest.TestCase):
         )
         window._reserve_next_sim_save_spec.assert_called_once()
         window._assign_sim_raw_save_spec_to_task.assert_called_once_with("focus-task-1", save_spec)
-        window._reserve_sim_raw_save_path_for_task.assert_not_called()
 
     def test_trigger_sim_formal_acquisition_blocks_when_preview_does_not_stop(self):
         from sim_control.models import AppConfig

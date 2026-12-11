@@ -596,14 +596,6 @@ class SavePathMixin:
             self._sim_raw_pending_save_specs = pending_specs
         pending_specs[task_id] = dict(save_spec)
 
-    def _reserve_sim_raw_save_path_for_task(self, task_id, z_scan_config=None):
-        task_id = str(task_id or "")
-        if not task_id:
-            return None
-        save_spec = self._reserve_next_sim_save_spec(z_scan_config=z_scan_config)
-        self._assign_sim_raw_save_spec_to_task(task_id, save_spec)
-        return save_spec
-
     def _clear_sim_raw_pending_save_path(self, task_id):
         try:
             pending_specs = getattr(self, "_sim_raw_pending_save_specs", None)

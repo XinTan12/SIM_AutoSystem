@@ -41,7 +41,9 @@ class DaqMixin:
     #   - “等硬件结果”：Load 的硬件命令还没处理完，DAQ 控件锁住，改值只从配置重填；
     #   - “DAQ 控件未同步”（``_daq_controls_unsynced``）：收尾刷新控件出错，下拉框里可能还留着候选线位；
     #   - “controller 未同步”：补同步（``_daq_resync_pending``）排队中或在途（``_daq_resync_inflight``），或失败
-    #     （``_daq_controller_desynced``）；会按 controller 当前线位出光或输出 TTL 的入口都拒绝。
+    #     （``_daq_controller_desynced``）；会按 controller 当前线位出光或输出 TTL 的入口都拒绝。新建 controller 时
+    #     赋配置线位失败（``runtime.py``）也进入这个状态。
+    # 退出：Refresh 重试成功；或之后某次 Load 收尾时线位已经一致（见 ``settings.py``）。
     # 状态属性都用 ``getattr`` 取默认值：测试里当 ``self`` 用的假对象没有这些属性。
 
     def _daq_output_block_reason(self) -> str | None:
@@ -135,6 +137,14 @@ class DaqMixin:
         label = getattr(ui, "lbl_main_daq_status", None)
         if label is not None:
             label.setText(DAQ_CONTROLS_UNSYNCED_TEXT)
+
+    def _say_daq_synced_after_load(self) -> None:
+        """Load 收尾清掉了旧的未同步状态：两种状态都没有了，状态标签回到正常说法。"""
+        if getattr(self, "_daq_controls_unsynced", False) is True or SimMainWindow._daq_controller_unsynced(self):
+            return
+        label = getattr(getattr(self, "ui", None), "lbl_main_daq_status", None)
+        if label is not None:
+            label.setText("DAQ configuration applied.")
 
     def _register_daq_resync(self, daq) -> None:
         """登记一次补同步（把 ``daq`` 同步给 controller）并推进。"""
@@ -600,19 +610,6 @@ class DaqMixin:
             selected_device,
         )
         self.on_main_daq_setting_changed()
-
-    def _persist_main_daq_config_from_ui(self):
-        """把 DAQ 模块 8 个线位下拉读回 ``sim_app_config.daq``；任一项缺失则保持原配置。"""
-        if not getattr(self, "_daq_module_wired", False):
-            return
-        try:
-            self.sim_app_config.daq = read_daq_config_from_line_combos(
-                self.main_daq_line_combos,
-                device_name=self.ui.cmb_main_daq_device.currentText(),
-            )
-        except ValueError:
-            # 控件尚未枚举（仅占位单项）或为空时不覆盖既有配置。
-            return
 
     def on_main_daq_setting_changed(self, *_):
         """DAQ 线位/设备改值 → 写回 daq 配置 + 落盘 + 同步 controller + 重建测试项 + 刷新摘要。"""

@@ -268,6 +268,20 @@ class LoadHardwareTests(SyncBase):
             self.assertEqual(world.levels()[-1], "information")
             self.assertEqual(set(three_places(world, controller).values()), {(CANDIDATE_DEVICE, f"{CANDIDATE_DEVICE}/port0/line0")})
 
+    def test_dispatch_error_report_reads_as_whole_sentences(self):
+        # 派发硬件命令时抛异常：提示里每条问题自带句号，开头说明“有问题”而不是单说“已加载。”。
+        path = self.candidate_file()
+        with async_world(self.root) as (world, controller):
+            with mock.patch.object(SimMainWindow, "_start_sim_hardware_command", side_effect=RuntimeError("dispatch boom")):
+                world.load(path)
+                world.wait_idle()
+            self.assertEqual(world.levels(), ["warning"], world.messages)
+            self.assertEqual(
+                world.texts()[0],
+                "已加载，但有问题：硬件命令没有完成：派发硬件命令时出错：dispatch boom。"
+                "DAQ 线位没有应用成功，已恢复为原线位。配置文件已写入。",
+            )
+
     def test_second_load_and_save_are_refused_while_the_command_is_pending(self):
         path = self.candidate_file()
         with async_world(self.root) as (world, controller):
@@ -410,6 +424,163 @@ class MismatchedControllerTests(SyncBase):
             self.assert_resynced_to_b(world, controller)
             self.assertTrue(window.ui.btn_main_daq_test.isEnabled())
 
+    def test_a_later_good_load_clears_the_controller_unsynced_state(self):
+        # 配置 B、controller A，Load 候选 A 且补同步也失败 → “DAQ 未同步”；再正常 Load 一份 Dev3：
+        # 这次命令成功，controller、配置、界面都是 Dev3，状态必须清掉（不能还要用户去点 Refresh）。
+        path_a = self.candidate_a()
+        path_dev3 = self.candidate_file("dev3.json")
+        with async_world(self.root) as (world, controller):
+            window = world.window
+            self.make_config_b_controller_a(world, controller)
+            with self.thread_plan([NoRunThread, NoRunThread]):
+                world.load(path_a)
+                world.wait_idle()
+                wait_slot_empty(window)
+            self.assertEqual(window._daq_output_block_reason(), UNSYNCED_REASON)
+            world.messages.clear()
+            world.load(path_dev3)
+            world.wait_idle()
+            wait_slot_empty(window)
+            self.assertEqual(world.levels(), ["information"], world.messages)
+            self.assertNotIn("还没有同步", world.texts()[0])
+            places = three_places(world, controller)
+            self.assertEqual(set(places.values()), {(CANDIDATE_DEVICE, f"{CANDIDATE_DEVICE}/port0/line0")}, places)
+            self.assertIs(window._daq_controller_desynced, False)
+            self.assertIsNone(window._daq_output_block_reason())
+            self.assertTrue(window.ui.btn_main_daq_test.isEnabled())
+            for combo in window.main_daq_line_combos.values():
+                self.assertTrue(combo.isEnabled())
+
+    def test_each_kind_of_launch_failure_of_the_resync_itself_enters_the_unsynced_state(self):
+        # 补同步自己的命令线程也没能启动（三种）：进入“DAQ 未同步”，引用清空，之后能再次 Load 并清掉状态。
+        for label in ("登记引用之后抛错", "start() 后线程不在运行", "线程标为运行却一直不执行"):
+            with self.subTest(label), TemporaryDirectory() as directory:
+                self.root = Path(directory)
+                path_a = self.candidate_a()
+                path_dev3 = self.candidate_file("dev3.json")
+                with async_world(self.root) as (world, controller):
+                    window = world.window
+                    self.make_config_b_controller_a(world, controller)
+                    current = {"title": None}
+                    original_start = SimMainWindow._start_sim_hardware_command
+
+                    def spy(owner, operation, on_success, on_error, title, _current=current):
+                        _current["title"] = title
+                        return original_start(owner, operation, on_success, on_error, title)
+
+                    if label == "登记引用之后抛错":
+                        armed = {"on": True}
+                        original_controls = window.update_sim_slm_controls
+
+                        def controls():
+                            if (armed["on"] and current["title"] == "DAQ resync"
+                                    and window._sim_hardware_command_thread is not None):
+                                armed["on"] = False
+                                raise RuntimeError("controls boom")
+                            return original_controls()
+
+                        window.update_sim_slm_controls = controls
+                        plan = [NoRunThread]
+                    elif label == "start() 后线程不在运行":
+                        plan = [NoRunThread, NoRunThread]
+                    else:
+                        plan = [NoRunThread, StuckThread]
+                    with mock.patch.object(SimMainWindow, "_start_sim_hardware_command", spy), self.thread_plan(plan):
+                        world.load(path_a)
+                        world.wait_idle()
+                        wait_slot_empty(window)
+                    self.assertEqual(current["title"], "DAQ resync", label)
+                    self.assertEqual(window._daq_output_block_reason(), UNSYNCED_REASON, label)
+                    self.assertIs(window._daq_controller_desynced, True, label)
+                    self.assertIs(window._daq_resync_inflight, False, label)
+                    self.assertIsNone(window._daq_resync_pending, label)
+                    self.assertIsNone(window._daq_resync_thread, label)
+                    self.assertIsNone(window._sim_hardware_command_thread, label)
+                    self.assertFalse(window._daq_resync_in_progress(), label)
+                    self.assertFalse(window._config_writer.paused, label)
+                    self.assertEqual(window.sim_app_config.daq.slm_enable_line, LINE_13, label)
+                    self.assertEqual(controller.daq_config.slm_enable_line, BASE_LINE_0, label)
+                    self.assertIn("还没有同步到硬件控制", world.texts()[-1], label)
+                    # 之后能再次 Load：这次命令成功，状态清掉。
+                    self.release_retained(window)
+                    world.messages.clear()
+                    world.load(path_dev3)
+                    world.wait_idle()
+                    wait_slot_empty(window)
+                    self.assertEqual(world.levels(), ["information"], (label, world.messages))
+                    self.assertIsNone(window._daq_output_block_reason(), label)
+                    places = three_places(world, controller)
+                    self.assertEqual(
+                        set(places.values()), {(CANDIDATE_DEVICE, f"{CANDIDATE_DEVICE}/port0/line0")}, (label, places),
+                    )
+
+    def test_resync_is_dispatched_right_away_when_the_first_command_never_took_the_slot(self):
+        # 首条 Load 命令派发前抛异常、或被拒绝而槽位空着：登记补同步后当场派发一次，完成后 Load 结束、写盘恢复。
+        for label in ("派发前抛异常", "被拒绝但槽位空着"):
+            with self.subTest(label), TemporaryDirectory() as directory:
+                self.root = Path(directory)
+                path_a = self.candidate_a()
+                with async_world(self.root) as (world, controller):
+                    window = world.window
+                    self.make_config_b_controller_a(world, controller)
+                    titles = []
+                    original_start = SimMainWindow._start_sim_hardware_command
+
+                    def wrapper(owner, operation, on_success, on_error, title, _label=label):
+                        titles.append(title)
+                        if len(titles) == 1:
+                            if _label == "派发前抛异常":
+                                raise RuntimeError("dispatch boom")
+                            return False
+                        return original_start(owner, operation, on_success, on_error, title)
+
+                    with mock.patch.object(SimMainWindow, "_start_sim_hardware_command", wrapper):
+                        world.load(path_a)
+                        world.wait_idle()
+                        wait_slot_empty(window)
+                    self.assertEqual(titles, ["load hardware configuration", "DAQ resync"], label)
+                    self.assert_resynced_to_b(world, controller)
+                    self.assertFalse(window._config_writer.paused, label)
+                    self.assertTrue(world.idle(), label)
+                    self.assertEqual(world.levels(), ["warning"], (label, world.messages))
+                    self.assertIn("没有应用成功", world.texts()[0], label)
+                    self.assertNotIn("还没有同步", world.texts()[0], label)
+
+    def test_resync_waits_for_the_occupying_command_and_is_dispatched_once_after_it_ends(self):
+        # 首条 Load 命令被拒绝是因为槽位被别的命令占着：补同步等那条命令结束之后再派发一次。
+        path_a = self.candidate_a()
+        with async_world(self.root) as (world, controller):
+            window = world.window
+            self.make_config_b_controller_a(world, controller)
+            titles = []
+            gate = threading.Event()
+            self.addCleanup(gate.set)
+            original_start = SimMainWindow._start_sim_hardware_command
+
+            def wrapper(owner, operation, on_success, on_error, title):
+                titles.append(title)
+                if len(titles) == 1:
+                    # 这一刻槽位被别的命令占住（不经过本包装，不计入 titles），本次派发被拒绝。
+                    assert original_start(owner, lambda: gate.wait(10), lambda _r: None, lambda _m: None, "占位命令") is True
+                    return False
+                return original_start(owner, operation, on_success, on_error, title)
+
+            with mock.patch.object(SimMainWindow, "_start_sim_hardware_command", wrapper):
+                world.load(path_a)
+                # 槽位还被占着：补同步已登记但没派发，Load 还没结束。
+                self.assertIsInstance(window._daq_resync_pending, dict)
+                self.assertEqual(titles, ["load hardware configuration"])
+                self.assertFalse(world.idle())
+                wait_for_qt_condition(lambda: False, 0.2)
+                self.assertEqual(titles, ["load hardware configuration"], "占着槽位时不能派发")
+                gate.set()
+                world.wait_idle()
+                wait_slot_empty(window)
+            self.assertEqual(titles, ["load hardware configuration", "DAQ resync"])
+            self.assert_resynced_to_b(world, controller)
+            self.assertFalse(window._config_writer.paused)
+            self.assertEqual(world.levels(), ["warning"], world.messages)
+
     def test_unsynced_state_blocks_every_output_entry_that_checks_the_reason(self):
         path = self.candidate_a()
         with async_world(self.root) as (world, controller):
@@ -514,6 +685,34 @@ class NoControllerAndResultErrorTests(SyncBase):
             self.assertTrue(wait_for_qt_condition(lambda: window.sim_acquisition_controller is not None))
             self.assertEqual(window.sim_acquisition_controller.daq_config.device_name, CANDIDATE_DEVICE)
 
+    def test_a_new_controller_that_rejects_the_configured_lines_enters_the_unsynced_state(self):
+        # 新建 controller 时赋配置线位失败：只打印会让它停在默认线位却没人知道；要进“DAQ 未同步”，Refresh 可重试。
+        with load_world(self.root) as world:
+            window = world.window
+            old = window.sim_acquisition_controller
+            window.sim_acquisition_controller = None
+            window.sim_runtime_backend_signature = None
+            old.shutdown(wait=False)
+            with mock.patch.object(type(old), "apply_daq_config", side_effect=ValueError("线位冲突")):
+                window.ensure_sim_runtime()
+                self.assertTrue(wait_for_qt_condition(lambda: window.sim_acquisition_controller is not None))
+            self.assertEqual(window._daq_output_block_reason(), UNSYNCED_REASON)
+            self.assertIn("线位冲突", window.ui.lbl_main_daq_status.text())
+            # Refresh 是重试入口：把配置线位同步给 controller，成功后恢复。
+            window.ui.btn_main_daq_refresh.click()
+            self.assertTrue(wait_for_qt_condition(lambda: window._daq_output_block_reason() is None))
+            self.assertEqual(window.sim_acquisition_controller.daq_config.device_name, BASE_DEVICE)
+
+    def test_a_new_controller_that_takes_the_configured_lines_clears_a_stale_unsynced_flag(self):
+        with load_world(self.root) as world:
+            window = world.window
+            window._daq_controller_desynced = True
+            controller = mock.Mock()
+            SimMainWindow._apply_configured_daq_to_new_controller(window, controller)
+            controller.apply_daq_config.assert_called_once_with(window.sim_app_config.daq)
+            self.assertIs(window._daq_controller_desynced, False)
+            self.assertIsNone(window._daq_output_block_reason())
+
     def test_result_handling_exception_still_corrects_and_finishes_the_load(self):
         path = self.candidate_file()
         with async_world(self.root) as (world, controller):
@@ -597,6 +796,42 @@ class RefillFailureTests(SyncBase):
             self.assertTrue(ui.cmb_main_daq_device.isEnabled())
             for combo in window.main_daq_line_combos.values():
                 self.assertTrue(combo.isEnabled())
+
+    def test_a_later_good_load_clears_the_controls_unsynced_state(self):
+        # 第一次 Load 收尾刷新 DAQ 控件出错 → “DAQ 控件未同步”；第二次 Load 刷新成功，状态清掉、控件放开。
+        path = self.candidate_file()
+        with async_world(self.root) as (world, controller):
+            window = world.window
+            original = SimMainWindow._init_daq_module_from_config
+            calls = {"n": 0}
+
+            def init(owner=None):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("刷新 DAQ 控件出错")
+                return original(window)
+
+            window._init_daq_module_from_config = init
+            world.load(path)
+            world.wait_idle()
+            self.assertTrue(window._daq_controls_unsynced)
+            self.assertFalse(window.ui.btn_main_daq_test.isEnabled())
+            world.messages.clear()
+            other = self.candidate_file("other.json", device="Dev4")
+            world.load(other)
+            world.wait_idle()
+            wait_slot_empty(window)
+            self.assertEqual(world.levels(), ["information"], world.messages)
+            self.assertNotIn("DAQ 控件没有同步成功", world.texts()[0])
+            self.assertIs(window._daq_controls_unsynced, False)
+            self.assertIsNone(window._daq_output_block_reason())
+            ui = window.ui
+            self.assertEqual(ui.cmb_main_daq_device.currentText(), "Dev4")
+            self.assertTrue(ui.btn_main_daq_test.isEnabled())
+            self.assertTrue(ui.cmb_main_daq_device.isEnabled())
+            for combo in window.main_daq_line_combos.values():
+                self.assertTrue(combo.isEnabled())
+            self.assertNotIn("没有同步成功", ui.lbl_main_daq_status.text())
 
 
 class SettleForCloseTests(SyncBase):
