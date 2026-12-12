@@ -14,7 +14,7 @@ import pytest
 import tifffile
 from PyQt5 import QtTest, QtWidgets
 
-from tests.test_ui_regressions import load_windows_gui_fonts
+from .test_ui_regressions import load_windows_gui_fonts
 
 from sim_control.adapters import HardwareError
 from sim_control.errors import SingleCaptureCleanupError
@@ -29,7 +29,7 @@ def app():
 
 @pytest.fixture
 def main(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "control_wangbo"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "systems" / "microfluidics" / "control_wangbo"))
     for name in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):
         if name not in sys.modules:
             monkeypatch.setitem(sys.modules, name, types.ModuleType(name))

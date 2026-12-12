@@ -8,12 +8,12 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
 
-from tests.test_ui_regressions import load_windows_gui_fonts
+from .test_ui_regressions import load_windows_gui_fonts
 
 
 # 项目根与 control_wangbo 子目录都加入 sys.path，因 control_wangbo/main.py 用相对裸 import。
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CONTROL_ROOT = PROJECT_ROOT / "control_wangbo"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CONTROL_ROOT = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))

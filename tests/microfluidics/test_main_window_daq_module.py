@@ -19,8 +19,8 @@ from unittest import mock
 
 from PyQt5 import QtCore, QtWidgets
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CONTROL_ROOT = PROJECT_ROOT / "control_wangbo"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CONTROL_ROOT = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
 for _p in (PROJECT_ROOT, CONTROL_ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
@@ -30,7 +30,7 @@ sys.modules.setdefault("mvsdk", types.ModuleType("mvsdk"))
 sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
 
 from control_wangbo.CellSorting_ui import Ui_Single_Cell_Sorting  # noqa: E402
-from tests.test_ui_regressions import _combo_text_width, _wait_for_qt_condition, load_windows_gui_fonts  # noqa: E402
+from .test_ui_regressions import _combo_text_width, _wait_for_qt_condition, load_windows_gui_fonts  # noqa: E402
 from sim_control.models import AppConfig  # noqa: E402
 
 legacy_main = importlib.import_module("control_wangbo.main")

@@ -24,8 +24,8 @@ Thumbs.db
 
 dxdiag_codex.txt
 test_captures/
-*_ROI_recordData/
-**/*_ROI_recordData/
+*ROI_recordData/
+**/*ROI_recordData/
 *_image/
 **/*_image/
 crash_frames/
@@ -37,5 +37,9 @@ wiener_reconstruction_fast/
 SDK/*
 !SDK/README.md
 
-control_wangbo/.vs/
-control_wangbo/.vscode/
+systems/microfluidics/control_wangbo/.vs/
+systems/microfluidics/control_wangbo/.vscode/
+
+# FLM 配置在本机首次启动时生成，不入库；启动前检查留下的旧位置备份也不入库。
+systems/flm/config/*.json
+*.pre-split*.bak

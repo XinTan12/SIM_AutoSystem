@@ -5,8 +5,8 @@
       槽位、激光选择、采集控制、Pipeline 状态显示与滚动日志，供
       ``python -m sim_control.sim_acquisition_app`` 入口单独调试 SIM 采集链路。
     - 模块级 helper：DAQ 线位下拉读写（``read_daq_config_from_line_combos`` /
-      ``populate_daq_line_combos``）、Recon 控件读写（``read/write_reconstruction_config_*``）、
-      ``clone_app_config`` 等，供 ``SimControlWindow`` 与 ``control_wangbo`` 主界面复用。
+      ``populate_daq_line_combos``），供 ``SimControlWindow`` 与 ``control_wangbo`` 主界面复用；
+      ``clone_app_config`` 深拷贝 ``AppConfig``（原为已删除的 ``SimSettingsDialog`` 而设，目前仓库里没有调用方）。
 
 历史：
     SIM 设置弹窗 ``SimSettingsDialog`` 的 DAQ / Recon 两页已于 2026-06-26 迁入
@@ -80,10 +80,10 @@ from .adapters import (
     find_best_running_order,
 )
 from .config_store import (
-    DEFAULT_CONFIG_PATH,
     DEFAULT_RECONSTRUCTION_OUTPUT_DIR,
     app_config_from_dict,
     app_config_to_dict,
+    default_config_path,
     load_app_config,
     save_app_config,
     validate_app_config,
@@ -357,8 +357,9 @@ def clone_app_config(config: AppConfig) -> AppConfig:
     """通过 dict 中转的方式深拷贝 ``AppConfig``。
 
     用途：
-        ``SimSettingsDialog`` 编辑配置时拿到的是外部对象的"独立副本"，避免用户
-        点击 ``Cancel`` 时已修改的字段污染调用方持有的 AppConfig。
+        调用方拿到与原对象互不影响的"独立副本"，修改副本不会污染调用方持有的
+        AppConfig。原为已删除的 ``SimSettingsDialog`` 编辑配置、点 ``Cancel``
+        丢弃修改而设。
     """
     # 借助现成的 dict 转换路径完成深拷贝；同时跑一次迁移链以确保 schema 一致。
     return app_config_from_dict(app_config_to_dict(config))
@@ -390,7 +391,7 @@ class SimControlWindow(QMainWindow):
         # 1) 调父类构造让 QMainWindow 接管生命周期。
         super().__init__(parent)
         # 2) 加载配置；缺失文件 ``load_app_config`` 会自建默认。
-        self.config = load_app_config(config_path or DEFAULT_CONFIG_PATH)
+        self.config = load_app_config(config_path or default_config_path())
         self.config.selected_running_order = ""
         # 3) 创建采集控制器并接管所有硬件 adapter（真实/仿真由 backend 决定）。
         self.controller = SimAcquisitionController(
@@ -877,7 +878,7 @@ class SimControlWindow(QMainWindow):
     @_catch_to_error
     def _load_config_from_disk(self) -> None:
         """Load Config 按钮：从磁盘重读配置 → 写回控件 → 刷新线位。"""
-        self.config = load_app_config(self.config.config_path or DEFAULT_CONFIG_PATH)
+        self.config = load_app_config(self.config.config_path or default_config_path())
         self.config.selected_running_order = ""
         self.controller.red_laser_nm = int(self.config.red_laser_nm)
         self.controller.z_scan_config = self.config.z_scan
@@ -891,7 +892,7 @@ class SimControlWindow(QMainWindow):
     def _save_config_to_disk(self) -> None:
         """Save Config 按钮：先同步 UI → config，再写盘。"""
         self._sync_config_from_widgets()
-        path = save_app_config(self.config, self.config.config_path or DEFAULT_CONFIG_PATH)
+        path = save_app_config(self.config, self.config.config_path or default_config_path())
         self._log(f"Config saved to {path}")
 
     def _initialize_hardware(self) -> None:
@@ -1396,7 +1397,7 @@ class SimControlWindow(QMainWindow):
         try:
             # 1) 把控件状态写回 config 并保存到磁盘。失败时打日志但不阻塞关闭。
             self._sync_config_from_widgets()
-            save_app_config(self.config, self.config.config_path or DEFAULT_CONFIG_PATH)
+            save_app_config(self.config, self.config.config_path or default_config_path())
         except Exception:
             self._log(traceback.format_exc())
         # 2) 取消仍在执行的一次性硬件操作。``quit`` 只会在 worker 返回后

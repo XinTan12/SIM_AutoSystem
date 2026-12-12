@@ -17,8 +17,8 @@ from pathlib import Path
 from PyQt5 import QtWidgets
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CONTROL_ROOT = PROJECT_ROOT / "control_wangbo"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CONTROL_ROOT = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 if str(CONTROL_ROOT) not in sys.path:

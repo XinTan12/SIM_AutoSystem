@@ -1,6 +1,6 @@
 # KA3005PS LED 控制与验收
 
-主 GUI 使用“SIM9帧采集”右侧上下两个按钮：上方为“LED连接”/“断开LED”，下方为 LED 输出开关。默认工作预设为 **2.70 V / 0.300 A / OVP 开启 / OCP 开启**，保存在 `config/sim_control_config.json` 的 `led_power` 段；修改后重启 GUI 生效。点击连接时自动串口匹配唯一 USB `0416:5011`，9600/8N1、无流控；也可配置明确端口。
+主 GUI 使用“SIM9帧采集”右侧上下两个按钮：上方为“LED连接”/“断开LED”，下方为 LED 输出开关。默认工作预设为 **2.70 V / 0.300 A / OVP 开启 / OCP 开启**，保存在本系统配置文件（微流控 `systems/microfluidics/config/sim_control_config.json`，FLM `systems/flm/config/sim_control_config.json`）的 `led_power` 段；修改后重启 GUI 生效。点击连接时自动串口匹配唯一 USB `0416:5011`，9600/8N1、无流控；也可配置明确端口。
 
 ## 行为
 
@@ -34,7 +34,7 @@ STATUS?
 
 ## 真机复核步骤
 
-1. 退出原厂控制软件，确认供电、USB 数据线和负载连接正常。运行根目录 `start.cmd`。
+1. 退出原厂控制软件，确认供电、USB 数据线和负载连接正常。运行根目录的 `start_mf.cmd`（FLM 那台用 `start_flm.cmd`）。
 2. 确认启动没有 LED 弹窗，上方“LED连接”可用，下方 OFF 禁用。点击“LED连接”，成功后上方变为“断开LED”，下方仍 OFF 且可用；核对电源显示 2.70 V、0.300 A，OVP/OCP 指示均开启。
 3. 需要照明时点击下方 LED 按钮；回读成功后显示 ON。再次点击应回到 OFF；点击“断开LED”应确认关灯并释放串口，之后可以重新连接。若显示未知，查看弹错及 tooltip 中的具体原因，再通过连接按钮重试。
 4. 正常关闭窗口，确认无 LED 弹窗；连接过且尚未成功断开时应确认电源输出 OFF。从未连接或已成功断开的窗口退出不应再次访问电源。退出过程中不要强制结束进程。

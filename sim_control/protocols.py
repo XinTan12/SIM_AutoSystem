@@ -132,8 +132,9 @@ class SlmAdapter(Protocol):
 
     协作：
         真实实现在 ``KopinSlmAdapter``，仿真实现在 ``SimulatedSlmAdapter``。
-        ``SimSettingsDialog`` 不应持有 SLM 生命周期，必须共享 controller 的
-        ``slm_adapter`` 实例，避免 R11 WinUSB 设备被重复打开。
+        GUI 侧（集成主界面的 DAQ 诊断测试 ``daq_testing.DaqTestRunner`` 等）不应持有
+        SLM 生命周期，必须共享 controller 的 ``slm_adapter`` 实例，避免 R11 WinUSB
+        设备被重复打开。
     """
 
     def initialize(self) -> None: ...
@@ -175,7 +176,7 @@ class DaqAdapter(Protocol):
         - 设备/线位枚举（GUI 下拉用）。
         - 播放 ``WaveformPlan``（一次 SIM9 采集的核心动作）。
         - 把所有 SIM 相关线置低（采集结束或停止后做安全归位）。
-        - 单线脉冲测试（DAQ 设置弹窗的诊断按钮使用）。
+        - 单线脉冲测试（主界面 DAQ 模块的诊断按钮经 ``daq_testing.DaqTestRunner`` 使用）。
 
     协作：
         真实实现在 ``NIDaqAdapter``，仿真实现在 ``SimulatedDaqAdapter``。

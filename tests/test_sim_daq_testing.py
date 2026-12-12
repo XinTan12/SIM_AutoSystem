@@ -1,25 +1,29 @@
-"""SIM 设置弹窗 DAQ 测试动作的回归测试。
+"""DAQ 诊断测试动作的回归测试（原 SIM 设置弹窗的 DAQ 测试，逻辑现在在 ``sim_control/daq_testing.py``）。
 
 作用：
-    覆盖三类与 DAQ 测试相关的小型回归：
+    覆盖与 DAQ 测试相关的小型回归：
         1. ``build_daq_test_target_items``：测试目标下拉的项目顺序与中性红光命名
            （旧 640 配置经迁移后红光行显示为 ``Laser red``）。
         2. 默认 ``DaqLineConfig`` 必须使用 USB-6423 稀疏映射
            ``slm_enable=0/trigger=1/finish=2/cam=8/405=9/488=10/561=11/red=12``。
-        3. ``NIDaqWaveformBuilder`` 在迁移 640/647 配置后红光角色统一为中性
+        3. ``NIDaqWaveformBuilder`` 在迁移旧 640 配置后红光角色为中性
            ``laser_red_line``，且 packed port 波形的 bit 模式与稀疏线位匹配。
-        4. ``NIDaqAdapter.pulse_line`` 通过 mock nidaqmx 测试：先写 0 → 写位掩码 → 等待 →
-           最终写 0；目标位是 ``1 << line_index``。
+        4. SIM 采集测试（``DaqTestRunner``）：先应用相机推荐的帧间隔再构建波形，取不到推荐值时退回 50 ms。
+        5. ``NIDaqAdapter.pulse_line`` 通过 mock nidaqmx 测试：先写 0 → 写位掩码 → 等待 →
+           最终写 0；目标位是 ``1 << line_index``；停止事件能提前结束脉冲。
+        6. ``NIDaqAdapter.set_line`` 静态单线输出（含非法线号），以及仿真 DAQ 的调用记录。
+        7. SLM 激活时序测试（``DaqTestRunner``）：用仿真 adapter 走到 ACT，结束时 enable 拉低、DAQ 全 0；
+           ``run_test`` 拒绝相机线和未知测试目标。
 
 协作关系：
     上游：``unittest``、``unittest.mock``。
-    下游：``sim_control.gui.build_daq_test_target_items``、``sim_control.models``、
-          ``sim_control.config_store.app_config_from_dict``、``sim_control.waveform``、
-          ``sim_control.adapters.NIDaqAdapter``。
+    下游：``sim_control.gui.build_daq_test_target_items``、``sim_control.daq_testing.DaqTestRunner``、
+          ``sim_control.models``、``sim_control.config_store.app_config_from_dict``、``sim_control.waveform``、
+          ``sim_control.adapters.NIDaqAdapter``、``sim_control.sim_adapters``、``sim_control.slm_repertoire``。
 
 维护要点：
-    - 测试中"638 命名迁移"覆盖 ``640/647 → 638`` 历史改动；该迁移逻辑由
-      ``_migrate_v0_to_v1`` 完成，删除该迁移前请保留本测试。
+    - 测试中"638 命名迁移"覆盖旧 ``640 → 638`` 的历史改动（647 自 schema v13 起保留为 647，不在这里测）；
+      该迁移逻辑由 ``_migrate_v0_to_v1`` 完成，删除该迁移前请保留本测试。
     - DAQ 线位约定改变（不太可能）时需同步本测试与 ``models.DEFAULT_DAQ_LINE_INDICES``。
 """
 

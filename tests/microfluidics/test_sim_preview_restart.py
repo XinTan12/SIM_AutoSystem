@@ -49,11 +49,11 @@ from unittest import mock
 import numpy as np
 from PyQt5 import QtCore, QtTest, QtWidgets
 
-from tests.test_ui_regressions import _combo_text_width, load_windows_gui_fonts
+from .test_ui_regressions import _combo_text_width, load_windows_gui_fonts
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CONTROL_ROOT = PROJECT_ROOT / "control_wangbo"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CONTROL_ROOT = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -268,7 +268,6 @@ class SimPreviewRestartTests(unittest.TestCase):
           ``preview_started`` 后切到 ``preview_active``。
         - 正式采集前必须停 live preview；停止失败要阻止采集并恢复请求状态。
         - 9 帧采集完成后若用户原本在 live preview，应自动重启 live preview。
-        - 设置弹窗打开/关闭不影响 live preview 状态。
     """
 
     def test_ensure_sim_runtime_reuse_syncs_machine_red_identity(self):

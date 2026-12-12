@@ -10,8 +10,8 @@ from unittest import mock
 
 from PyQt5 import QtTest, QtWidgets
 
-ROOT = Path(__file__).resolve().parents[1]
-for root in (ROOT, ROOT / "control_wangbo"):
+ROOT = Path(__file__).resolve().parents[2]
+for root in (ROOT, ROOT / "systems" / "microfluidics" / "control_wangbo"):
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
 for name in ("MCUTriggerThread", "mvsdk", "FastCameraThread"):

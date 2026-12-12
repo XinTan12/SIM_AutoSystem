@@ -25,7 +25,7 @@ from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from unittest import mock
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -544,7 +544,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
         sys.modules.setdefault("MCUTriggerThread", _types.ModuleType("MCUTriggerThread"))
         sys.modules.setdefault("mvsdk", _types.ModuleType("mvsdk"))
         sys.modules.setdefault("FastCameraThread", _types.ModuleType("FastCameraThread"))
-        control_root = PROJECT_ROOT / "control_wangbo"
+        control_root = PROJECT_ROOT / "systems" / "microfluidics" / "control_wangbo"
         if str(control_root) not in sys.path:
             sys.path.insert(0, str(control_root))
         import importlib

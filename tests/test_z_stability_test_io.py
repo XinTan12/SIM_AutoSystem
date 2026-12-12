@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import copy
 import csv
+import errno
 import json
+import os
 import threading
 import time
 import unittest
@@ -187,6 +189,14 @@ def _wait_for(predicate, timeout_s: float = 2.0) -> None:
         if time.monotonic() >= deadline:
             raise AssertionError("test condition did not become true")
         time.sleep(0.002)
+
+
+def _replace_lock_error(source, target, winerror: int) -> PermissionError:
+    """构造 Windows 上 os.replace 遇到文件被短暂占用时那种异常：带 winerror 和两个文件名（提示文字不影响测试）。"""
+    error = PermissionError(errno.EACCES, "拒绝访问。", os.fspath(source), winerror, os.fspath(target))
+    # 非 Windows 平台的构造函数不设 winerror，补上后各平台的测试含义一致
+    error.winerror = winerror
+    return error
 
 
 class ZStabilityTestWriterTests(unittest.TestCase):
@@ -479,9 +489,9 @@ class ZStabilityTestWriterTests(unittest.TestCase):
                     on_record=writer.submit_record, check_health=writer.check_health,
                 )
                 manifest = writer.finish(result.as_dict())
-            self.assertEqual(result.status, "complete")
+            self.assertEqual(result.status, "complete", result.error)
             self.assertEqual(result.completed_steps, 3)
-            self.assertEqual(manifest["save_status"], "saved")
+            self.assertEqual(manifest["save_status"], "saved", manifest["error"])
             self.assertEqual(manifest["records_written"], 4)
             saved = json.loads((output / "run.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["format_version"], 3)
@@ -538,7 +548,7 @@ class ZStabilityTestWriterTests(unittest.TestCase):
                 writer.submit_record(record)
             manifest = writer.finish({"status": "complete", "anchor_z_um": 10.0, "failed_steps": 1, "return_outcome": {"status": "failed"}})
 
-            self.assertEqual(manifest["save_status"], "saved")
+            self.assertEqual(manifest["save_status"], "saved", manifest["error"])
             self.assertTrue(manifest["writer_finished"])
             self.assertEqual(manifest["records_written"], 3)
             self.assertEqual(manifest["sample_rows_written"], 13)
@@ -597,15 +607,29 @@ class ZStabilityTestWriterTests(unittest.TestCase):
                 io_threads.append(threading.get_ident())
                 return path_mkdir(path, *args, **kwargs)
 
+            # 覆盖 run.json 碰上占用时会 sleep 重试，也必须只发生在写线程里
+            replace_threads: list[int] = []
+            real_replace = os.replace
+
+            def checked_replace(source, target):
+                replace_threads.append(threading.get_ident())
+                return real_replace(source, target)
+
             writer = ZStabilityTestWriter(output, {})
-            with mock.patch.object(Path, "open", checked_open), mock.patch.object(Path, "mkdir", checked_mkdir), mock.patch.object(writer, "_render_error_plot") as render:
+            with (
+                mock.patch.object(Path, "open", checked_open),
+                mock.patch.object(Path, "mkdir", checked_mkdir),
+                mock.patch.object(os, "replace", checked_replace),
+                mock.patch.object(writer, "_render_error_plot") as render,
+            ):
                 writer.start()
                 writer.submit_record(_record())
                 manifest = writer.finish({"status": "cancelled"})
             render.assert_called_once()
-            self.assertEqual(manifest["save_status"], "saved")
+            self.assertEqual(manifest["save_status"], "saved", manifest["error"])
             self.assertTrue(io_threads)
-            self.assertEqual(set(io_threads), {writer.writer_thread_ident})
+            self.assertTrue(replace_threads)
+            self.assertEqual(set(io_threads + replace_threads), {writer.writer_thread_ident})
             self.assertNotEqual(writer.writer_thread_ident, threading.get_ident())
             self.assertEqual(json.loads((output / "run.json").read_text(encoding="utf-8"))["result"]["status"], "cancelled")
 
@@ -686,6 +710,105 @@ class ZStabilityTestWriterTests(unittest.TestCase):
             self.assertEqual(saved["save_status"], "failed")
             self.assertIn("synthetic disk full", saved["error"])
 
+    def test_transient_windows_lock_on_run_json_is_retried_and_report_is_saved(self) -> None:
+        # 2026-12 偶发失败：后台程序还开着上一版 run.json 时覆盖它，报 WinError 5；
+        # 源文件被占用时是 WinError 32。短暂占用应重试成功，报告照常 saved。
+        real_replace = os.replace
+        for winerror in (5, 32):
+            with self.subTest(winerror=winerror), TemporaryDirectory() as temporary:
+                output = Path(temporary) / "report"
+                writer = ZStabilityTestWriter(output, {})
+                injected: list[str] = []
+                pending = 2  # 每一版 run.json 先注入两次占用
+
+                def flaky_replace(source, target):
+                    nonlocal pending
+                    if Path(target).parent != output:
+                        return real_replace(source, target)
+                    if pending:
+                        pending -= 1
+                        injected.append(Path(target).name)
+                        raise _replace_lock_error(source, target, winerror)
+                    # 真的碰上占用时照常抛出、由被测代码接着重试；替换成功后，下一版再注入两次。
+                    # 只数注入的次数，真实占用多出来的尝试不影响断言。
+                    real_replace(source, target)
+                    pending = 2
+                    return None
+
+                with mock.patch.object(writer, "_render_error_plot"), mock.patch.object(os, "replace", flaky_replace):
+                    writer.start()
+                    writer.submit_record(_record())
+                    manifest = writer.finish({"status": "complete"})
+                self.assertEqual(manifest["save_status"], "saved", manifest["error"])
+                # 初始化、写一条记录、收尾各替换一次 run.json，每次都先被占用两次
+                self.assertEqual(injected, ["run.json"] * 6)
+                saved = json.loads((output / "run.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["save_status"], "saved")
+                self.assertEqual(saved["records_written"], 1)
+                self.assertFalse((output / ".run.json.tmp").exists())
+
+    def test_persistent_or_non_transient_replace_error_still_fails_report(self) -> None:
+        # 重试只吸收短暂占用：持续占用用完重试后仍报失败，并在报错里注明重试过；WinError 5 还可能是
+        # 文件只读或没有写权限，报错不能一概说成被占用。没有 winerror 的权限错误（非 Windows 平台的情形）
+        # 和磁盘满一次就报失败。
+        real_replace = os.replace
+        retry_delays = (0.0, 0.0, 0.0)
+        retried = len(retry_delays) + 1
+        # （子用例名，造异常，每次写 run.json 的尝试次数，报错里应有的说明；None 表示不该提“已重试”）
+        cases = (
+            (
+                "persistent lock on target",
+                lambda source, target: _replace_lock_error(source, target, 5),
+                retried,
+                "已重试 3 次、等了约 0.0 s，仍被拒绝访问：可能仍被别的程序占用，也可能是文件只读或没有写权限",
+            ),
+            (
+                "persistent lock on source",
+                lambda source, target: _replace_lock_error(source, target, 32),
+                retried,
+                "已重试 3 次、等了约 0.0 s，仍被别的程序占用",
+            ),
+            ("permission error without winerror", lambda source, target: PermissionError(errno.EACCES, "权限不足"), 1, None),
+            ("disk full", lambda source, target: OSError(errno.ENOSPC, "磁盘已满"), 1, None),
+        )
+        for name, make_error, attempts_per_write, note in cases:
+            with self.subTest(name), TemporaryDirectory() as temporary:
+                output = Path(temporary) / "report"
+                writer = ZStabilityTestWriter(output, {})
+                initialized = False
+                attempts: list[str] = []
+
+                def failing_replace(source, target):
+                    nonlocal initialized
+                    if Path(target).parent != output:
+                        return real_replace(source, target)
+                    if not initialized:
+                        # 初始化那次照常替换，让 start() 成功；真的碰上占用时由被测代码按正常间隔重试
+                        real_replace(source, target)
+                        initialized = True
+                        return None
+                    attempts.append(Path(target).name)
+                    raise make_error(source, target)
+
+                with mock.patch.object(writer, "_render_error_plot"), mock.patch.object(os, "replace", failing_replace):
+                    writer.start()
+                    # 初始化之后才把重试间隔换成 0，用例不必真等约 1 s
+                    with mock.patch("sim_control.z_stability_test_io._REPLACE_RETRY_DELAYS_S", retry_delays):
+                        writer.submit_record(_record())
+                        manifest = writer.finish({"status": "complete"})
+                self.assertEqual(manifest["save_status"], "failed")
+                self.assertTrue(manifest["writer_finished"])
+                self.assertIn("saving position-test record failed", manifest["error"])
+                self.assertIn("saving final position-test summary failed", manifest["error"])
+                if note is None:
+                    self.assertNotIn("已重试", manifest["error"])
+                else:
+                    self.assertIn(note, manifest["error"])
+                # 记录那次和收尾那次各自的尝试次数：持续占用用完重试，其他错误不重试
+                self.assertEqual(attempts, ["run.json"] * (2 * attempts_per_write))
+                self.assertEqual(manifest["records_written"], 1)
+                self.assertEqual(len(_read_csv(output / "samples.csv")), 6)
+
     def test_plot_failure_preserves_completed_csv_but_marks_report_failed(self) -> None:
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "report"
@@ -703,7 +826,9 @@ class ZStabilityTestWriterTests(unittest.TestCase):
     def test_finish_timeout_remains_failed_after_writer_later_finishes(self) -> None:
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "report"
-            writer = ZStabilityTestWriter(output, {}, finish_timeout_s=0.03, enqueue_poll_s=0.005)
+            # finish 超时要长于写线程走到收尾画图的时间：2026-12 实测负载下这段可达 74 ms，
+            # 原来的 30 ms 会让下面 entered 的断言偶发失败；0.5 s 仍远短于画图里等 release 的 2 s。
+            writer = ZStabilityTestWriter(output, {}, finish_timeout_s=0.5, enqueue_poll_s=0.005)
             entered, release = threading.Event(), threading.Event()
 
             def delayed_plot():
@@ -769,7 +894,7 @@ class ZStabilityTestWriterTests(unittest.TestCase):
             writer = ZStabilityTestWriter(output, {"z_scan": {"stability": {"position_tolerance_um": 0.01}}})
             writer.start()
             manifest = writer.finish({"status": "cancelled", "completed_steps": 0})
-            self.assertEqual(manifest["save_status"], "saved")
+            self.assertEqual(manifest["save_status"], "saved", manifest["error"])
             self.assertEqual(manifest["sample_rows_written"], 0)
             self.assertEqual(_read_csv(output / "steps.csv"), [])
             self.assertEqual(_read_csv(output / "samples.csv"), [])

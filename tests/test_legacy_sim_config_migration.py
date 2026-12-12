@@ -4,27 +4,24 @@
     覆盖项目历次 schema 变更后的迁移正确性，确保用户旧 JSON 配置在新代码下仍能加载：
         1. ``BackendConfig`` 字段已收敛为 ``fusion_bt_sdk_path/slm_sdk_path/simulation_mode``
            三项；旧 ``deprecated_*`` 字段被丢弃。
-        2. ``merge_legacy_sim_control_payload`` 在 ``control_wangbo/main.py`` 内的合并
-           逻辑同样应忽略已废弃字段。
-        3. v1→v2 迁移会补齐 ``backend.simulation_mode=False``；v2→v3 会补
+        2. v1→v2 迁移会补齐 ``backend.simulation_mode=False``；v2→v3 会补
            ``selected_running_order=""``。
-        4. ``selected_running_order`` round-trip 通过 ``app_config_*_dict``。
-        5. ``config_path`` 字段不会被持久化到 JSON（避免暴露本机绝对路径）；
+        3. ``selected_running_order`` round-trip 通过 ``app_config_*_dict``。
+        4. ``config_path`` 字段不会被持久化到 JSON（避免暴露本机绝对路径）；
            但 ``save_app_config`` 仍把它保留在内存 AppConfig 中以便下次保存。
-        6. 第四路红光波长按机器可配置（638/647）：最老的错误命名 ``640`` 仍归一到默认红光
+        5. 第四路红光波长按机器可配置（638/647）：最老的错误命名 ``640`` 仍归一到默认红光
            638；真实波长 ``647`` 现在**保留为机器红光身份**（``red_laser_nm=647``），不再压成
            638；所有历史红光 DAQ 线键统一合并到 ``laser_red_line``。
-        7. ``apply_real_hardware_preference``（``control_wangbo/main.py``）能用真实
-           设备列表覆盖旧 placeholder 标识，且在无设备时保留原标签。
+    微流控主窗口里的两个 helper（``merge_legacy_sim_control_payload``、
+    ``apply_real_hardware_preference``）的测试已挪到
+    ``tests/microfluidics/test_main_config_helpers.py``，本文件不再 import 主窗口模块。
 
 协作关系：
     上游：``unittest``、``tempfile``、``json``。
-    下游：``sim_control.config_store``、``sim_control.models``、``control_wangbo.main``。
+    下游：``sim_control.config_store``、``sim_control.models``。
 
 维护要点：
     - 每次 ``CURRENT_CONFIG_VERSION`` +1 时必须在此添加对应迁移测试用例。
-    - ``control_wangbo`` 模块只读，但其 helper（``merge_legacy_sim_control_payload``、
-      ``apply_real_hardware_preference``）的行为锁定在这里。
 """
 
 import sys
@@ -35,10 +32,6 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-# ``control_wangbo.main`` 用裸 import 导入同目录模块；将其加入 sys.path 让本测试也能 import。
-CONTROL_WANGBO_ROOT = PROJECT_ROOT / "control_wangbo"
-if str(CONTROL_WANGBO_ROOT) not in sys.path:
-    sys.path.insert(0, str(CONTROL_WANGBO_ROOT))
 
 
 class LegacySimConfigMigrationTests(unittest.TestCase):
@@ -60,60 +53,6 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
             set(vars(backend).keys()),
             {"fusion_bt_sdk_path", "slm_sdk_path", "ti2_dll_path", "ti2_sdk_module_path", "simulation_mode"},
         )
-
-    def test_legacy_backend_payload_ignores_removed_deprecated_flags(self):
-        """``merge_legacy_sim_control_payload`` 应保留新 base_config 的值并丢弃旧字段。"""
-        from sim_control.models import AppConfig, BackendConfig, CameraConfig
-
-        # 注意：``control_wangbo`` 默认只读，但本测试只 *读* 其 helper 行为。
-        from control_wangbo.main import merge_legacy_sim_control_payload
-
-        # 1) base_config：表示"用户已在新 schema 下设置好的当前真相"。
-        base_config = AppConfig(
-            backend=BackendConfig(
-                fusion_bt_sdk_path="E:/sdk/dcam",
-                slm_sdk_path="E:/sdk/r11",
-            ),
-            camera=CameraConfig(
-                device_index=1,
-                device_label="1: C15440-20UP [S/N: 501680]",
-                roi_width=512,
-                roi_height=256,
-                exposure_us=1200,
-            ),
-        )
-        # 2) legacy_payload：模拟"旧 JSON 还残留 deprecated_* 字段"。
-        legacy_payload = {
-            "backend": {
-                "deprecated_camera_mode": True,
-                "deprecated_slm_mode": True,
-                "deprecated_daq_mode": True,
-                "fusion_bt_sdk_path": "",
-                "slm_sdk_path": "",
-            },
-            "camera": {
-                "device_index": 0,
-                "device_label": "legacy camera placeholder",
-                "roi_width": 608,
-                "roi_height": 304,
-                "exposure_us": 25,
-            },
-        }
-
-        merged = merge_legacy_sim_control_payload(base_config, legacy_payload)
-
-        # 3) backend：保留 base_config 设置；旧 deprecated_* 字段不应出现。
-        self.assertEqual(merged.backend.fusion_bt_sdk_path, "E:/sdk/dcam")
-        self.assertEqual(merged.backend.slm_sdk_path, "E:/sdk/r11")
-        self.assertFalse(merged.backend.simulation_mode)
-        self.assertEqual(
-            set(vars(merged.backend).keys()),
-            {"fusion_bt_sdk_path", "slm_sdk_path", "ti2_dll_path", "ti2_sdk_module_path", "simulation_mode"},
-        )
-        # 4) camera：legacy_payload 的字段覆盖 base_config（这是 ``merge_legacy_*`` 的设计）。
-        self.assertEqual(merged.camera.roi_width, 608)
-        self.assertEqual(merged.camera.roi_height, 304)
-        self.assertEqual(merged.camera.exposure_us, 25)
 
     def test_app_config_loader_ignores_removed_deprecated_flags(self):
         """``app_config_from_dict`` 应忽略 backend 字典中的 deprecated 字段。"""
@@ -155,13 +94,13 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
         )
 
         # 2) 加载后版本号应升到当前版本；缺失字段被补齐为安全默认。
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertFalse(config.backend.simulation_mode)
         # 3) round-trip 回 dict 时字段仍存在。
         payload = app_config_to_dict(config)
         self.assertFalse(payload["backend"]["simulation_mode"])
         self.assertEqual(payload["selected_running_order"], "")
-        self.assertEqual(payload["config_version"], 23)
+        self.assertEqual(payload["config_version"], 24)
 
     def test_v2_config_migration_adds_selected_running_order_default(self):
         """v2 → v3 迁移应只补 ``selected_running_order``，保留已有 simulation_mode。"""
@@ -178,11 +117,11 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertEqual(config.selected_running_order, "")
         payload = app_config_to_dict(config)
         self.assertEqual(payload["selected_running_order"], "")
-        self.assertEqual(payload["config_version"], 23)
+        self.assertEqual(payload["config_version"], 24)
 
     def test_v4_config_migration_adds_reconstruction_defaults(self):
         """v4 -> v6 应补齐 SIM9 重建配置，并可 round-trip 到 JSON。"""
@@ -190,7 +129,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
 
         config = app_config_from_dict({"config_version": 4})
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertTrue(config.reconstruction.enabled)
         self.assertEqual(config.reconstruction.backend, "sim_wiener_gpu")
         self.assertEqual(config.reconstruction.otf_488_path, "")
@@ -200,7 +139,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
         self.assertTrue(payload["reconstruction"]["enabled"])
         self.assertEqual(payload["reconstruction"]["output_path"], "data/reconstruction")
         self.assertEqual(payload["reconstruction"]["theta_ratio"], (1, 1, 1))
-        self.assertEqual(payload["config_version"], 23)
+        self.assertEqual(payload["config_version"], 24)
 
     def test_v5_config_migration_enables_reconstruction_and_adds_output_path(self):
         """v5 -> v7 应补 output_path，并将无界面开关的重建默认设为启用。"""
@@ -217,13 +156,13 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertTrue(config.reconstruction.enabled)
         self.assertEqual(config.reconstruction.output_path, "data/reconstruction")
         payload = app_config_to_dict(config)
         self.assertTrue(payload["reconstruction"]["enabled"])
         self.assertEqual(payload["reconstruction"]["output_path"], "data/reconstruction")
-        self.assertEqual(payload["config_version"], 23)
+        self.assertEqual(payload["config_version"], 24)
 
     def test_v6_config_migration_converts_output_tiff_to_output_directory(self):
         """v6 -> v7 应把旧 output_path 文件路径迁移成输出目录。"""
@@ -240,11 +179,11 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertEqual(config.reconstruction.output_path, "E:/data/reconstruction")
         payload = app_config_to_dict(config)
         self.assertEqual(payload["reconstruction"]["output_path"], "E:/data/reconstruction")
-        self.assertEqual(payload["config_version"], 23)
+        self.assertEqual(payload["config_version"], 24)
 
     def test_v8_config_migration_raises_low_slm_enable_guard(self):
         """v8 -> v9 应把低于推荐值的 slm_enable_guard_us 抬到 1000 µs。
@@ -266,11 +205,11 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertEqual(config.timing.slm_enable_guard_us, 1000)
         payload = app_config_to_dict(config)
         self.assertEqual(payload["timing"]["slm_enable_guard_us"], 1000)
-        self.assertEqual(payload["config_version"], 23)
+        self.assertEqual(payload["config_version"], 24)
 
     def test_v8_config_migration_keeps_guard_at_or_above_recommended(self):
         """v8 -> v9 不应降低用户已设置的 >= 1000 µs guard。"""
@@ -283,7 +222,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertEqual(config.timing.slm_enable_guard_us, 2_500)
 
     def test_v9_config_keeps_user_low_guard_without_remigration(self):
@@ -298,7 +237,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertEqual(config.timing.slm_enable_guard_us, 600)
 
     def test_v9_to_v10_migration_adds_ti2_path_defaults(self):
@@ -312,12 +251,12 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertEqual(config.backend.ti2_dll_path, "")
         self.assertEqual(config.backend.ti2_sdk_module_path, "")
         self.assertTrue(config.backend.simulation_mode)
         payload = app_config_to_dict(config)
-        self.assertEqual(payload["config_version"], 23)
+        self.assertEqual(payload["config_version"], 24)
         self.assertEqual(payload["backend"]["ti2_dll_path"], "")
 
     def test_v10_config_preserves_user_ti2_paths(self):
@@ -334,7 +273,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertEqual(config.backend.ti2_dll_path, "C:/custom/Ti2_Mic_Driver.dll")
         self.assertEqual(config.backend.ti2_sdk_module_path, "E:/proj/z-scan/ti2_sdk.py")
 
@@ -353,7 +292,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         # 仿真优先：旧配置无 estimated_params_*_path -> use_saved_params 必须为 False。
         self.assertFalse(config.reconstruction.use_saved_params)
         self.assertEqual(config.reconstruction.saved_params_fallback, "fail")
@@ -395,6 +334,26 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
         payload = app_config_to_dict(AppConfig())
         self.assertEqual(payload["config_version"], CURRENT_CONFIG_VERSION)
 
+    def test_v23_config_migration_adds_system_identity_from_red_laser(self):
+        """v23 -> v24 补顶层 ``system``：红光 647 → flm，其余 → microfluidics；已有值保留。
+
+        更多分支（更老版本、空值、非法格式、默认路径覆盖）见 ``test_config_system_identity.py``。
+        """
+        from sim_control.config_store import app_config_from_dict, app_config_to_dict
+
+        for payload, expected in (
+            ({"config_version": 23, "red_laser_nm": 647, "selected_laser_nm": 647}, "flm"),
+            ({"config_version": 23, "red_laser_nm": 638}, "microfluidics"),
+            ({"config_version": 23, "system": "flm", "red_laser_nm": 638}, "flm"),
+        ):
+            with self.subTest(payload=payload):
+                config = app_config_from_dict(payload)
+
+                self.assertEqual(config.config_version, 24)
+                self.assertEqual(config.system, expected)
+                self.assertEqual(app_config_to_dict(config)["system"], expected)
+                self.assertEqual(payload["config_version"], 23)
+
     def test_v21_mask_radius_is_removed_without_changing_saved_calibration(self):
         from sim_control.config_store import app_config_from_dict, app_config_to_dict
 
@@ -414,7 +373,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
                 config = app_config_from_dict(payload)
                 serialized = app_config_to_dict(config)
 
-                self.assertEqual(config.config_version, 23)
+                self.assertEqual(config.config_version, 24)
                 self.assertFalse(hasattr(config, "mask_radius_mm"))
                 self.assertNotIn("mask_radius_mm", serialized)
                 self.assertEqual(config.reconstruction.excitation_na, 1.09)
@@ -439,7 +398,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
         })
         payload = app_config_to_dict(config)
 
-        self.assertEqual(payload["config_version"], 23)
+        self.assertEqual(payload["config_version"], 24)
         self.assertEqual(config.red_laser_nm, 647)
         self.assertEqual(config.selected_laser_nm, 647)
         self.assertEqual(config.z_scan.direction, "center_down")
@@ -471,7 +430,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
         payload = app_config_to_dict(config)
         restored = app_config_from_dict(payload)
 
-        self.assertEqual(payload["config_version"], 23)
+        self.assertEqual(payload["config_version"], 24)
         self.assertEqual((restored.red_laser_nm, restored.selected_laser_nm), (647, 647))
         self.assertEqual(restored.z_scan, config.z_scan)
         self.assertEqual(restored.z_scan.test_observation_ms, 1750.5)
@@ -625,7 +584,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
         )
 
         # 1) 数据类层面：647 保留为机器红光身份，不再压回 638。
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertEqual(config.red_laser_nm, 647)
         self.assertEqual(config.selected_laser_nm, 647)
         # 2) 旧 ``laser_647_line`` 线值并入中性 ``laser_red_line``；不留旧红光线键。
@@ -660,7 +619,7 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
 
         config = app_config_from_dict({"config_version": 12})
 
-        self.assertEqual(config.config_version, 23)
+        self.assertEqual(config.config_version, 24)
         self.assertEqual(config.red_laser_nm, 638)
         # v13 应补齐 647 重建字段（默认空串），与 638 字段并存。
         self.assertEqual(config.reconstruction.otf_647_path, "")
@@ -697,68 +656,6 @@ class LegacySimConfigMigrationTests(unittest.TestCase):
         self.assertEqual(reloaded.selected_laser_nm, 647)
         self.assertEqual(reloaded.daq.laser_red_line, "Dev2/port0/line9")
         self.assertEqual(reloaded.reconstruction.otf_647_path, "E:/calibration/647_otf.tif")
-
-    def test_real_device_detection_replaces_stale_camera_identity(self):
-        """``apply_real_hardware_preference`` 在真机存在时应替换 placeholder 标签。"""
-        from sim_control.models import AppConfig, CameraConfig
-
-        from control_wangbo.main import apply_real_hardware_preference
-
-        # 1) 旧 placeholder 配置；真实设备列表给出真实 Hamamatsu 信息。
-        config = AppConfig(
-            camera=CameraConfig(
-                device_index=0,
-                device_label="legacy camera placeholder",
-            ),
-        )
-        camera_devices = [
-            {
-                "index": 0,
-                "display": "0: C15440-20UP [S/N: 501679]",
-                "camera_id": "S/N: 501679",
-            }
-        ]
-        slm_devices = [
-            {
-                "path": r"\\?\usb#vid_19ec&pid_0503#0175000845#{54ed7ac9-cc23-4165-be32-79016bafb950}",
-                "display": "0175000845",
-            }
-        ]
-        daq_devices = ["Dev2"]
-
-        updated = apply_real_hardware_preference(
-            config,
-            camera_devices=camera_devices,
-            slm_devices=slm_devices,
-            daq_devices=daq_devices,
-        )
-
-        # 2) 替换后 device_label 应来自真实设备 display 字符串。
-        self.assertEqual(updated.camera.device_index, 0)
-        self.assertEqual(updated.camera.device_label, "0: C15440-20UP [S/N: 501679]")
-
-    def test_hardware_preference_preserves_camera_identity_when_no_devices_detected(self):
-        """无真实设备时 ``apply_real_hardware_preference`` 必须**保留**旧标签，不清空。"""
-        from sim_control.models import AppConfig, CameraConfig
-
-        from control_wangbo.main import apply_real_hardware_preference
-
-        config = AppConfig(
-            camera=CameraConfig(
-                device_index=0,
-                device_label="legacy camera placeholder",
-            ),
-        )
-
-        updated = apply_real_hardware_preference(
-            config,
-            camera_devices=[],
-            slm_devices=[],
-            daq_devices=[],
-        )
-
-        # 真机列表为空时不能丢失用户记忆的"上次连接的相机标签"。
-        self.assertEqual(updated.camera.device_label, "legacy camera placeholder")
 
 
 if __name__ == "__main__":
