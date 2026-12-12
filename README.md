@@ -12,7 +12,7 @@
 4. 将图像栈交给重建与特征分析模块
 5. 根据分析结果把决策返回给微流控系统执行 `release/sort`
 
-目前 `sim_control/` 已包含独立的 SIM 控制 GUI、波形生成、采集控制和硬件适配层；`systems/microfluidics/control_wangbo/` 保留了队友的历史微流控控制代码，也是目前两套系统共用的集成主界面。
+目前 `sim_control/` 已包含独立的 SIM 控制 GUI、波形生成、采集控制和硬件适配层；`sim_control/main_window/` 是两套系统共用的 SIM 主界面 `SimMainWindow`；`systems/microfluidics/control_wangbo/` 保留了队友的历史微流控控制代码，它的主界面在 `SimMainWindow` 之上再加微流控那一列。
 
 ## 主要内容
 
@@ -34,17 +34,21 @@
 | 第四路红光（`red_laser_nm`） | 638 nm | 647 nm |
 | 启动脚本 | `start_mf.cmd` | `start_flm.cmd` |
 | 入口模块 | `systems.microfluidics.app` | `systems.flm.app` |
-| 配置文件 | `systems/microfluidics/config/sim_control_config.json`（受 git 跟踪） | `systems/flm/config/sim_control_config.json`（本机首次启动时生成，不入库） |
+| 本机配置文件（都不入库） | `systems/microfluidics/config/sim_control_config.json` | `systems/flm/config/sim_control_config.json` |
+| 新建配置时用 | 模板 `sim_control_config.default.json`（受 git 跟踪） | 代码默认值（没有模板） |
+| 主界面 | 共用的 `SimMainWindow` 加微流控一列（`control_wangbo/main.py`） | 共用的 `SimMainWindow`，不含任何微流控代码和部件 |
 
 - 两套系统放在同一个仓库、同一组分支（`main`/`dev`）里，按目录区分：两套共用的核心放 `sim_control/`（`reconstruction/`、`patterns/`、`z-scan/`、`tools/` 和 `config/repzpro_*.ini` 也是共用的），只属于某套系统的入口、配置和代码放 `systems/<key>/`。不为某套系统单独开长期分支。
-- `system` 和 `red_laser_nm` 各管一件事：`system` 表示这份配置属于哪套系统，决定用哪个入口、哪份配置、以后加载哪套专用代码；`red_laser_nm` 仍只表示第四路红光波长。两者的对应关系固定为 638 = 微流控、647 = FLM。没有 `system` 字段的旧配置按红光推断：647 → `flm`，其余 → `microfluidics`。
-- FLM 入口暂时沿用 `systems/microfluidics/control_wangbo/` 里的同一个主界面；FLM 专用代码以后放 `systems/flm/`。按系统选择硬件（`adapter_factory`）、把 SIM 界面从微流控主窗口拆出来，都是后续的工作。
+- `system` 和 `red_laser_nm` 各管一件事：`system` 表示这份配置属于哪套系统，决定用哪个入口、哪份配置、以后加载哪套专用代码；`red_laser_nm` 仍只表示第四路红光波长。两者的对应关系固定为 638 = 微流控、647 = FLM。正式配置（v25）必须写明 `system`；只有迁移命令读旧版备份时，没有 `system` 字段才按红光推断（647 → `flm`，其余 → `microfluidics`）。
+- 两套系统的主界面都以 `sim_control/main_window/` 的 `SimMainWindow` 为基础：微流控入口在它之上加微流控那一列，FLM 入口直接用它；FLM 专用代码以后放 `systems/flm/`。按系统选择硬件（`adapter_factory`）是后续的工作。
+- 每套系统只读写自己的那一份本机配置，两份互不影响；同一份配置同一时间只允许一个程序打开（见“配置说明”）。
 
 ## 目录结构
 
 ```text
 SIM_AutoSystem/
 ├─ sim_control/              两套共用的 SIM 核心：GUI、控制器、波形、预览、适配器、配置读写、数据模型
+│  ├─ main_window/           两套共用的 SIM 主界面 SimMainWindow
 │  └─ sim_acquisition_app.py 独立 SIM 采集 GUI 入口，用于单独调试 SIM 采集链路
 ├─ reconstruction/  patterns/  z-scan/  tools/    两套共用
 ├─ config/repzpro_*.ini      两套共用的 RepzPro 参数
@@ -52,13 +56,16 @@ SIM_AutoSystem/
 │  ├─ __init__.py            系统登记表：每套系统的 key、显示名、配置路径、启动脚本、红光波长
 │  ├─ startup.py             启动前检查（不依赖 Qt）
 │  ├─ launcher.py            两套共用的 Qt 启动流程
+│  ├─ migrate_settings.py    迁移命令：把旧布局的设置导入本系统的本机配置（python -m systems.migrate_settings）
 │  ├─ microfluidics/         SIM-Microfluidics
 │  │  ├─ app.py              微流控入口
-│  │  ├─ control_wangbo/     历史微流控控制代码与集成主界面（默认只读；FLM 暂时也用它）
-│  │  └─ config/             微流控配置及 production 示例（受 git 跟踪）
+│  │  ├─ settings_schema.py  微流控 51 项界面参数的参数表和检查
+│  │  ├─ control_wangbo/     历史微流控控制代码与微流控主界面（默认只读）
+│  │  └─ config/             本机配置 sim_control_config.json（不入库）、默认模板 sim_control_config.default.json、
+│  │                         production 示例（只作字段参考）；模板和示例受 git 跟踪
 │  └─ flm/                   SIM-FLM
 │     ├─ app.py              FLM 入口
-│     └─ config/             FLM 配置（本机生成，不入库）
+│     └─ config/             本机配置 sim_control_config.json（首次启动确认后生成，不入库）
 ├─ start_mf.cmd              微流控启动脚本
 ├─ start_flm.cmd             FLM 启动脚本
 ├─ start.cmd                 提示桩：只打印新入口名并退出
@@ -174,14 +181,15 @@ start_flm.cmd
 
 ### 启动前检查
 
-两个入口在创建主窗口、枚举硬件之前，先检查配置文件：
+两个入口在创建主窗口、枚举硬件之前，先检查本系统自己的那一份配置文件（微流控 `systems/microfluidics/config/sim_control_config.json`，FLM `systems/flm/config/sim_control_config.json`）。另一套系统的文件存在、损坏或红光不同，都不影响本系统启动：
 
-- 旧位置的 `config/sim_control_config.json` 或 `control_wangbo/lastConfiguration.json` 还在时：只有旧位置有，就迁移到新位置；新旧内容相同，就把旧文件改名为 `.pre-split.bak` 备份；新旧内容不一致，就拒绝启动，并在弹窗里说明处理办法。
-- 配置文件或 `lastConfiguration.json` 里 SIM 段的系统身份（`system`，没有时按红光推断）与入口不符，拒绝启动。弹窗先提示另一套系统的入口；身份是按红光推断的会注明，并列出要一起改的文件（下次启动会用到、同样被推断错的；与清单里上一份内容相同、只是开头多了 BOM 的副本也列，并提醒去掉 BOM；其它当时读不了的不列，之后的启动读到它时会报出来），写明每个文件加哪一行或改哪个值。弹窗正文可以用鼠标选中复制。
-- 这些 JSON 文件读不了（格式错误、开头带 BOM）时，拒绝启动。主界面读不了开头带 BOM 的文件。
-- 需要新建默认配置时，或实际生效的红光（先看 `lastConfiguration.json` 的 SIM 段，没有再看配置文件）与本系统不符（微流控应为 638，FLM 应为 647）时，先弹“是/否”确认；选“否”不写任何文件，程序退出。
+- 配置文件不存在：先弹“是/否”确认，选“是”才新建（微流控用模板 `sim_control_config.default.json`，FLM 用代码默认值）。这台机器如果原来有设置，应该选“否”，先用迁移命令导入（见下面的更新步骤）。
+- 配置文件存在：严格读取，不补默认值。开头带 BOM、不是合法 JSON、`system` 缺失或与入口不符、字段缺失或类型不对、`save` 段不合法（微流控还要过 51 项界面参数 `system_settings` 的检查），都拒绝启动，弹窗里逐条写原因和处理办法。
+- `config_version` 必须正好是 25：小于 25（旧版配置，或误复制的 production 示例）拒绝，并提示先运行迁移命令；大于 25 提示先更新代码。
+- 配置里的第四路红光波长与本系统不符（微流控应为 638，FLM 应为 647）时，先弹“是/否”确认；选“否”程序退出。
+- 这份配置已被另一个程序打开时（另一个主界面、独立 SIM 采集 GUI、迁移命令 `--write`），拒绝启动。
 
-拒绝启动时同样不写任何文件、不打开主窗口；按弹窗说明处理后重新启动即可。
+拒绝启动或在确认框选“否”时，不写任何文件、不打开主窗口。启动检查不再搬动或改名旧位置的文件，也不再读 `lastConfiguration.json`。弹窗正文可以用鼠标选中复制。
 
 ### 独立 SIM 采集 GUI
 
@@ -193,93 +201,140 @@ start_flm.cmd
 .\.venv\Scripts\python.exe -m sim_control.sim_acquisition_app --config systems\flm\config\sim_control_config.json
 ```
 
-`--config` 必填，用哪套系统的配置由它决定；这个入口用于单独调试 SIM 采集链路，不经过上面的启动前检查，也不新建配置：`--config` 指向的文件不存在时报错退出（指向旧路径 `config\sim_control_config.json` 时还会列出两套系统的新位置）。FLM 的配置要先运行一次 `start_flm.cmd` 才会生成。
+`--config` 必填，用哪套系统的配置由它决定；这个入口用于单独调试 SIM 采集链路，不经过上面的启动前检查，也不新建配置：
 
-## 真机更新到这一版的步骤
+- `--config` 指向的文件不存在时报错退出（指向旧路径 `config\sim_control_config.json` 时还会列出两套系统的新位置）；FLM 的配置要先运行一次 `start_flm.cmd` 才会生成。
+- 同样按严格读取检查，版本必须是 25；窗口里的 Load Config 按钮也是严格读取。
+- 这份配置已被主界面或另一个独立 GUI 打开时，报错退出。
 
-这一版把微流控专用的代码和默认配置搬进了 `systems/microfluidics/`。两台真机一般都在本地改过两个被 git 跟踪的文件：`config/sim_control_config.json` 和 `control_wangbo/lastConfiguration.json`，直接 `git pull` 会被拒绝。在仓库根目录的 PowerShell 里按下面的顺序做。全程只用针对单个文件的命令，不要用 `git checkout .`、`git reset --hard` 这类会把本机配置一起丢掉的命令。下面用到的 `git restore`、`git switch` 需要 Git 2.23 或更新（用 `git --version` 查看）。
+## 更新到“设置存在本机配置文件”的新版
 
-1. 关掉正在运行的 GUI。开着更新的话，旧程序退出时还会把配置写回旧位置。
-2. 把这两份文件复制到仓库外备份（下面以桌面为例）：
+新版把每套系统的设置放在一个本机配置文件里，不再有 `lastConfiguration.json`：
+
+- 微流控：`systems/microfluidics/config/sim_control_config.json`
+- FLM：`systems/flm/config/sim_control_config.json`
+
+这两份文件不入库，`git pull` 不会改它们；仓库里只留模板 `sim_control_config.default.json`。
+旧设置要靠迁移命令导入；没导入之前启动会被拒绝，拒绝时不写任何文件。
+以下命令都在 PowerShell 里、在仓库根目录执行。
+
+### 两台真机（拆分前的布局）
+
+1. 关掉 SIM 主界面。开着更新的话，旧程序退出时会把配置写回旧位置。
+2. 把两份旧文件复制到仓库外，并核对复制是否一致：
 
    ```powershell
-   $bak = "$env:USERPROFILE\Desktop\SIM_config_backup"
-   New-Item -ItemType Directory -Force $bak
-   Copy-Item config\sim_control_config.json, control_wangbo\lastConfiguration.json $bak
+   $bk = Join-Path ([Environment]::GetFolderPath("Desktop")) "SIM_config_backup"
+   New-Item -ItemType Directory -Force $bk | Out-Null
+   Copy-Item config\sim_control_config.json, control_wangbo\lastConfiguration.json $bk
+   foreach ($f in "config\sim_control_config.json", "control_wangbo\lastConfiguration.json") {
+     $same = (Get-FileHash $f).Hash -eq (Get-FileHash (Join-Path $bk (Split-Path $f -Leaf))).Hash
+     "$f  备份一致: $same"
+   }
    ```
 
-3. 暂存这两份本地改动，拉取新版本，再恢复：
+   两行都应是 `True`。
+
+3. 暂存本地改动，再更新：
 
    ```powershell
-   git stash push -- config/sim_control_config.json control_wangbo/lastConfiguration.json
+   git stash push -m "SIM 设置更新前" -- config/sim_control_config.json control_wangbo/lastConfiguration.json
    git pull
-   git stash pop
    ```
 
-   - 正常情况下，`git stash pop` 会把两份本地改动跟着改名放到新位置：`systems/microfluidics/config/sim_control_config.json` 和 `systems/microfluidics/control_wangbo/lastConfiguration.json`。
-   - `git stash push` 如果显示 `No local changes to save`，说明两份文件都没改过，后面的 `git stash pop` 不要执行，否则会弹出以前存的别的 stash。
-   - `git pull` 如果还列出别的本地改动文件并中止，先停下，弄清那些改动要不要保留，不要一把丢掉。
-   - `git stash pop` 如果报冲突：先用第 2 步的备份覆盖新位置的同名文件（`$bak` 与第 2 步相同，新开的 PowerShell 要重新设置）：
+   - 两份文件没改过时，stash 会显示 `No local changes to save`，正常，继续 `git pull`。
+   - **不要执行 `git stash pop`。** 迁移读的是第 2 步的备份，stash 里那份留作第二份备份。误执行了：`git pull` 之后这两份文件已被上游删除，`pop` 会冲突，还会把旧配置的改动合并进模板，改坏
+     `systems/microfluidics/config/sim_control_config.default.json`。按下面恢复，stash 保持原样：
 
      ```powershell
-     $bak = "$env:USERPROFILE\Desktop\SIM_config_backup"
-     Copy-Item "$bak\sim_control_config.json" systems\microfluidics\config\sim_control_config.json
-     Copy-Item "$bak\lastConfiguration.json" systems\microfluidics\control_wangbo\lastConfiguration.json
-     ```
-
-     再执行下面两条。第一条只清除冲突和暂存标记，不改文件内容；冲突时 stash 不会自动删除，确认两份文件都对了再执行第二条删掉它。
-
-     ```powershell
-     git restore --staged -- systems/microfluidics/config/sim_control_config.json systems/microfluidics/control_wangbo/lastConfiguration.json
-     git stash drop
-     ```
-
-     如果冲突提示是 `CONFLICT (modify/delete)`（中文界面类似“冲突（修改/删除）”），`git status` 里旧位置的文件显示为 `deleted by us`（中文界面是“由我们删除”），说明 git 没认出改名，本地改动留在了旧位置（机器停在较旧的版本、配置差别大时可能出现）。这时先对每个这样显示的旧位置文件执行下面的命令。它只解除冲突标记，文件留在原处；启动时，启动前检查会把它迁到新位置，或在内容与新位置相同时改名为 `*.pre-split.bak` 留存。之后同样用备份覆盖新位置的同名文件，再执行上面两条命令。
-
-     ```powershell
-     git rm --cached -- config/sim_control_config.json
+     git restore --staged --worktree -- systems/microfluidics/config/sim_control_config.default.json
      git rm --cached -- control_wangbo/lastConfiguration.json
+     Remove-Item control_wangbo\lastConfiguration.json
+     git status -s
      ```
 
-4. 启动：
-   - 微流控那台（红光 638）用 `start_mf.cmd`。
-   - FLM 那台（红光 647）用 `start_flm.cmd`。第一次启动时，FLM 的配置还在微流控路径（第 3 步的结果），启动前检查会把它复制到 `systems/flm/config/sim_control_config.json` 并弹窗说明。第 3 步遇到过 modify/delete 时，是把旧位置 `config/` 下那份直接移过去，弹窗里不会再提还原，下面这条照样执行。确认 FLM 正常启动后，可以把微流控路径那份还原成仓库版本：
+     最后一行应当什么都不显示。
+   - 直接 `git pull` 而没有先 stash：文件改过时 `git pull` 会拒绝并保持原样，先 stash 再重试；没改过时不会拦。
+   - 更新前没关 GUI：旧程序退出时会在旧位置写出新的 `config\sim_control_config.json` 和
+     `control_wangbo\lastConfiguration.json`。把它们复制到仓库外，用复制出来的文件替换第 2 步的备份再迁移。
+     stash 之后、`git pull` 之前写回的会让 `git pull` 被拒，处理方式一样。
 
-     ```powershell
-     git checkout -- systems/microfluidics/config/sim_control_config.json
-     ```
+4. 运行迁移命令，先预览，核对差异；微流控用 `--system microfluidics`，FLM 用 `--system flm`：
 
-     `systems/microfluidics/control_wangbo/lastConfiguration.json` 不要还原：FLM 目前用的是同一个主界面，它的 lastConfiguration 就存在这里。
-   - FLM 那台如果是新克隆的、或仓库被重置过，仓库自带的 `systems/microfluidics/control_wangbo/lastConfiguration.json` 的 SIM 段是 638，FLM 入口第一次会拒绝启动。这是预期行为：按提示从备份把自己的 `lastConfiguration.json` 复制回 `systems/microfluidics/control_wangbo/`，或者删除这个文件。删除的代价是：它保存的是整个主界面上次的参数（阈值、ROI、保存路径与编号等，SIM 段只是其中一部分），删除后这些都回到默认值，启动后按当前配置重新生成；git 里显示为删除属正常。这种情况下 FLM 配置也可以先从备份复制到 `systems/flm/config/sim_control_config.json`，否则启动时会询问是否新建默认配置。
-   - 某台机器如果以前把红光下拉切到另一种波长并保存过（微流控那台存过 647，或 FLM 那台存过 638），旧文件没有 `system` 字段，会按红光被推断成另一套系统，本机的入口会拒绝启动，弹窗里写着“按第四路红光 … nm 推断”。不要换用另一套系统的入口：那样会把这台机器的配置当成另一套系统的接管过去，而且不再询问。处理方法是在被推断错的文件里写明身份，微流控写 `"microfluidics"`，FLM 写 `"flm"`。弹窗会列出这次要改的文件（最多四份）和要加的那一行，以弹窗为准；一般是下面两个文件：
-     - 配置 `systems/microfluidics/config/sim_control_config.json`（FLM 那台第一次启动前，它的配置也在这里）：紧跟开头的 `{` 加一行 `"system": "microfluidics",`（FLM 那台写 `"flm"`）。
-     - `systems/microfluidics/control_wangbo/lastConfiguration.json`：紧跟 `"sim_control": {` 加同样的一行。
+   ```powershell
+   .\.venv\Scripts\python.exe -m systems.migrate_settings --system microfluidics --config "$bk\sim_control_config.json" --last "$bk\lastConfiguration.json"
+   ```
 
-     文件里已经有 `"system"` 这一行的，只改它的值，不要再加一行。第 3 步遇到过 modify/delete、旧位置（`config/`、`control_wangbo/`）还留着同名文件的，旧位置的文件也同样加上（弹窗清单会列出要一起改的副本，后一份标着“与上一份内容相同”；FLM 那台旧位置的配置会直接移到 `systems/flm/config/`，这时清单里只列旧位置那份）；如果弹窗让你先把旧位置那份相同的 `lastConfiguration.json` 删除或改名，照弹窗做；按本节把旧位置那份也加上同一行，同样可行。启动时，启动前检查会把旧位置的配置迁到本系统的新位置（FLM 那台是直接移到 `systems/flm/config/`），与新位置内容相同的则改名为 `*.pre-split.bak` 留存。
+   核对无误后，在同一命令后加 `--write`，**出现“确认写入？(y/N)”时手动输入 `y` 再回车**
+   （看清上面列出的差异再确认；不要用 `"y" | ...` 之类的管道自动答 `y`，那样就跳过了核对）。写入成功会提示“已用严格读取读回核对”。
+   - 两份设置不一致时，默认采用 `lastConfiguration` 副本里的值（旧版实际运行用的值）；要改用旧配置文件里的值，加 `--prefer config`。
+   - `lastConfiguration` 里没有 `sim_control` 段时，会问“这份 lastConfiguration 确实来自这台机器吗？”；确认是，就输入 `y`，或加 `--last-from-this-machine`。
+   - 备份属于另一套系统、带 BOM、JSON 损坏、版本比程序新：命令拒绝并说明原因，不写任何文件。
+   - 备份里没写 `system`、按红光被认成另一套系统（这台机器曾把红光下拉切到另一种波长并保存过）：拒绝提示会写明在哪一处加哪一行（配置在开头的 `{` 后，`lastConfiguration` 在 `"sim_control": {` 后，加 `"system": "microfluidics",` 或 `"system": "flm",`，连同逗号）。照提示另存一份副本改好，用副本运行迁移命令；备份本身不用改。
+   - 提示“已有主界面……在用这份配置”：关掉主界面和独立 SIM 采集 GUI 后重试。
+   - 目标已存在时，加 `--overwrite` 才覆盖，预览会先列出差异。
 
-     用记事本改文件时，编码要保持“UTF-8”，不要变成“带有 BOM 的 UTF-8”，否则启动前检查会拒绝。记事本直接保存会沿用文件原来的编码，所以文件本来就带 BOM 的（弹窗会说），要用“另存为”，编码选“UTF-8”。Windows 10 1809 及更早的记事本选“UTF-8”也会带 BOM，这时照常保存，再在仓库根目录的 PowerShell 里执行下面的命令去掉 BOM。列表里是最常见的两个文件，按启动前检查弹窗里报 BOM 的文件增减，例如 FLM 那台自己的 `systems\flm\config\sim_control_config.json`，或旧位置的文件。这条命令只用于 UTF-8 文件（带不带 BOM 都行，不带 BOM 的执行后不变）；不要用在其它编码（例如 ANSI）的文件上，否则中文会变成乱码。
-
-     ```powershell
-     foreach ($p in "systems\microfluidics\config\sim_control_config.json", "systems\microfluidics\control_wangbo\lastConfiguration.json") {
-         $full = (Resolve-Path $p).Path
-         [IO.File]::WriteAllText($full, [IO.File]::ReadAllText($full), (New-Object Text.UTF8Encoding $false))
-     }
-     ```
-
-     再启动时会询问是否按原来存的红光继续：选“是”，进主界面后把红光下拉改回本机的波长。
-5. 旧目录 `control_wangbo/` 里没被 git 跟踪的东西（`*ROI_recordData` 记录目录、`.vs` 等）不会自动搬走，`git pull` 之后旧目录里只剩这些。以后新的 ROI 记录写在 `systems/microfluidics/control_wangbo/` 下；旧数据需要的话手动挪走或另存。
+5. 用 `start_mf.cmd`（微流控）或 `start_flm.cmd`（FLM）启动。
+   旧位置如果多出未跟踪的 `config\sim_control_config.json` 或 `control_wangbo\`，可以删掉，对新版没有影响；删之前先看一眼 `control_wangbo\` 里有没有还要留的 `*ROI_recordData` 记录目录（新的 ROI 记录写在 `systems\microfluidics\control_wangbo\` 下，旧数据不会自动搬走）。
 6. 桌面快捷方式改指向新的 `start_mf.cmd`（微流控那台）或 `start_flm.cmd`（FLM 那台）。旧的 `start.cmd` 现在只打印新入口名并退出。
-7. stable worktree（`E:\Intelligent_SR\SIM_AutoSystem-stable`）等 `main` 更新到这一版时，才按同样的步骤更新，只是第 2 步的备份目录换个名字（例如 `SIM_config_backup_stable`，免得覆盖开发工作区的备份，冲突时也从这个目录还原），第 3 步的 `git pull` 换成 `git fetch origin` 和 `git switch --detach origin/main`。stash 列表是同一仓库所有 worktree 共用的，开发工作区和 stable worktree 要一个做完 `git stash pop` 再做另一个。
+
+### 开发机（已经是拆分后的布局）
+
+新版里，`systems/microfluidics/config/sim_control_config.json` 和 `systems/microfluidics/control_wangbo/lastConfiguration.json` 不再受 git 跟踪，**`git pull` 会把这两份文件删掉**（改过的话 `git pull` 会拒绝），所以要在 pull 之前备份。
+
+1. 关掉主界面，把两份文件复制到仓库外并核对（同上，路径换成上面两个）：
+
+   ```powershell
+   $bk = Join-Path ([Environment]::GetFolderPath("Desktop")) "SIM_config_backup"
+   New-Item -ItemType Directory -Force $bk | Out-Null
+   Copy-Item systems\microfluidics\config\sim_control_config.json, systems\microfluidics\control_wangbo\lastConfiguration.json $bk
+   ```
+
+   没改过 `lastConfiguration.json` 时，也可以事后从 git 取回原样（**不要用 `>` 重定向**，PowerShell 5.1 会写成带 BOM 的文件）：
+
+   ```powershell
+   cmd /c "git show 272017c:systems/microfluidics/control_wangbo/lastConfiguration.json > ""$bk\lastConfiguration.json"""
+   ```
+
+2. 暂存改动再更新：
+
+   ```powershell
+   git stash push -m "SIM 设置更新前" -- systems/microfluidics/config/sim_control_config.json systems/microfluidics/control_wangbo/lastConfiguration.json
+   git pull
+   ```
+
+   同样不要 `git stash pop`（恢复办法同上，`lastConfiguration` 的路径换成 `systems/microfluidics/control_wangbo/lastConfiguration.json`）。
+3. pull 之后这两份文件已被删除，本机配置还不存在。运行迁移命令（目标不存在，不用 `--overwrite`），步骤同真机第 4 步。
+4. 开发机上被忽略的 FLM 配置 `systems/flm/config/sim_control_config.json` 会留在原处，版本小于 25，启动会被拒绝。拆分后的开发机上 FLM 借用的是微流控的 `lastConfiguration.json`（它的 `sim_control` 段属于微流控），不能直接给 `--system flm` 当 `--last`。二选一：
+   - 不需要保留：删掉这份 FLM 配置，首次用 `start_flm.cmd` 启动时在确认框选“是”，用代码默认值新建；
+   - 需要保留：先备份它，再复制一份 `lastConfiguration.json`、删掉里面的 `sim_control` 段，迁移时 `--system flm --config <FLM 配置备份> --last <这份副本> --last-from-this-machine`（只导入保存路径，SIM 设置取自 FLM 配置本身）。
+5. 最后用 `start_mf.cmd` / `start_flm.cmd` 启动，桌面快捷方式照上面第 6 步处理。
+
+### stable worktree
+
+stable worktree（`E:\Intelligent_SR\SIM_AutoSystem-stable`）等 `main` 更新到这一版时，才按上面同样的步骤更新，只是备份目录换个名字（例如 `SIM_config_backup_stable`，免得覆盖开发工作区的备份），`git pull` 换成 `git fetch origin` 和 `git switch --detach origin/main`。stash 列表是同一仓库所有 worktree 共用的，开发工作区和 stable worktree 要一个做完再做另一个。
 
 ## 配置说明
 
-两套系统各用一份配置文件：
+每套系统各用一份本机配置文件，都不入库（`.gitignore` 已忽略），两者互不影响，每套系统只读写自己的那一份：
 
-- SIM-Microfluidics：`systems/microfluidics/config/sim_control_config.json`，受 git 跟踪；同目录的 `sim_control_config.production.example.json` 是现场生产档示例。
-- SIM-FLM：`systems/flm/config/sim_control_config.json`，本机第一次运行 `start_flm.cmd` 时生成，不入库（`.gitignore` 已忽略）。
+- SIM-Microfluidics：`systems/microfluidics/config/sim_control_config.json`。
+- SIM-FLM：`systems/flm/config/sim_control_config.json`。
 - `config/repzpro_*.ini`：RepzPro 参数，仍放在根目录 `config/`，两套共用。
 
-配置 schema 当前为 v24。顶层字段 `system`（`microfluidics` / `flm`）表示这份配置属于哪套系统，`red_laser_nm` 表示第四路红光波长，两者的关系见“两套系统”。仓库里跟踪的两个 JSON 文件这一版只搬了位置、内容没改，仍是旧版本号、没有 `system` 字段，加载时在内存里迁移。
+仓库里 `systems/microfluidics/config/` 下受 git 跟踪的有两个文件，都不是本机配置：
+
+- `sim_control_config.default.json`：微流控的默认模板。本机没有配置、启动时确认新建，会用它复制出本机配置。FLM 没有模板，新建时用代码默认值。
+- `sim_control_config.production.example.json`：现场生产档示例，**只作字段参考**。两套系统都不要把它整份复制成本机配置：它是 v23，会被启动前检查拒绝，而且没有 `save` 和 `system_settings` 两段。
+
+配置 schema 当前为 v25。顶层字段 `system`（`microfluidics` / `flm`）表示这份配置属于哪套系统，`red_laser_nm` 表示第四路红光波长，两者的关系见“两套系统”。v25 起，原来放在 `lastConfiguration.json` 里的设置都并入这一份文件，新增两段：
+
+- `save`
+  保存文件夹、文件名后缀、起始号和下一个号。存图编号在启动、Load、换保存文件夹时，会按文件夹里实际文件的最大号往后调，不会倒退，也不会覆盖已有文件。
+- `system_settings`
+  系统专用的界面参数：微流控是 51 项（阈值、ROI 等），FLM 为空。
+
+同一份配置同一时间只允许一个程序打开：主界面、独立 SIM 采集 GUI、迁移命令 `--write` 在读写它时都会占用同一个 Windows 互斥量，已经有程序在用时，第二个会被拒绝并提示。先关掉正在用的那个再重试。
 
 配置文件还包含以下几类信息：
 

@@ -45,6 +45,7 @@ from sim_control.config_store import (  # noqa: E402
     default_config_path,
     infer_system_from_red_laser,
     load_app_config,
+    load_app_config_strict,
     save_app_config,
     set_default_config_path,
 )
@@ -81,7 +82,7 @@ class SystemIdentityTests(unittest.TestCase):
         self.assertEqual(migrated["config_version"], 24)
         self.assertEqual(config.system, "flm")
         self.assertEqual(config.red_laser_nm, 647)
-        self.assertEqual(config.config_version, 24)
+        self.assertEqual(config.config_version, 25)
         self.assertEqual(app_config_to_dict(config)["system"], "flm")
         # 迁移在副本上做，调用方传入的 dict 不被改动。
         self.assertEqual(payload, original)
@@ -217,29 +218,33 @@ class SystemIdentityTests(unittest.TestCase):
             reloaded = load_app_config(path)
 
         self.assertEqual(on_disk["system"], "flm")
-        self.assertEqual(on_disk["config_version"], 24)
+        self.assertEqual(on_disk["config_version"], 25)
         self.assertEqual(reloaded.system, "flm")
         self.assertEqual(reloaded.red_laser_nm, 647)
 
     def test_app_config_defaults_to_microfluidics_and_current_version(self):
         self.assertEqual(DEFAULT_SYSTEM, "microfluidics")
         self.assertEqual(AppConfig().system, "microfluidics")
-        self.assertEqual(CURRENT_CONFIG_VERSION, 24)
+        self.assertEqual(CURRENT_CONFIG_VERSION, 25)
         self.assertEqual(AppConfig().config_version, CURRENT_CONFIG_VERSION)
         payload = app_config_to_dict(AppConfig())
         self.assertEqual(payload["system"], "microfluidics")
-        self.assertEqual(payload["config_version"], 24)
+        self.assertEqual(payload["config_version"], 25)
 
-    def test_tracked_microfluidics_configs_load_as_microfluidics(self):
-        """被跟踪的两个微流控 JSON 仍是 v23、没有 system；加载时在内存里迁移成 microfluidics。"""
+    def test_tracked_microfluidics_template_passes_strict_read_and_example_loads_as_microfluidics(self):
+        """受跟踪的是 v25 模板（严格读取通过）和 v23 production 示例（只作字段参考，内存迁移后是微流控）。
+
+        本机配置 ``sim_control_config.json`` 不入库，这里不读它。
+        """
         config_dir = PROJECT_ROOT / "systems" / "microfluidics" / "config"
-        for name in ("sim_control_config.json", "sim_control_config.production.example.json"):
-            with self.subTest(name=name):
-                payload = json.loads((config_dir / name).read_text(encoding="utf-8"))
-                config = app_config_from_dict(payload)
+        template = load_app_config_strict(config_dir / "sim_control_config.default.json", system="microfluidics")
+        self.assertEqual(template.system, "microfluidics")
+        self.assertEqual(template.config_version, 25)
 
-                self.assertEqual(config.system, "microfluidics")
-                self.assertEqual(config.config_version, 24)
+        payload = json.loads((config_dir / "sim_control_config.production.example.json").read_text(encoding="utf-8"))
+        config = app_config_from_dict(payload)
+        self.assertEqual(config.system, "microfluidics")
+        self.assertEqual(config.config_version, 25)
 
 
 class DefaultConfigPathOverrideTests(unittest.TestCase):

@@ -1,0 +1,142 @@
+#__ROOT__ {
+    background: #eeeeee;
+    color: #202020;
+}
+
+#__ROOT__ QWidget {
+    color: #202020;
+    font-family: "Segoe UI";
+    font-size: 13px;
+    font-weight: normal;
+}
+
+#__ROOT__ QGroupBox,
+#__ROOT__ QToolBar {
+    background: #f0f0f0;
+    border: 1px solid #cfcfcf;
+}
+
+#__ROOT__ QGroupBox {
+    margin-top: 9px;
+    padding-top: 4px;
+}
+
+#__ROOT__ QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 8px;
+    padding: 0 4px;
+    background: #f0f0f0;
+}
+
+#__ROOT__ QPushButton,
+#__ROOT__ QComboBox {
+    background: #e1e1e1;
+    border: 1px solid #adadad;
+    min-height: 18px;
+}
+
+#__ROOT__ QPushButton {
+    padding: 2px 7px;
+}
+
+#__ROOT__ QComboBox {
+    padding: 2px 4px;
+}
+
+#__ROOT__ QPushButton:hover,
+#__ROOT__ QComboBox:hover {
+    background: #d9d9d9;
+}
+
+#__ROOT__ QPushButton:pressed,
+#__ROOT__ QPushButton:checked,
+#__ROOT__ QComboBox:on {
+    background: #d1d1d1;
+}
+
+#__ROOT__ QLineEdit,
+#__ROOT__ QPlainTextEdit {
+    background: #ffffff;
+    border: 1px solid #adadad;
+    padding: 2px 4px;
+    selection-background-color: #3167a3;
+    selection-color: #ffffff;
+}
+
+#__ROOT__ QLineEdit {
+    min-height: 18px;
+}
+
+#__ROOT__ QAbstractSpinBox {
+    background: #ffffff;
+    border: 1px solid #adadad;
+}
+
+#__ROOT__ QAbstractSpinBox QLineEdit {
+    border: none;
+    padding: 0 2px;
+}
+
+#__ROOT__ QPushButton:focus,
+#__ROOT__ QLineEdit:focus,
+#__ROOT__ QAbstractSpinBox:focus,
+#__ROOT__ QComboBox:focus,
+#__ROOT__ QPlainTextEdit:focus {
+    border-color: #3167a3;
+}
+
+#__ROOT__ QCheckBox:focus {
+    outline: 1px solid #3167a3;
+}
+
+#__ROOT__ QPushButton:disabled,
+#__ROOT__ QLineEdit:disabled,
+#__ROOT__ QAbstractSpinBox:disabled,
+#__ROOT__ QComboBox:disabled {
+    background: #ececec;
+    color: #707070;
+}
+
+#__ROOT__ QCheckBox:disabled,
+#__ROOT__ QLabel:disabled {
+    color: #707070;
+}
+
+#__ROOT__ QTabWidget::pane,
+#__ROOT__ QWidget#tab_sim_savePath,
+#__ROOT__ QWidget#tab_sim_slm,
+#__ROOT__ QWidget#tab_sim_zscan,
+#__ROOT__ QScrollArea#tab_sim_daq,
+#__ROOT__ QWidget#tab_sim_recon {
+    background: #f0f0f0;
+}
+
+#__ROOT__ QTabWidget::pane {
+    border: 1px solid #cfcfcf;
+}
+
+#__ROOT__ QTabBar::tab {
+    background: #e1e1e1;
+    border: 1px solid #cfcfcf;
+    padding: 4px 7px;
+    margin-right: 2px;
+}
+
+#__ROOT__ QTabBar::tab:selected {
+    color: #202020;
+    background: #fafafa;
+    border-color: #adadad;
+    border-bottom-color: #fafafa;
+}
+
+#__ROOT__ QComboBox QAbstractItemView {
+    background: #ffffff;
+    selection-background-color: #3167a3;
+    selection-color: #ffffff;
+}
+
+#__ROOT__ AspectFitImageLabel {
+    background: #131a21;
+    border: 1px solid #333e4a;
+}

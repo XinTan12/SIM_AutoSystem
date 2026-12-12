@@ -26,7 +26,7 @@ class LedPowerConfigTests(unittest.TestCase):
     def test_default_config_uses_auto_detection_without_saved_output_state(self):
         config = AppConfig()
         self.assertEqual(config.config_version, CURRENT_CONFIG_VERSION)
-        self.assertEqual(CURRENT_CONFIG_VERSION, 24)
+        self.assertEqual(CURRENT_CONFIG_VERSION, 25)
         self.assertEqual(asdict(config.led_power), {
             "port": "", "baud_rate": 9600, "timeout_ms": 1000,
             "usb_vid": 0x0416, "usb_pid": 0x5011,

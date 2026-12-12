@@ -34,10 +34,13 @@ saved-params 之所以成立：pattern 参数（条纹角度/相位/调制度）
 1. **标定生成 `.mat`**：当前阶段用引擎 estimate 模式离线产出每波长 `_estimated_params.mat`
    （例如运行引擎脚本对一组结构清晰的标定图重建；`reconstruction/image/` 下已有示例 `.mat`）。
    GUI 内置标定入口为后续阶段任务。
-2. **填配置**：微流控把 `systems/microfluidics/config/sim_control_config.production.example.json` 复制为
-   `systems/microfluidics/config/sim_control_config.json`，按真机填好每波长 `otf_*_path` 与 `estimated_params_*_path`，
-   设置 `use_saved_params=true`。FLM 的配置是 `systems/flm/config/sim_control_config.json`；示例文件是微流控的（红光 638），
-   FLM 不要整份复制，在自己的配置里改这几项。
+2. **填配置**：在本机配置里改这几项（微流控 `systems/microfluidics/config/sim_control_config.json`，FLM
+   `systems/flm/config/sim_control_config.json`；两份都不入库，首次启动确认后生成）：按真机填好每波长
+   `otf_*_path` 与 `estimated_params_*_path`，设置 `use_saved_params=true`。
+   `systems/microfluidics/config/sim_control_config.production.example.json` 只作字段参考（红光 638 的
+   v23 旧格式），**两套系统都不要把它整份复制成本机配置**：整份复制过去的 v23 文件会被启动检查拒绝
+   （版本过旧），即使手工改成 v25，也会丢掉本机配置里的 `save`（保存目录与编号）和 `system_settings`
+   （微流控 51 项系统参数）。
 3. **校验**：保存配置时会校验——`use_saved_params=true` 且所选波长 `.mat` 缺失或不存在时，
    会报清晰错误并**阻止正式采集**（不静默降级）。
 
@@ -58,7 +61,7 @@ CUDA 上下文），进一步缩短首个真实细胞的冷启动。若希望第
 
 ## 仓库默认 vs 生产档
 
-为遵守项目"仿真优先"硬约束，仓库内 `systems/microfluidics/config/sim_control_config.json` 默认 `use_saved_params=false`
+为遵守项目"仿真优先"硬约束，仓库内的微流控默认模板 `systems/microfluidics/config/sim_control_config.default.json`（新建本机配置用它）和 FLM 的代码默认值都是 `use_saved_params=false`
 （无 `.mat` 也能在仿真/开发环境启动与重建）。saved-params 是现场生产档：标定就绪后再开启。
 旧配置（v10）升级到 v11 时，如果没有任何 `estimated_params_*_path`，迁移会强制
 `use_saved_params=false`，避免升级即不可重建。

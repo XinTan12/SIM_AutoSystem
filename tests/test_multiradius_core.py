@@ -21,7 +21,7 @@ class MultiRadiusTests(unittest.TestCase):
         payload["reconstruction"]["estimated_params_488_path"] = "original.mat"
         restored = app_config_from_dict(payload)
         self.assertFalse(hasattr(restored, "mask_radius_mm"))
-        self.assertEqual(restored.config_version, 24)
+        self.assertEqual(restored.config_version, 25)
         self.assertEqual(restored.reconstruction.excitation_na, 1.47)
         self.assertEqual(restored.reconstruction.objective_id, "oil_100x")
         self.assertEqual(restored.reconstruction.estimated_params_488_path, "original.mat")

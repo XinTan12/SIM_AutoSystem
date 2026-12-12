@@ -38,6 +38,7 @@ import os
 import queue
 import re
 import threading
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -133,21 +134,109 @@ def _build_raw_stack_filename(batch: AcquisitionBatch, stack: np.ndarray, when: 
     return f"{wavelength}_{pitch}_{exposure_token}_{width}x{height}_{timestamp}.tif"
 
 
-def _unique_output_path(output_dir: Path, filename: str) -> Path:
-    """避免同名覆盖：``filename`` 已存在时追加 ``_2``/``_3``… 后缀，保护原始 SIM9 数据。
+# SIM9 原图撞名时最多试到 ``<stem>_<上限><suffix>``，再往后算失败（正常使用走不到这么多）。
+_RAW_STACK_PUBLISH_MAX_SUFFIX = 1000
+# 独占发布的方式：Windows 用 rename（已有目标时失败）；POSIX 的 rename 会覆盖，改用 os.link。
+# 写成模块常量，测试可以在 Windows 上把它改成 False 来走 os.link 那条路（NTFS 也支持硬链接）。
+_PUBLISH_BY_RENAME = os.name == "nt"
+# Windows 上，刚写完的临时文件常被后台程序（杀毒软件、索引或同步软件等）短暂打开，这时改名或建
+# 硬链接会报 PermissionError：文件被别的程序开着是 WinError 32；WinError 5 可能也是占用，也可能是
+# 文件只读或文件夹不可写。照 z_stability_test_io 覆盖 run.json 的做法（e513818），只对这两种错误
+# 按同一退避序列重试同一个名字（最多 10 次、合计约 1 s，只在写图线程里等）；撞名（FileExistsError）
+# 照旧换下一个序号，不算重试次数；其他错误立即失败。非 Windows 平台的异常没有 winerror，不重试。
+_TRANSIENT_PUBLISH_WINERRORS = frozenset((5, 32))
+_RAW_STACK_PUBLISH_RETRY_DELAYS_S = (0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.3)
 
-    仅在罕见同秒碰撞时触发（文件名以 ``.tif`` 结尾，``stem``/``suffix`` 不会误伤 pitch 的点）。
+
+def _remove_raw_stack_staging(staging_path: Path) -> None:
+    try:
+        staging_path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Failed to remove raw SIM9 staging file %s.", staging_path, exc_info=True)
+
+
+def _publish_staged_raw_stack(staging_path: Path, target: Path) -> Path:
+    """把写完整的临时文件独占地改名成 ``target``（撞名依次试 ``_2``、``_3``……），返回实际路径。
+
+    只在写图线程调用：碰上 Windows 的临时占用时会在这里退避等待。失败时抛异常，临时文件留给调用方处理。
     """
-    candidate = output_dir / filename
-    if not candidate.exists():
-        return candidate
-    stem, suffix = candidate.stem, candidate.suffix
-    counter = 2
-    while True:
-        candidate = output_dir / f"{stem}_{counter}{suffix}"
-        if not candidate.exists():
+    retry_delays = iter(_RAW_STACK_PUBLISH_RETRY_DELAYS_S)
+    retries = 0
+    waited_s = 0.0
+    for index in range(1, _RAW_STACK_PUBLISH_MAX_SUFFIX + 1):
+        candidate = target if index == 1 else target.with_name(f"{target.stem}_{index}{target.suffix}")
+        while True:
+            try:
+                if _PUBLISH_BY_RENAME:
+                    staging_path.rename(candidate)
+                else:
+                    os.link(staging_path, candidate)
+            except FileExistsError:
+                break  # 撞名：换下一个序号，不算重试次数
+            except PermissionError as exc:
+                winerror = getattr(exc, "winerror", None)
+                if winerror not in _TRANSIENT_PUBLISH_WINERRORS:
+                    raise
+                delay_s = next(retry_delays, None)
+                if delay_s is None:
+                    # 重试用完仍失败：注明重试过、等了多久，真机排查时能和一次就失败区分开。WinError 32
+                    # 是被占用；WinError 5 可能仍被占用，也可能是文件只读或文件夹不可写，不能一概说成被占用。
+                    if winerror == 32:
+                        cause = "另一个程序还开着这个文件"
+                    else:
+                        cause = "可能仍被别的程序占着，也可能是文件只读或文件夹不可写"
+                    raise PermissionError(
+                        f"{exc}（已重试 {retries} 次、等了约 {waited_s:.1f} s，{cause}）"
+                    ) from exc
+                time.sleep(delay_s)
+                retries += 1
+                waited_s += delay_s
+                continue
             return candidate
-        counter += 1
+    raise FileExistsError(f"{target.name} 以及 _2 到 _{_RAW_STACK_PUBLISH_MAX_SUFFIX} 都已存在")
+
+
+def _publish_raw_stack_exclusively(stack: np.ndarray, target: Path) -> Path:
+    """SIM9 原图独占发布：先写同目录临时文件，再独占地改名成 ``target``，返回实际写出的路径。
+
+    - 目标名已被占用（文件或目录）就依次试 ``<stem>_2<suffix>``、``_3``……，到
+      ``_RAW_STACK_PUBLISH_MAX_SUFFIX`` 为止；``target`` 以 ``.tif`` 结尾，``stem``/``suffix``
+      不会误伤 pitch 里的点。
+    - 不先查再写：两个写入者同时选中同一个名字时，只有一个能占到，另一个接着试下一个序号。
+      Windows 的 rename 遇到已有目标直接失败；POSIX 的 rename 会覆盖，所以改用 ``os.link``
+      （已有目标时同样失败），成功后再删临时文件（见 ``_PUBLISH_BY_RENAME``）。
+    - Windows 上的临时占用按 ``_RAW_STACK_PUBLISH_RETRY_DELAYS_S`` 退避重试同一个名字。
+    - ``imwrite`` 出错（临时文件里的数据不完整）时删掉临时文件再抛出。临时文件写完整以后再失败
+      （重试用完、其他错误、序号用完），保留临时文件不删，抛出的原因里写明它的完整路径，可手动改名找回。
+    """
+    staging_path: Path | None = None
+    staging_complete = False
+    try:
+        with NamedTemporaryFile(
+            mode="w+b", dir=target.parent, prefix=".sim-raw-", suffix=".tmp", delete=False,
+        ) as staging:
+            staging_path = Path(staging.name)
+            tifffile.imwrite(
+                staging,
+                stack,
+                photometric="minisblack",
+            )
+        staging_complete = True
+    finally:
+        if staging_path is not None and not staging_complete:
+            _remove_raw_stack_staging(staging_path)
+    try:
+        published = _publish_staged_raw_stack(staging_path, target)
+    except Exception as exc:
+        # 界面弹窗只显示原因的第一行，所以写成一行。
+        detail = " ".join((str(exc) or type(exc).__name__).split())
+        raise OSError(
+            f"没能把原图存成 {target.name}：{detail}。"
+            f"原图已完整写入这个临时文件，可手动改名找回：{staging_path}"
+        ) from exc
+    if not _PUBLISH_BY_RENAME:
+        _remove_raw_stack_staging(staging_path)  # os.link 之后临时文件只是多出来的一个链接
+    return published
 
 
 class RawStackSaveWorker(QObject):
@@ -180,11 +269,8 @@ class RawStackSaveWorker(QObject):
             save_time = datetime.now()
             output_dir = _dated_output_dir(self.output_dir, save_time)
             output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = _unique_output_path(output_dir, _build_raw_stack_filename(batch, stack, save_time))
-            tifffile.imwrite(
-                str(output_path),
-                stack,
-                photometric="minisblack",
+            output_path = _publish_raw_stack_exclusively(
+                stack, output_dir / _build_raw_stack_filename(batch, stack, save_time)
             )
             self.signal_stack_saved.emit(task_id, str(output_path))
         except Exception as exc:
@@ -199,13 +285,10 @@ class RawStackSaveWorker(QObject):
         task_id = str(getattr(batch, "task_id", "") or "")
         try:
             task_id, stack = self._validated_stack(batch)
-            output_path = Path(path)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            tifffile.imwrite(
-                str(output_path),
-                stack,
-                photometric="minisblack",
-            )
+            requested_path = Path(path)
+            requested_path.parent.mkdir(parents=True, exist_ok=True)
+            # 目标名已被占用时改存 _2、_3……；界面只拿信号里的实际路径显示和打印。
+            output_path = _publish_raw_stack_exclusively(stack, requested_path)
             self.signal_stack_saved.emit(task_id, str(output_path))
         except Exception as exc:
             logger.warning("Failed to save raw SIM9 stack for %s: %s", task_id, exc)

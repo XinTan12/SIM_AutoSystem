@@ -8,6 +8,8 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
 
+from sim_control.main_window import SimMainWindow
+
 from .test_ui_regressions import load_windows_gui_fonts
 
 
@@ -25,6 +27,18 @@ if str(CONTROL_ROOT) not in sys.path:
 sys.modules.setdefault("MCUTriggerThread", types.ModuleType("MCUTriggerThread"))
 sys.modules.setdefault("mvsdk", types.ModuleType("mvsdk"))
 sys.modules.setdefault("FastCameraThread", types.ModuleType("FastCameraThread"))
+
+
+def _setup_cellsorting_host(legacy_main, host, ui):
+    """照微流控主窗口 ``_build_content`` 的做法装界面，返回 ``(scroll_area, content_widget)``。
+
+    微流控表单里的 ``panel_sim`` 只是空容器，SIM 控件来自共用 SIM 面板：表单装好后由
+    ``SimMainWindow._setup_sim_panel`` 把面板装进 ``panel_sim``、控件挂到 ``ui`` 上，再包进滚动区域。
+    """
+    host.ui = ui
+    return legacy_main.setup_scrollable_cellsorting_ui(
+        host, ui, after_setup=lambda: SimMainWindow._setup_sim_panel(host, ui.panel_sim)
+    )
 
 
 class MainWindowScrollAreaTests(unittest.TestCase):
@@ -45,7 +59,8 @@ class MainWindowScrollAreaTests(unittest.TestCase):
         host = QtWidgets.QWidget()
         ui = Ui_Single_Cell_Sorting()
         self.addCleanup(host.close)
-        scroll_area, content_widget = legacy_main.setup_scrollable_cellsorting_ui(host, ui)
+        # SIM 那一列装上共用 SIM 面板，换栏宽度按搬家前同一组控件计算。
+        scroll_area, content_widget = _setup_cellsorting_host(legacy_main, host, ui)
         self.assertIs(scroll_area.widget(), content_widget)
         self.assertTrue(scroll_area.widgetResizable())
         self.assertLessEqual(host.width(), min(1440, host.screen().availableGeometry().width()))
@@ -83,7 +98,8 @@ class MainWindowScrollAreaTests(unittest.TestCase):
 
         host = QtWidgets.QWidget()
         ui = Ui_Single_Cell_Sorting()
-        scroll_area, _ = legacy_main.setup_scrollable_cellsorting_ui(host, ui)
+        # SIM 配置页签来自共用 SIM 面板，按主窗口的做法装进 panel_sim 后再测滚动区里的点击。
+        scroll_area, _ = _setup_cellsorting_host(legacy_main, host, ui)
         try:
             tabs = ui.tabWidget_simConfiguration
             self.assertTrue(ui.panel_sim.isAncestorOf(ui.grp_simConfiguration))

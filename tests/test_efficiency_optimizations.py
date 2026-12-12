@@ -115,7 +115,8 @@ class EfficiencyOptimizationTests(unittest.TestCase):
         self.assertEqual(loaded.dtype, np.uint16)
         np.testing.assert_array_equal(loaded, stack)
 
-    def test_raw_stack_save_to_path_writes_explicit_path_and_overwrites(self):
+    def test_raw_stack_save_to_path_writes_explicit_path_without_overwriting(self):
+        """显式路径已被占用时改存 ``_2``，不覆盖已有原图；信号里报的是实际写出的路径。"""
         from tempfile import TemporaryDirectory
 
         import tifffile
@@ -130,6 +131,7 @@ class EfficiencyOptimizationTests(unittest.TestCase):
         with TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir) / "sim_9frames"
             target = Path(temp_dir) / "chosen" / "cell0001.tif"
+            second_target = target.with_name("cell0001_2.tif")
             worker = RawStackSaveWorker(output_dir=output_dir)
             worker.signal_stack_saved.connect(lambda task_id, path: saved.append((task_id, path)))
             worker.signal_stack_save_failed.connect(lambda task_id, message: failed.append((task_id, message)))
@@ -138,12 +140,16 @@ class EfficiencyOptimizationTests(unittest.TestCase):
             worker.slot_save_to_path(self._make_raw_batch("task-2", second_stack), str(target))
 
             self.assertEqual(failed, [])
-            self.assertEqual(saved, [("task-1", str(target)), ("task-2", str(target))])
-            self.assertTrue(target.exists())
-            self.assertFalse(any(child.is_dir() and child.name.isdigit() for child in target.parent.iterdir()))
-            loaded = tifffile.imread(target)
+            self.assertEqual(saved, [("task-1", str(target)), ("task-2", str(second_target))])
+            self.assertEqual(
+                sorted(child.name for child in target.parent.iterdir()),
+                ["cell0001.tif", "cell0001_2.tif"],
+            )
+            loaded_first = tifffile.imread(target)
+            loaded_second = tifffile.imread(second_target)
 
-        np.testing.assert_array_equal(loaded, second_stack)
+        np.testing.assert_array_equal(loaded_first, first_stack)
+        np.testing.assert_array_equal(loaded_second, second_stack)
 
     def test_raw_stack_save_to_path_empty_path_falls_back_to_auto_naming(self):
         from tempfile import TemporaryDirectory
@@ -279,22 +285,33 @@ class EfficiencyOptimizationTests(unittest.TestCase):
         for bad in ("lus_1.75_xxx", "_1.75_x", "488", ""):
             self.assertEqual(_parse_pitch_token(bad), "NA", bad)
 
-    def test_unique_output_path_avoids_overwrite(self):
-        """同名碰撞兜底：不存在→原名；存在→追加 _2，再存在→_3（不静默覆盖原始数据）。"""
+    def test_publish_raw_stack_exclusively_never_overwrites(self):
+        """同名碰撞兜底：空闲→原名；已占用→_2，再占用→_3；已有文件不变，不留临时文件。"""
         from tempfile import TemporaryDirectory
 
-        from sim_control.pipeline import _unique_output_path
+        import tifffile
 
+        from sim_control.pipeline import _publish_raw_stack_exclusively
+
+        stacks = [np.full((9, 4, 5), value, dtype=np.uint16) for value in (1, 2, 3)]
         with TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir)
             name = "488_1.75_10ms_5x4_20260625143022.tif"
-            self.assertEqual(_unique_output_path(output_dir, name), output_dir / name)
-            (output_dir / name).write_bytes(b"x")
-            p2 = _unique_output_path(output_dir, name)
-            self.assertEqual(p2.name, "488_1.75_10ms_5x4_20260625143022_2.tif")
-            p2.write_bytes(b"x")
-            p3 = _unique_output_path(output_dir, name)
-            self.assertEqual(p3.name, "488_1.75_10ms_5x4_20260625143022_3.tif")
+            published = [_publish_raw_stack_exclusively(stack, output_dir / name) for stack in stacks]
+            self.assertEqual(
+                [path.name for path in published],
+                [
+                    "488_1.75_10ms_5x4_20260625143022.tif",
+                    "488_1.75_10ms_5x4_20260625143022_2.tif",
+                    "488_1.75_10ms_5x4_20260625143022_3.tif",
+                ],
+            )
+            self.assertTrue(all(path.parent == output_dir for path in published))
+            self.assertEqual(sorted(child.name for child in output_dir.iterdir()), sorted(p.name for p in published))
+            loaded = [tifffile.imread(path) for path in published]
+
+        for stack, image in zip(stacks, loaded):
+            np.testing.assert_array_equal(image, stack)
 
     def test_dated_output_dir_appends_today(self):
         """``_dated_output_dir`` 在 base 下追加 ``%Y%m%d`` 日期子目录；用传入的时间快照，不依赖墙钟。"""
@@ -309,7 +326,7 @@ class EfficiencyOptimizationTests(unittest.TestCase):
         self.assertEqual(dated.parent, base)
 
     def test_raw_stack_save_reuses_existing_date_dir(self):
-        """同一天连续两次保存复用同一日期子目录；同秒同名由 ``_unique_output_path`` 加 ``_2`` 兜底、不覆盖。"""
+        """同一天连续两次保存复用同一日期子目录；同秒同名在独占发布时改存 ``_2``、不覆盖。"""
         from datetime import datetime as real_datetime
         from tempfile import TemporaryDirectory
 
@@ -353,7 +370,7 @@ class EfficiencyOptimizationTests(unittest.TestCase):
             # 两次都落在同一个当天日期子目录（复用，不重复新建）。
             self.assertEqual(p1.parent, date_dir)
             self.assertEqual(p2.parent, date_dir)
-            # 同秒同名：第二个由 _unique_output_path 追加 _2，不覆盖第一个。
+            # 同秒同名：第二个独占发布时撞名，改存 _2，不覆盖第一个。
             self.assertEqual(p1.name, "488_1.75_10ms_5x4_20260629154023.tif")
             self.assertEqual(p2.name, "488_1.75_10ms_5x4_20260629154023_2.tif")
             self.assertTrue(p1.exists())

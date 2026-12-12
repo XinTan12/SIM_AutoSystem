@@ -2,8 +2,15 @@
 
 作用：
     本文件是 ``AppConfig`` 数据类与磁盘上 JSON 配置文件之间的唯一桥梁：
-        - ``load_app_config(path)``：从 JSON 读取并升级到当前 schema 版本。
-        - ``save_app_config(config, path)``：把 ``AppConfig`` 写回 JSON。
+        - ``load_app_config(path)``：从 JSON 读取并升级到当前 schema 版本（宽松读取：补缺失字段、
+          做兼容转换；读旧文件、迁移命令读旧配置时用）。
+        - ``load_app_config_strict(path, system=...)``：严格读取本系统的正式配置（v25），在补任何
+          默认值之前逐条检查，不合格抛 ``StrictConfigError``，不新建、不改写文件；相关的
+          ``read_config_json`` / ``parse_v25_payload`` / ``check_raw_app_config`` /
+          ``normalize_integral_floats`` 也给旧格式识别和迁移命令用。
+        - ``save_app_config(config, path)``：把 ``AppConfig`` 原子地写回 JSON（同目录临时文件 +
+          fsync + ``os.replace``，失败时目标文件不变）。写的就是调用方给的固定路径，不解析链接；
+          路径是符号链接时抛 ``ConfigTargetLinkError``。
         - ``app_config_from_dict`` / ``app_config_to_dict``：纯转换函数，
           便于测试与界面层不依赖文件系统。
         - ``_MIGRATIONS`` 串联版本迁移（v0→v1→v2→v3），让旧配置不会因为字段
@@ -15,7 +22,8 @@
           ``systems/<系统>/app.py`` 等所有需要持久化配置的入口。
     下游：``models.py``（数据类与默认值）。
     相关：``tests/test_config_validation.py`` / ``test_legacy_sim_config_migration.py`` /
-          ``test_config_system_identity.py`` 覆盖本文件全部分支。
+          ``test_config_system_identity.py`` / ``test_config_v25.py``（v25、严格读取、原子写）
+          覆盖本文件全部分支。
 
 关键概念：
     - ``CURRENT_CONFIG_VERSION``：当前 schema 版本号。新增字段或重命名时
@@ -28,7 +36,10 @@
       仅在没有覆盖、且默认路径没有文件时回落使用，加载后立刻迁移到默认目录。
     - 迁移链：``v0→v1``（640nm → 638nm 重命名）、``v1→v2``（补 simulation_mode
       默认）、``v2→v3``（补 ``selected_running_order``）……``v23→v24``（补顶层
-      ``system`` 系统身份：缺失时按红光推断，647 → ``flm``，其余 → ``microfluidics``）。
+      ``system`` 系统身份：缺失时按红光推断，647 → ``flm``，其余 → ``microfluidics``）、
+      ``v24→v25``（补默认存图设置 ``save`` 和空的系统专用参数 ``system_settings``）。
+    - ``system_settings``：系统专用参数（微流控的界面参数等），本文件只原样读写深拷贝，
+      严格读取只查它是 JSON 对象，内容交给系统代码传入的检查函数。
     - ``system``：这份配置属于哪套 SIM 系统。本文件只校验格式
       （``^[a-z][a-z0-9_]*$``），不认识具体有哪些系统（登记表在 ``systems/``）。
 
@@ -42,14 +53,23 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+import codecs
+from collections.abc import Callable
+import copy
+from dataclasses import asdict, fields as dataclass_fields, is_dataclass
 from decimal import Decimal
+from functools import lru_cache
 import json
+import logging
 import math
 from numbers import Real
 import os
 from pathlib import Path
 import re
+import stat
+import time
+import types
+import typing
 
 from .models import (
     AppConfig,
@@ -67,6 +87,7 @@ from .models import (
     SIM_OBJECTIVES,
     SLM_ENABLE_GUARD_RECOMMENDED_US,
     SUPPORTED_LASERS,
+    SaveSettings,
     TimingConfig,
     Z_SCAN_CENTER_DIRECTIONS,
     Z_SCAN_DIRECTIONS,
@@ -76,12 +97,16 @@ from .models import (
     supported_lasers_for,
 )
 from .sim_camera_presets import DEFAULT_SIM_CAMERA_SIZE
+from .waveform import validate_daq_line_config
 from .z_stability import (
     ZAcquisitionPositionSettings,
     ZStabilitySettings,
     validate_z_acquisition_position_settings,
     validate_z_stability_settings,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 # 仓库根目录（``sim_control/`` 的上一级）。其它路径常量都以它为基准。
@@ -93,7 +118,7 @@ LEGACY_CONFIG_PATH = APP_ROOT / "sim_control_config.json"
 
 # 当前 schema 版本号；新增字段时此值递增并配合 ``_MIGRATIONS`` 增加迁移。
 # 必须与 ``models.AppConfig.config_version`` 默认值保持一致。
-CURRENT_CONFIG_VERSION = 24
+CURRENT_CONFIG_VERSION = 25
 DEFAULT_RECONSTRUCTION_OUTPUT_DIR = "data/reconstruction"
 RECONSTRUCTION_SAVED_PARAMS_FALLBACKS = {"fail", "estimate"}
 
@@ -703,6 +728,22 @@ def _migrate_v23_to_v24(payload: dict) -> dict:
     return payload
 
 
+def _migrate_v24_to_v25(payload: dict) -> dict:
+    """v24 -> v25：补存图设置 ``save`` 和系统专用参数 ``system_settings``。
+
+    没有 ``save`` 就补默认值（默认文件夹、无后缀、起始号和下一个号都是 1），没有
+    ``system_settings`` 就补空对象；已有的原样保留，类型留给 ``app_config_from_dict`` 校验。
+    旧的存图设置和微流控参数原来在共用的 ``lastConfiguration.json`` 里，由迁移命令另行导入，
+    这里不去找。
+    """
+    if "save" not in payload:
+        payload["save"] = asdict(SaveSettings())
+    if "system_settings" not in payload:
+        payload["system_settings"] = {}
+    payload["config_version"] = 25
+    return payload
+
+
 # 迁移链表：(适用起始版本, 迁移函数)；按顺序串联，逐版本前进。
 _MIGRATIONS: list[tuple[int, callable]] = [
     (0, _migrate_v0_to_v1),
@@ -729,6 +770,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (21, _migrate_v21_to_v22),
     (22, _migrate_v22_to_v23),
     (23, _migrate_v23_to_v24),
+    (24, _migrate_v24_to_v25),
 ]
 
 
@@ -771,6 +813,46 @@ def _parse_system_field(payload: dict, red_laser_nm: int) -> str:
     return system
 
 
+def _parse_save_number(value: object, field_name: str) -> int:
+    """存图编号：不小于 1 的整数；整数值小数（如 ``3.0``）收下并转成 ``int``，布尔、字符串都拒绝。"""
+    number: int | None = None
+    if isinstance(value, bool):
+        number = None
+    elif isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        number = int(value)
+    if number is None or number < 1:
+        raise ValueError(f"{field_name} must be an integer >= 1, got {value!r}.")
+    return number
+
+
+def _parse_save_payload(payload: object) -> SaveSettings:
+    """解析 ``save`` 段（schema v25）：缺的字段用默认值；类型或取值不对就报错并写明字段。"""
+    if not isinstance(payload, dict):
+        raise ValueError("save must be an object.")
+    defaults = SaveSettings()
+    texts: dict[str, str] = {}
+    for name in ("folder", "suffix"):
+        value = payload.get(name, getattr(defaults, name))
+        if not isinstance(value, str):
+            raise ValueError(f"save.{name} must be a string, got {value!r}.")
+        texts[name] = value
+    return SaveSettings(
+        folder=texts["folder"],
+        suffix=texts["suffix"],
+        start_number=_parse_save_number(payload.get("start_number", defaults.start_number), "save.start_number"),
+        next_number=_parse_save_number(payload.get("next_number", defaults.next_number), "save.next_number"),
+    )
+
+
+def _parse_system_settings_payload(payload: object) -> dict:
+    """解析 ``system_settings`` 段（schema v25）：必须是 JSON 对象，深拷贝原样保留，内容由系统代码解释。"""
+    if not isinstance(payload, dict):
+        raise ValueError("system_settings must be an object.")
+    return copy.deepcopy(payload)
+
+
 def app_config_to_dict(config: AppConfig) -> dict:
     """把 ``AppConfig`` 展开为可写入 JSON 的 schema 字典。
 
@@ -782,6 +864,7 @@ def app_config_to_dict(config: AppConfig) -> dict:
         - 不把本机绝对 ``config_path`` 写入 JSON：避免在多机环境下回放配置时
           锁定到陌生路径。
         - 强制对 ``pattern_files`` 做 ``_merge_list`` 对齐，保证 9 项不变。
+        - v25 共写出 15 个顶层键（``STRICT_TOP_LEVEL_KEYS``），含 ``save`` 和 ``system_settings``。
     """
     # 1) ``asdict`` 递归把 dataclass 转成 dict，子配置一并展开。
     payload = asdict(config)
@@ -789,7 +872,9 @@ def app_config_to_dict(config: AppConfig) -> dict:
     payload.pop("config_path", None)
     # 3) 强制对 pattern_files 做长度对齐，写盘格式始终 9 项。
     payload["pattern_files"] = _merge_list(payload.get("pattern_files", []))
-    # 4) 写盘前强制标当前 schema 版本：防止 ``AppConfig`` 默认值漂移时写出
+    # 4) ``system_settings`` 原样写出深拷贝：写出的字典与配置对象互不影响。
+    payload["system_settings"] = copy.deepcopy(config.system_settings)
+    # 5) 写盘前强制标当前 schema 版本：防止 ``AppConfig`` 默认值漂移时写出
     #    过期版本号、导致下次加载重跑迁移（迁移非幂等时会出错）。
     payload["config_version"] = CURRENT_CONFIG_VERSION
     return payload
@@ -802,6 +887,12 @@ def app_config_from_dict(payload: dict) -> AppConfig:
         1. 复制 dict 防止外部副作用，再跑迁移链升级 schema 版本。
         2. 逐段构造子 dataclass（DAQ/Camera/Timing/Backend）。
         3. 补齐 9 项 pattern_files，解析并校验 ``system``，并强制 ``config_version`` 标到当前版本。
+        4. 解析 ``save``（文件夹、后缀是字符串；两个号是不小于 1 的整数）和 ``system_settings``
+           （必须是 JSON 对象，深拷贝原样保留）；缺这两段时用默认值，类型不对报 ``ValueError``。
+
+    注意：
+        本函数既补缺失字段、又做兼容转换，看不出原始 JSON 的类型错误；本系统的正式配置要先经
+        ``check_raw_app_config`` 检查原始字段（严格读取 ``parse_v25_payload`` 已包含这一步）。
     """
     # 1) 用 dict 副本喂迁移链，避免修改调用方传入的对象。
     #    注意：绝不在迁移链外再调用 ``_migrate_red_laser_aliases``——历史上那条二次调用会把
@@ -898,7 +989,10 @@ def app_config_from_dict(payload: dict) -> AppConfig:
     red_laser_nm = int(payload.get("red_laser_nm", DEFAULT_RED_LASER_NM))
     # 5) 系统身份：缺失或为空时按上面解析出的红光推断；格式不合法直接报错，不静默改成默认系统。
     system = _parse_system_field(payload, red_laser_nm)
-    # 6) ``config_path`` 在 JSON 中通常为空，回落到当前默认配置路径（``default_config_path()``，
+    # 6) 存图设置与系统专用参数（v25）：缺失时用默认值，类型不对报错。
+    save = _parse_save_payload(payload.get("save", {}))
+    system_settings = _parse_system_settings_payload(payload.get("system_settings", {}))
+    # 7) ``config_path`` 在 JSON 中通常为空，回落到当前默认配置路径（``default_config_path()``，
     #    系统入口设过覆盖时就是本系统的配置）的字符串。
     config_path = str(payload.get("config_path", default_config_path()))
     return AppConfig(
@@ -914,6 +1008,8 @@ def app_config_from_dict(payload: dict) -> AppConfig:
         selected_laser_nm=selected_laser_nm,
         red_laser_nm=red_laser_nm,
         system=system,
+        save=save,
+        system_settings=system_settings,
         config_version=CURRENT_CONFIG_VERSION,
         config_path=config_path,
     )
@@ -1103,10 +1199,20 @@ def save_app_config(config: AppConfig, path: str | Path | None = None) -> Path:
         优先使用显式 ``path`` 参数；其次使用 ``config.config_path``；最后回落
         到 ``default_config_path()``（设了覆盖就是覆盖路径，否则 ``DEFAULT_CONFIG_PATH``）。
 
+    路径约定：
+        调用方负责传入固定好的真实路径（拿锁时的 ``ConfigLock.path``），这里写的就是这个路径，不再解析
+        链接。经链接打开的配置因此写回真实文件、链接本身不被替换；路径在运行期间变成符号链接时抛
+        ``ConfigTargetLinkError``（``OSError`` 子类），不写任何东西。
+
     副作用：
         - 创建目标目录（``mkdir(parents=True, exist_ok=True)``）。
         - 修改 ``config.config_path`` 字段，反映本次保存位置。
         - 用 UTF-8 写盘，并保留中文（``ensure_ascii=False``）以便人读。
+        - 原子写：先写同目录的临时文件 ``.<文件名>.<进程号>.tmp``，flush 并 ``os.fsync`` 后用
+          ``os.replace`` 换成目标文件；任何一步失败都先删掉临时文件再把异常抛给调用方，
+          目标文件保持原样（要么是旧的，要么是新的完整文件）。
+        - Windows 上替换碰上文件被短暂占用（WinError 5/32）时退避重试，最多多等约 1 s
+          （``_replace_with_retry``）；调用线程会被阻塞这么久。
     """
     # 1) 解析最终保存路径：显式参数 → 配置自身记录 → 当前默认路径（可能是系统入口设的覆盖）。
     config_path = Path(path or config.config_path or default_config_path())
@@ -1114,8 +1220,703 @@ def save_app_config(config: AppConfig, path: str | Path | None = None) -> Path:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     # 3) 更新 AppConfig 自身的路径字段，方便上层显示「上次保存到这里」。
     config.config_path = str(config_path)
-    # 4) 转 dict（自动剔除 config_path、对齐 pattern_files）并写盘。
+    # 4) 转 dict（自动剔除 config_path、对齐 pattern_files）并原子写盘。
     payload = app_config_to_dict(config)
-    with config_path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, ensure_ascii=False)
+    _write_json_atomically(config_path, payload)
     return config_path
+
+
+# Windows 上，文件刚写完、刚改名后常被后台程序（杀毒软件、资源管理器、索引或同步软件等）短暂打开，
+# 哪怕只是读属性的句柄，这时 ``os.replace`` 也会报 PermissionError：目标被打开是 WinError 5，源（临时
+# 文件）被打开是 WinError 32。``z_stability_test_io`` 写 run.json 时实测过（提交 e513818，Defender
+# 实时防护开着）：占用 0.35–18 ms，约 0.1%–0.4% 的替换会碰上。这里照同样的做法，只对这两种错误做
+# 有限次退避重试（最多试 11 次、合计约 1 s）；仍失败或其他错误照旧抛出。代价是 Windows 上文件只读或
+# 文件夹不可写（也是 WinError 5）要多等约 1 s 才报失败。非 Windows 平台的异常没有 winerror，不重试。
+_TRANSIENT_REPLACE_WINERRORS = frozenset((5, 32))
+_REPLACE_RETRY_DELAYS_S = (0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.3)
+
+
+def _replace_with_retry(source: Path, target: Path) -> None:
+    """``os.replace``，容忍 Windows 上短暂的文件占用（WinError 5/32）；其他错误立即抛出。"""
+    for delay_s in (*_REPLACE_RETRY_DELAYS_S, None):
+        # 每次替换前都复查：开头那次检查之后、临时文件落盘或上一次重试等待期间，目标可能被换成符号链接，
+        # 这时 ``os.replace`` 会把链接换掉。复查与替换之间仍有极短的空隙，Windows 上没有不跟随链接的替换原语。
+        _refuse_link_target(target)
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in _TRANSIENT_REPLACE_WINERRORS:
+                raise
+            if delay_s is None:
+                # 重试用完仍失败：报错里注明重试过、等了多久，排查时能和一次就失败区分开。WinError 32 是
+                # 被占用；WinError 5 可能仍被占用，也可能是文件只读或文件夹不可写，不能一概说成被占用。
+                if exc.winerror == 32:
+                    reason = "仍被占用：另一个程序还开着这个文件"
+                else:
+                    reason = "仍被拒绝访问：可能另一个程序还开着这个文件，也可能是文件只读或文件夹不可写"
+                raise PermissionError(
+                    exc.errno,
+                    f"{exc.strerror}（已重试 {len(_REPLACE_RETRY_DELAYS_S)} 次、"
+                    f"等了约 {sum(_REPLACE_RETRY_DELAYS_S):.1f} s，{reason}）",
+                    exc.filename,
+                    exc.winerror,
+                    exc.filename2,
+                ) from exc
+        time.sleep(delay_s)
+
+
+class ConfigTargetLinkError(OSError):
+    """固定的配置路径现在是符号链接：拿锁时固定的目标在运行期间被换成了链接，拒绝读取或写入。"""
+
+
+def _refuse_link_target(target: Path) -> None:
+    """``target`` 现在是符号链接就抛 ``ConfigTargetLinkError``（写入用）。"""
+    if os.path.islink(target):
+        raise ConfigTargetLinkError(
+            f"配置文件路径 {target} 现在是符号链接。程序只写拿锁时固定下来的那个文件，"
+            "不跟随链接写到别处，也不把链接换成普通文件；请检查它是否在程序运行期间被移动或换成了链接。"
+        )
+
+
+def read_pinned_bytes(path: str | os.PathLike[str]) -> bytes:
+    """读拿锁时固定下来的配置路径的字节，不跟随末级符号链接。
+
+    只做 ``islink`` 再 ``open`` 中间有空隙：检查之后、打开之前路径可能被换成链接，``open`` 会跟过去读到
+    别的文件。所以先 ``os.lstat``（不跟随链接）：是符号链接就抛 ``ConfigTargetLinkError``；再打开，
+    用 ``os.fstat`` 取实际打开的文件，与打开前 ``lstat`` 的 ``(st_dev, st_ino)`` 比较，不同说明打开前一刻
+    路径被换过，同样抛 ``ConfigTargetLinkError``。路径不存在时照常抛 ``FileNotFoundError``，其他读不了的情况
+    抛对应的 ``OSError``。
+
+    只管末级部件：上级目录若是链接，拿锁时解析出的真实路径里已经没有。
+    """
+    location = os.fspath(path)
+    before = os.lstat(location)
+    if stat.S_ISLNK(before.st_mode):
+        raise ConfigTargetLinkError(
+            f"配置文件路径 {location} 现在是符号链接。程序只读拿锁时固定下来的那个文件，"
+            "不跟随链接读到别处；请检查它是否在程序运行期间被移动或换成了链接。"
+        )
+    with open(location, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise ConfigTargetLinkError(
+                f"配置文件路径 {location} 在检查之后、打开之前被换成了另一个文件（可能是符号链接）。"
+                "程序只读拿锁时固定下来的那个文件，没有读取；请检查它是否在程序运行期间被移动或换成了链接。"
+            )
+        return handle.read()
+
+
+def _write_json_atomically(target: Path, payload: dict) -> None:
+    """把 ``payload`` 原子地写成 ``target``：同目录临时文件 → flush + fsync → ``os.replace``。
+
+    临时文件名是 ``.<文件名>.<进程号>.tmp``，与目标同目录（``os.replace`` 不能跨盘）。写入格式与原来直接写目标
+    文件时相同（文本模式、UTF-8、两格缩进、保留中文）。替换碰上 Windows 短暂占用时按
+    ``_replace_with_retry`` 退避重试。任何一步失败（含中断、重试用完）都先删临时文件再重新抛出，
+    目标文件不被碰到；删临时文件本身失败只记日志，抛出的仍是原来的异常。
+
+    ``target`` 必须是调用方固定好的真实路径（拿锁时的 ``ConfigLock.path``），这里写的就是它：只做
+    ``os.path.abspath`` 的字面规范化，不跟随链接。互斥量按 ``realpath`` 命名，若底层再解析一次，运行期间
+    被移走并换成链接的路径会让调用方持 A 的锁写到 B。所以 ``target`` 现在是符号链接时抛
+    ``ConfigTargetLinkError``（``OSError`` 子类），不建临时文件、不动任何文件，也不把链接换成普通文件；
+    之后每次 ``os.replace`` 之前（含 Windows 占用重试的每一次）都复查一次，临时文件落盘期间或重试等待期间
+    出现的链接同样抛错，失败处理会删掉临时文件。
+    """
+    target = Path(os.path.abspath(os.fspath(target)))
+    _refuse_link_target(target)
+    temp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        with temp_path.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _replace_with_retry(temp_path, target)
+    except BaseException:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            logger.warning("删不掉配置临时文件 %s：%s", temp_path, cleanup_error)
+        raise
+
+
+# ============================================================================
+# 严格读取（schema v25）
+# ----------------------------------------------------------------------------
+# 本系统的正式配置一律用 ``load_app_config_strict`` 读：在补任何默认值之前依次检查，任一条不过就
+# 抛 ``StrictConfigError``，不新建、不改写任何文件。各条与方案第二步第 1 项的编号对应：
+#   1. 文件存在；2. 没有 BOM、是 JSON 对象（``read_config_json``）；
+#   3. ``config_version`` 是整数且正好是 25；4. ``system`` 格式合法、与入口一致（不按红光推断）；
+#   5. ``STRICT_TOP_LEVEL_KEYS`` 一个不缺；6–7. 按 ``AppConfig`` 各数据类逐层查原始字段（含 ``save``）；
+#   8. 通过后规范整数值小数、解析，再查 DAQ 线位和系统专用参数（``parse_v25_payload``）。
+# 不拿整个 ``validate_app_config`` 当拒绝条件：它还含采集前的就绪检查（例如启用重建时 OTF 路径
+# 必须已填），存着的配置可以暂时不满足；正式采集前 worker 照旧跑它。
+# ============================================================================
+
+# 迁移命令（在 ``systems/``，共用核心只在提示里引用它的名字，不 import）。
+_MIGRATION_COMMAND = "python -m systems.migrate_settings"
+
+# ``StrictConfigError.kind`` → 提示里的中文标题。
+_STRICT_KIND_TITLES = {
+    "missing": "配置文件不存在",
+    "link": "配置文件路径现在是符号链接",
+    "bom": "配置文件开头有 BOM",
+    "not_json": "配置文件读不了或不是合法的 JSON",
+    "not_object": "配置的顶层不是 JSON 对象",
+    "bad_version": "config_version 不合法",
+    "too_old": "配置版本过旧",
+    "too_new": "配置版本比程序新",
+    "bad_system": "system 不合法",
+    "system_mismatch": "配置属于另一套系统",
+    "missing_keys": "缺少顶层字段",
+    "bad_fields": "字段缺失或类型不对",
+    "bad_save": "save 段不合法",
+    "bad_system_settings": "system_settings 段不合法",
+    "parse_failed": "配置解析失败",
+    "bad_daq": "DAQ 线位不合法",
+}
+
+
+class StrictConfigError(ValueError):
+    """严格读取拒绝一份配置。
+
+    属性：
+        kind: 哪一条没过：``missing``（文件不存在）、``link``（只在 ``pinned=True`` 时：固定路径现在是符号链接，
+            不是 ``missing``，调用方不能因此提议新建）、``bom``、``not_json``（读不了、不是 UTF-8
+            或不是合法 JSON）、``not_object``、``bad_version``、``too_old``、``too_new``、
+            ``bad_system``、``system_mismatch``、``missing_keys``、``bad_fields``、``bad_save``、
+            ``bad_system_settings``、``parse_failed``、``bad_daq``。
+        reasons: 中文原因列表，字段写成点路径（如 ``camera.exposure_us``）。
+        path: 读取的文件；只解析字典（``parse_v25_payload``）时为空。
+
+    ``str(e)`` 是一段可直接给用户看的中文：标题（含文件路径）加逐条原因。
+    """
+
+    def __init__(self, kind: str, reasons: list[str], path: str = "") -> None:
+        self.kind = kind
+        self.reasons = [str(reason) for reason in reasons]
+        self.path = str(path)
+        super().__init__(kind, self.reasons, self.path)
+
+    def __str__(self) -> str:
+        title = _STRICT_KIND_TITLES.get(self.kind, self.kind)
+        head = f"配置文件 {self.path} 未通过检查：{title}" if self.path else f"配置未通过检查：{title}"
+        if not self.reasons:
+            return head
+        return head + "\n" + "\n".join(f"- {reason}" for reason in self.reasons)
+
+
+# ``AppConfig`` 里不写进 JSON 的字段：``config_path`` 由实际读取路径赋值。
+_NON_PERSISTED_APP_CONFIG_FIELDS = frozenset({"config_path"})
+
+# ``app_config_to_dict`` 写出的顶层键（v25 共 15 个），按 ``AppConfig`` 字段顺序。
+STRICT_TOP_LEVEL_KEYS: tuple[str, ...] = tuple(
+    item.name for item in dataclass_fields(AppConfig) if item.name not in _NON_PERSISTED_APP_CONFIG_FIELDS
+)
+
+# 类型注解推不出、要单独写明的取值规则（显式小表）：字段点路径 → 最小值。目前只有存图编号。
+_RAW_FIELD_MINIMUMS = {
+    "save.start_number": 1,
+    "save.next_number": 1,
+}
+
+_UNION_ORIGINS = (typing.Union, types.UnionType)
+_NONE_TYPE = type(None)
+
+# 配置文件开头不允许的 BOM（UTF-32 LE 以 UTF-16 LE 的 BOM 开头，先查长的）。
+_FORBIDDEN_BOMS = (
+    (codecs.BOM_UTF8, "UTF-8"),
+    (codecs.BOM_UTF32_LE, "UTF-32 LE"),
+    (codecs.BOM_UTF32_BE, "UTF-32 BE"),
+    (codecs.BOM_UTF16_LE, "UTF-16 LE"),
+    (codecs.BOM_UTF16_BE, "UTF-16 BE"),
+)
+
+
+@lru_cache(maxsize=None)
+def _persisted_field_hints(cls: type) -> tuple[tuple[str, object], ...]:
+    """数据类各持久化字段的 ``(名字, 类型注解)``，按定义顺序；``AppConfig.config_path`` 不算。"""
+    hints = typing.get_type_hints(cls)
+    excluded = _NON_PERSISTED_APP_CONFIG_FIELDS if cls is AppConfig else frozenset()
+    return tuple((item.name, hints[item.name]) for item in dataclass_fields(cls) if item.name not in excluded)
+
+
+def _is_dataclass_type(hint: object) -> bool:
+    return isinstance(hint, type) and is_dataclass(hint)
+
+
+def _join_path(parent: str, name: str) -> str:
+    return f"{parent}.{name}" if parent else name
+
+
+def _describe_raw_value(value: object) -> str:
+    """原始 JSON 值在提示里的中文描述，例如“字符串 'abc'”“NaN”“null”。"""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return f"布尔值 {'true' if value else 'false'}"
+    if isinstance(value, int):
+        try:
+            return f"整数 {value}"
+        except ValueError:  # 超过 Python 整数转字符串的位数上限
+            return "位数极多的整数"
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return f"小数 {value!r}"
+    if isinstance(value, str):
+        text = value if len(value) <= 40 else value[:40] + "…"
+        return f"字符串 {text!r}"
+    if isinstance(value, (list, tuple)):
+        return f"数组（{len(value)} 个元素）"
+    if isinstance(value, dict):
+        return "JSON 对象"
+    return type(value).__name__
+
+
+def _actual_text(value: object) -> str:
+    """提示里的“实际是…”：中文描述直接接上，英文开头的（null、NaN、JSON 对象等）前面空一格。"""
+    description = _describe_raw_value(value)
+    separator = " " if description[:1].isascii() else ""
+    return f"实际是{separator}{description}"
+
+
+def _is_finite_number(value: int | float) -> bool:
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # 转不成 float 的超大整数
+        return False
+
+
+# 界面控件（``QSpinBox``）只收 32 位有符号整数：``setValue`` 收到范围外的整数时 PyQt 直接抛
+# ``OverflowError``（发生在 Qt 夹到控件范围之前），建窗或回填就会失败。所以配置里所有整数字段
+# （含整数值的小数）都必须落在这个范围内；业务上的上下限（如曝光范围）不在这里管。
+INT32_MIN = -(2**31)
+INT32_MAX = 2**31 - 1
+
+# 不套 32 位范围的整数字段（点路径）。``save.next_number`` 从不交给控件（只进文件名和预览标签；起始号才进
+# ``QSpinBox``，且先夹到 1–99999）。存图编号扫描认任意位数的开头数字（``save_numbering`` 的 ``[0-9]+_``），
+# 保存文件夹里有别的软件存的、文件名以 14 位时间戳开头的 TIFF 时，“下一个号”会变成时间戳 + 1 并写进本机配置；
+# 若严格读取因此拒绝程序自己写的配置，下次启动就起不来，而这个检查防不了任何溢出。其余检查（整数、不小于 1）照旧。
+_RAW_INT32_EXEMPT_PATHS = frozenset({"save.next_number"})
+
+
+def int32_range_problem(label: str, value: int | float) -> str | None:
+    """``value`` 是有限的整数（或整数值小数）时，查它在不在 32 位有符号整数范围内；在范围内返回 None。"""
+    if INT32_MIN <= value <= INT32_MAX:
+        return None
+    return (
+        f"{label} 必须在 32 位有符号整数范围内（{INT32_MIN} 到 {INT32_MAX}），"
+        f"界面控件只收 32 位整数，{_actual_text(value)}"
+    )
+
+
+def _check_raw_scalar(hint: object, value: object, path: str, problems: list[str], *, or_null: bool) -> None:
+    """查一个标量字段（bool/int/float/str）。``or_null`` 只影响提示里的期望写法。"""
+    null_text = "或 null" if or_null else ""
+    actual = _actual_text(value)
+    if hint is bool:
+        if not isinstance(value, bool):
+            problems.append(f"{path} 必须是布尔值 true/false{null_text}，{actual}")
+        return
+    if hint is str:
+        if not isinstance(value, str):
+            problems.append(f"{path} 必须是字符串{null_text}，{actual}")
+        return
+    # int / float：都拒绝布尔和字符串，都必须是有限值（Python json 会把 NaN/Infinity 读成 float）。
+    expected = "整数" if hint is int else "数值（整数或小数）"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        problems.append(f"{path} 必须是{expected}{null_text}，{actual}")
+    elif not _is_finite_number(value):
+        problems.append(f"{path} 必须是有限数值，{actual}")
+    elif hint is int and isinstance(value, float) and not value.is_integer():
+        problems.append(f"{path} 必须是整数{null_text}，{actual}")
+    elif hint is int and path not in _RAW_INT32_EXEMPT_PATHS and (
+        problem := int32_range_problem(path, value)
+    ) is not None:
+        problems.append(problem)
+
+
+def _check_raw_value(hint: object, value: object, path: str, problems: list[str], *, or_null: bool = False) -> None:
+    """按类型注解 ``hint`` 查一个原始 JSON 值，问题追加到 ``problems``。
+
+    规则（全部由类型注解推出）：
+        - 数据类：必须是 JSON 对象，逐个查字段（``_check_raw_object``）；
+        - ``bool``：只收 true/false；``str``：只收字符串；
+        - ``int``：收整数和整数值小数（如 2304.0），拒绝布尔、字符串、非整数值小数、非有限值；
+        - ``float``：收整数和小数，拒绝布尔、字符串、非有限值；
+        - ``X | None``：收 null，或按 ``X`` 查；
+        - ``list[X]``：JSON 数组（Python 的 list/tuple），逐个元素按 ``X`` 查，路径写成 ``a.b[0]``；
+        - ``tuple[X, Y, Z]``：元素个数固定的 JSON 数组，逐位查；``tuple[X, ...]`` 同 ``list[X]``；
+        - ``dict`` / ``dict[K, V]``：只查是 JSON 对象，不看内容（``system_settings`` 由系统自己查）；
+        - ``Any``：不查。
+    推不出规则的注解直接抛 ``TypeError``：新增字段时由测试暴露，补规则后再用。
+    """
+    if hint is typing.Any:
+        return
+    if _is_dataclass_type(hint):
+        if not isinstance(value, dict):
+            problems.append(f"{path} 必须是 JSON 对象，{_actual_text(value)}")
+            return
+        _check_raw_object(hint, value, path, problems)
+        return
+    origin = typing.get_origin(hint)
+    if origin in _UNION_ORIGINS:
+        args = typing.get_args(hint)
+        members = [arg for arg in args if arg is not _NONE_TYPE]
+        allows_null = len(members) < len(args)
+        if value is None and allows_null:
+            return
+        if len(members) != 1:
+            raise TypeError(f"严格读取推不出 {path} 的原始字段规则：{hint!r}")
+        _check_raw_value(members[0], value, path, problems, or_null=allows_null)
+        return
+    if hint in (bool, int, float, str):
+        _check_raw_scalar(hint, value, path, problems, or_null=or_null)
+        return
+    null_text = "或 null" if or_null else ""
+    if hint is dict or origin is dict:
+        if not isinstance(value, dict):
+            problems.append(f"{path} 必须是 JSON 对象{null_text}，{_actual_text(value)}")
+        return
+    if origin in (list, tuple):
+        args = typing.get_args(hint)
+        if not isinstance(value, (list, tuple)):
+            problems.append(f"{path} 必须是 JSON 数组{null_text}，{_actual_text(value)}")
+            return
+        if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
+            if len(value) != len(args):
+                problems.append(f"{path} 必须是 {len(args)} 个元素的 JSON 数组，实际有 {len(value)} 个元素")
+                return
+            for index, (item_hint, item) in enumerate(zip(args, value)):
+                _check_raw_value(item_hint, item, f"{path}[{index}]", problems)
+            return
+        if args:
+            for index, item in enumerate(value):
+                _check_raw_value(args[0], item, f"{path}[{index}]", problems)
+        return
+    raise TypeError(f"严格读取推不出 {path} 的原始字段规则：{hint!r}")
+
+
+def _check_raw_field(hint: object, data: dict, name: str, path: str, problems: list[str]) -> None:
+    """查对象 ``data`` 里的一个字段：必须在，类型对，再查显式小表里的取值规则。"""
+    if name not in data:
+        problems.append(f"缺少字段 {path}")
+        return
+    value = data[name]
+    count_before = len(problems)
+    _check_raw_value(hint, value, path, problems)
+    minimum = _RAW_FIELD_MINIMUMS.get(path)
+    if minimum is not None and len(problems) == count_before and value < minimum:
+        problems.append(f"{path} 必须是不小于 {minimum} 的整数，{_actual_text(value)}")
+
+
+def _log_extra_keys(cls: type, data: dict, path: str) -> None:
+    """多出来的键不拒绝，只记日志。"""
+    known = {name for name, _ in _persisted_field_hints(cls)}
+    for key in data:
+        if key not in known:
+            logger.info("配置里有多出来的键，不影响读取，已忽略：%s", _join_path(path, str(key)))
+
+
+def _check_raw_object(cls: type, data: dict, path: str, problems: list[str]) -> None:
+    for name, hint in _persisted_field_hints(cls):
+        _check_raw_field(hint, data, name, _join_path(path, name), problems)
+    _log_extra_keys(cls, data, path)
+
+
+def _raw_field_problems(raw: object) -> list[tuple[str, str]]:
+    """逐层查原始配置字典；返回 ``[(顶层字段名, 中文问题)]``，顶层不是对象时字段名为空串。"""
+    if not isinstance(raw, dict):
+        return [("", f"配置必须是 JSON 对象，{_actual_text(raw)}")]
+    problems: list[tuple[str, str]] = []
+    for name, hint in _persisted_field_hints(AppConfig):
+        section_problems: list[str] = []
+        _check_raw_field(hint, raw, name, name, section_problems)
+        problems.extend((name, text) for text in section_problems)
+    _log_extra_keys(AppConfig, raw, "")
+    return problems
+
+
+def check_raw_app_config(raw: dict) -> list[str]:
+    """按 ``AppConfig`` 各数据类的定义逐层检查原始配置字典，返回中文错误列表（空列表表示通过）。
+
+    在任何兼容转换之前查原始 JSON（``app_config_from_dict`` 会补缺失字段、做 ``bool("false")``
+    这类转换，解析之后就看不出来了）：
+        - 每一段、每个持久化字段都要在（``config_path`` 不算）；``"daq": null``、``"daq": {}`` 都不过；
+        - 类型按字段的类型注解查，规则见 ``_check_raw_value``；``save`` 的两个号还要不小于 1；
+        - 多出来的键不拒绝，只记 INFO 日志；``system_settings`` 只查是 JSON 对象，内容不看。
+    ``app_config_to_dict`` 的结果（数组是 tuple）也能直接查。错误里的字段写成点路径，例如
+    ``camera.exposure_us``、``reconstruction.theta_ratio[0]``。
+    """
+    return [text for _, text in _raw_field_problems(raw)]
+
+
+def _normalize_raw_value(hint: object, value: object) -> object:
+    """按类型注解把整数字段里的整数值小数换成 ``int``；数据类对象就地处理，其余返回新值。"""
+    if _is_dataclass_type(hint):
+        if isinstance(value, dict):
+            for name, field_hint in _persisted_field_hints(hint):
+                if name in value:
+                    value[name] = _normalize_raw_value(field_hint, value[name])
+        return value
+    origin = typing.get_origin(hint)
+    if origin in _UNION_ORIGINS:
+        members = [arg for arg in typing.get_args(hint) if arg is not _NONE_TYPE]
+        if value is None or len(members) != 1:
+            return value
+        return _normalize_raw_value(members[0], value)
+    if hint is int:
+        if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+            return int(value)
+        return value
+    if origin in (list, tuple) and isinstance(value, (list, tuple)):
+        args = typing.get_args(hint)
+        if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
+            if len(args) != len(value):
+                return value
+            return type(value)(_normalize_raw_value(item_hint, item) for item_hint, item in zip(args, value))
+        if args:
+            return type(value)(_normalize_raw_value(args[0], item) for item in value)
+    return value
+
+
+def normalize_integral_floats(raw: dict) -> dict:
+    """返回 ``raw`` 的深拷贝，其中整数字段里的整数值小数（如 ``2304.0``）规范成 ``int``；不改入参。
+
+    只处理类型注解是 ``int`` 的字段（含 ``X | None``、数组元素里的 ``int``）；小数字段、
+    ``system_settings`` 的内容、多出来的键原样保留。应在 ``check_raw_app_config`` 通过之后调用：
+    现有解析会原样保留 ``2304.0``，交给 ``QSpinBox.setValue()`` 之类的整数接口会出错。
+    """
+    result = copy.deepcopy(raw)
+    return _normalize_raw_value(AppConfig, result)
+
+
+def _drop_unknown_raw_keys(hint: object, value: object) -> None:
+    """就地删掉各数据类段里多出来的键（检查时已记日志）；``system_settings`` 等字典字段的内容不动。
+
+    多出来的键按方案不拒绝，但现有解析会拒绝其中一部分：``DaqLineConfig(**...)`` 这类构造遇到
+    陌生键抛 ``TypeError``，``led_power`` 和 ``z_scan`` 的两个子段按现有规则报 unknown fields。
+    所以严格读取在解析前把它们去掉。
+    """
+    if _is_dataclass_type(hint):
+        if not isinstance(value, dict):
+            return
+        field_hints = dict(_persisted_field_hints(hint))
+        for key in list(value):
+            if key in field_hints:
+                _drop_unknown_raw_keys(field_hints[key], value[key])
+            else:
+                del value[key]
+        return
+    if typing.get_origin(hint) in _UNION_ORIGINS:
+        for member in typing.get_args(hint):
+            if _is_dataclass_type(member):
+                _drop_unknown_raw_keys(member, value)
+
+
+# 固定路径读取时发现是符号链接（或打开前被换过）的原因文字；不带路径（标题里已有，且路径可能是解析后的真实路径）。
+_PINNED_LINK_REASON = (
+    "配置文件路径现在是符号链接（或在读取前被换成了别的文件）。程序只读拿锁时固定下来的那个文件，"
+    "不跟随链接读到别处；请检查它是否在程序运行期间被移动或换成了链接。"
+)
+
+
+def read_config_json(path: str | Path, *, pinned: bool = False) -> dict:
+    """严格读取第 1–2 条：文件存在、开头没有 BOM、是 UTF-8 的 JSON 对象；返回读到的字典。
+
+    ``pinned=True`` 表示 ``path`` 是拿锁时固定下来的真实路径：用 ``read_pinned_bytes`` 读，不跟随末级符号链接；
+    现在是链接（含断开的链接）抛 ``link``，不归为 ``missing``。默认 ``False`` 读用户选的文件，照旧允许链接。
+
+    只读，不新建任何文件或目录。不合格时抛 ``StrictConfigError``：不存在或不是文件 → ``missing``；
+    有 BOM → ``bom``；读不了（权限等）、不是 UTF-8、JSON 解析失败 → ``not_json``；顶层不是对象 →
+    ``not_object``。读不了不算 ``missing``：调用方遇到 ``missing`` 可能提议新建默认配置，不能把
+    一份暂时读不了的配置覆盖掉。
+    """
+    config_path = Path(path)
+    location = str(config_path)
+    if pinned:
+        try:
+            pinned_is_link = stat.S_ISLNK(os.lstat(config_path).st_mode)
+        except OSError:  # 不存在或查不了：交给下面照常判断
+            pinned_is_link = False
+        if pinned_is_link:
+            raise StrictConfigError("link", [_PINNED_LINK_REASON], location)
+    try:
+        is_file = config_path.is_file()
+        exists = is_file or config_path.exists()
+    except OSError as exc:  # 连文件信息都查不了（如没有权限）：不知道在不在，不当作“不存在”
+        raise StrictConfigError("not_json", [f"读不了配置文件：{exc}"], location) from exc
+    if not is_file:
+        if exists:
+            reason = f"路径存在，但不是文件：{config_path}"
+        else:
+            reason = f"找不到配置文件：{config_path}（严格读取不会新建配置）"
+        raise StrictConfigError("missing", [reason], location)
+    try:
+        data = read_pinned_bytes(config_path) if pinned else config_path.read_bytes()
+    except ConfigTargetLinkError as exc:
+        raise StrictConfigError("link", [_PINNED_LINK_REASON], location) from exc
+    except OSError as exc:
+        raise StrictConfigError("not_json", [f"读不了配置文件：{exc}"], location) from exc
+    for bom, label in _FORBIDDEN_BOMS:
+        if data.startswith(bom):
+            raise StrictConfigError(
+                "bom", [f"文件开头有 {label} BOM，请另存为不带 BOM 的 UTF-8"], location
+            )
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise StrictConfigError("not_json", [f"文件不是 UTF-8 文本：{exc}"], location) from exc
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise StrictConfigError("not_json", [f"JSON 解析失败：{exc}"], location) from exc
+    if not isinstance(payload, dict):
+        raise StrictConfigError(
+            "not_object", [f"配置的顶层必须是 JSON 对象，{_actual_text(payload)}"], location
+        )
+    return payload
+
+
+def _check_strict_version(raw: dict) -> None:
+    """严格读取第 3 条：``config_version`` 是整数（布尔不算）且正好是当前版本。"""
+    if "config_version" not in raw:
+        raise StrictConfigError(
+            "bad_version",
+            [f"缺少 config_version；如果这是旧版配置，请先运行迁移命令 {_MIGRATION_COMMAND}"],
+        )
+    version = raw["config_version"]
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise StrictConfigError(
+            "bad_version", [f"config_version 必须是整数，{_actual_text(version)}"]
+        )
+    if version < CURRENT_CONFIG_VERSION:
+        raise StrictConfigError(
+            "too_old",
+            [
+                f"这份配置是 v{version}，当前程序要求 v{CURRENT_CONFIG_VERSION}；"
+                f"请先运行迁移命令 {_MIGRATION_COMMAND}"
+            ],
+        )
+    if version > CURRENT_CONFIG_VERSION:
+        raise StrictConfigError(
+            "too_new",
+            [
+                f"这份配置是 v{version}，比当前程序支持的 v{CURRENT_CONFIG_VERSION} 新，"
+                "是更新版本的程序写的；请先更新代码再打开，免得旧程序丢掉新字段后再写回"
+            ],
+        )
+
+
+def _check_strict_system(raw: dict, expected: str | None) -> None:
+    """严格读取第 4 条：``system`` 是格式合法的非空字符串（不按红光推断）；给了入口系统时还要相等。"""
+    if "system" not in raw:
+        raise StrictConfigError("bad_system", ["缺少 system（严格读取不按红光推断系统）"])
+    value = raw["system"]
+    if not isinstance(value, str):
+        raise StrictConfigError(
+            "bad_system", [f"system 必须是字符串，{_actual_text(value)}"]
+        )
+    system_key = value.strip()
+    if not system_key:
+        raise StrictConfigError("bad_system", ["system 为空（严格读取不按红光推断系统）"])
+    if _SYSTEM_KEY_PATTERN.fullmatch(system_key) is None:
+        raise StrictConfigError(
+            "bad_system",
+            [f"system 格式不对：{value!r}（只能有小写字母、数字、下划线，并以字母开头）"],
+        )
+    if expected is not None and system_key != expected:
+        raise StrictConfigError(
+            "system_mismatch", [f"这份配置属于系统 {system_key!r}，不是当前入口的 {expected!r}"]
+        )
+
+
+def parse_v25_payload(
+    raw: dict,
+    *,
+    system: str | None = None,
+    check_system_settings: Callable[[dict], list[str]] | None = None,
+) -> AppConfig:
+    """严格读取第 3–8 条：检查一份 v25 原始配置字典并解析成 ``AppConfig``；不合格抛 ``StrictConfigError``。
+
+    参数：
+        raw: 从文件读出的原始字典（不会被修改）。
+        system: 入口所属的系统；给了就要求 ``raw["system"]`` 与它相等，否则 ``system_mismatch``。
+        check_system_settings: 系统专用参数的检查函数（由系统代码传入，共用核心不 import
+            ``systems``），收到 ``system_settings`` 的深拷贝，返回错误列表；有错误或抛异常 →
+            ``bad_system_settings``。
+
+    顺序：版本 → 系统身份 → 顶层键 → 原始字段（``check_raw_app_config``；全是 ``save`` 段的问题 →
+    ``bad_save``，全是 ``system_settings`` 不是对象 → ``bad_system_settings``，其余 → ``bad_fields``，
+    原因逐条列出）→ ``normalize_integral_floats`` 并去掉已记日志的多余键 → ``app_config_from_dict``
+    （抛错 → ``parse_failed``）→ ``validate_daq_line_config``（不合法 → ``bad_daq``）→ 系统专用参数。
+    返回对象的 ``config_path`` 是 ``app_config_from_dict`` 的回落值；读文件时由
+    ``load_app_config_strict`` 换成实际读取的路径。
+    """
+    if not isinstance(raw, dict):
+        raise StrictConfigError(
+            "not_object", [f"配置的顶层必须是 JSON 对象，{_actual_text(raw)}"]
+        )
+    _check_strict_version(raw)
+    _check_strict_system(raw, system)
+    missing_keys = [key for key in STRICT_TOP_LEVEL_KEYS if key not in raw]
+    if missing_keys:
+        raise StrictConfigError("missing_keys", [f"缺少顶层字段 {key}" for key in missing_keys])
+    problems = _raw_field_problems(raw)
+    if problems:
+        sections = {section for section, _ in problems}
+        if sections == {"save"}:
+            kind = "bad_save"
+        elif sections == {"system_settings"}:
+            kind = "bad_system_settings"
+        else:
+            kind = "bad_fields"
+        raise StrictConfigError(kind, [text for _, text in problems])
+
+    payload = normalize_integral_floats(raw)
+    _drop_unknown_raw_keys(AppConfig, payload)
+    try:
+        config = app_config_from_dict(payload)
+    except Exception as exc:  # 解析器抛什么都按“解析失败”拒绝，原因照抄
+        raise StrictConfigError("parse_failed", [str(exc) or type(exc).__name__]) from exc
+    try:
+        validate_daq_line_config(config.daq)
+    except (TypeError, ValueError) as exc:
+        raise StrictConfigError("bad_daq", [f"daq：{exc}"]) from exc
+    if check_system_settings is not None:
+        try:
+            errors = check_system_settings(copy.deepcopy(raw["system_settings"]))
+        except Exception as exc:  # 检查函数出错也不放行
+            raise StrictConfigError(
+                "bad_system_settings", [f"系统参数检查出错：{type(exc).__name__}: {exc}"]
+            ) from exc
+        if errors:
+            raise StrictConfigError("bad_system_settings", [str(error) for error in errors])
+    return config
+
+
+def load_app_config_strict(
+    path: str | Path,
+    *,
+    system: str | None = None,
+    check_system_settings: Callable[[dict], list[str]] | None = None,
+    pinned: bool = False,
+) -> AppConfig:
+    """严格读取一份本系统的正式配置：``read_config_json`` + ``parse_v25_payload``。
+
+    ``pinned=True`` 表示 ``path`` 是拿锁时固定的真实路径：不跟随末级符号链接，是链接抛 ``kind == "link"``
+    （见 ``read_config_json``）。默认 ``False`` 行为不变。
+
+    不新建、不改写任何文件（与 ``load_app_config`` 不同，文件不存在时不会写默认配置）。不合格时抛
+    ``StrictConfigError``，``path`` 是这份文件；通过时返回的 ``AppConfig.config_path`` 是实际读取的路径。
+    """
+    config_path = Path(path)
+    raw = read_config_json(config_path, pinned=pinned)
+    try:
+        config = parse_v25_payload(raw, system=system, check_system_settings=check_system_settings)
+    except StrictConfigError as exc:
+        raise StrictConfigError(exc.kind, exc.reasons, str(config_path)) from exc
+    config.config_path = str(config_path)
+    return config

@@ -5,6 +5,28 @@
 - 每条记录至少包含：日期、决策、原因、影响。
 - 普通操作、临时讨论和纯执行细节不写入本文件。
 
+## 2026-12-10（两套系统各一个本机配置文件，旧设置靠迁移命令导入）
+
+用户 12-08 要求两套系统的配置互不影响、单独管理，从哪个入口进就只读写哪套文件，并定下：每套系统只有一个配置文件，没有共用部分；微流控配置也改成本机文件；旧设置在更新后跑一条迁移命令导入。决定：两套各只读写 `systems/<key>/config/sim_control_config.json`，都不入库；仓库只留微流控的默认模板 `sim_control_config.default.json`（FLM 用代码默认值）；`lastConfiguration.json` 删除，它原来的内容并入配置 v25 的 `save`（保存文件夹、后缀、起始号、下一个号）和 `system_settings`（微流控 51 项界面参数，`sim_control` 只原样读写，由 `systems/microfluidics/settings_schema.py` 的参数表解释和检查）两段。原因：共用的 `lastConfiguration.json` 每次启动都用它的 SIM 副本覆盖配置，两套机器的设置会互相带偏；配置受 git 跟踪时，每次更新代码都可能改动某台机器的设置。
+
+本决策**取代** 2026-12-03 拆分决策里“启动前检查遇到能确定的情况就迁移旧位置文件或改名为 `.pre-split.bak`”那一条：启动检查不再搬任何文件，只看本系统自己的配置文件，对它做严格读取（版本必须正好是 25，`system`、顶层键、各段结构和字段类型在补默认值之前就查），版本小于 25 拒绝并提示运行迁移命令 `python -m systems.migrate_settings`。迁移命令只读用户指定的两份备份，按旧版启动时的合并规则算出旧版实际在用的设置，默认只预览，`--write` 才写。拆分决策里“启动检查拒绝或选‘否’时不写任何文件”和“高风险改动实现后 codex + 子代理双审”两条保留。
+
+同时定下：同一份配置只允许一个程序写，用按配置路径命名的 Windows 互斥量（`Global\`，不建文件），主界面、独立 SIM 采集 GUI、迁移命令 `--write` 和 Save 导出都要拿；主界面对配置的写入改由后台写盘线程完成（只写最新一份），预留存图编号等采集路径上的写入不再同步写盘，关窗时只提交一次最终快照、写成后才释放互斥量，写失败弹窗让用户选重试或不保存直接关闭。存图改为不覆盖：SIM9 原图独占发布、撞名存 `_2`；“下一个号”按保存文件夹里的实际文件和本次已预留的号往后调，文件夹还没核对完或读不了时不开始存图的采集。Load 先在内存里解析和校验整份文件（格式、原始版本、身份、字段类型、DAQ 线位、微流控参数），硬件结果出来后才写最终快照，DAQ 段按“这次命令里 `apply_daq_config` 确实执行成功”判定是否采用候选线位，不成功时恢复原线位并把 controller 同步回去，同步不成功就拦住会按 controller 线位出光或输出 TTL 的入口。controller 建好时就用配置里的 DAQ 线位。FLM 本次不加“采集并在线重建”。
+
+用户 12-09 授权改 `control_wangbo/MCUTriggerThread.py` 三处：发 Capture 之前在短锁里查“是否还接受新一轮”（关窗一开始就关掉）；`slot_shutdown`（关窗和主界面的断开按钮）和 `slot_btn_portConnect` 的断开分支在串口开着时先发 OFF（`FF FF`）再关串口。原因：关窗前已排进单片机线程的识别结果会在关窗后再触发 Capture；停止落在 Release+Sort 两条指令之间时，单片机会停在“Release 一直开着”。代价是进行中的一轮被中止、不做完；阀门是否真的关上要真机核对。
+
+这次任务的 codex 审查经用户 12-08 同意，用 Codex 桌面版自带的 codex 0.167 按会话 id `exec resume` 续接（PATH 里的 codex 读不了用户配置），是 `AGENTS.md` 规定的 `/codex:rescue` 方式之外的一次例外；额度用完或网络重试一次仍失败就换 Claude 子代理。
+
+## 2026-12-09（SIM 主界面抽出、两套共用）
+
+用户 12-08 要求 FLM 不带任何微流控内容和部件，两套系统各用自己的配置文件（两边 SIM 部分的设置以后也可能不同）。决定把集成主界面里的 SIM 部分抽成两套共用的 `SimMainWindow`（`sim_control/main_window/`），SIM 面板的控件搬进 `sim_control/sim_main_panel.ui`；微流控的 `MainWindow` 继承它，只留微流控的方法、信号和钩子实现。不采用在微流控主界面里隐藏微流控部件的做法：那样 FLM 仍会导入 `mvsdk` 等微流控依赖，启动时仍会扫描串口和高速相机。
+
+拆分分两步。第一步只搬代码，微流控行为不变：搬走的方法体除类名外一字不改，按功能分进相机与预览、SLM 与找样品、LED、Z-Scan、DAQ、Recon、采集、保存路径、设置、运行时等混入模块，由 `window.py` 组装。两边都碰的 4 个方法（`__init__`、`UI_Init`、`closeEvent`、`_runtime_heartbeat`）留在基类，其中微流控的部分放进钩子：`_build_content`、`_init_system_display`、`_connect_system_controls`、`_init_system_state`、`_load_startup_settings`、`_close_system_begin`、`_system_busy_threads`、`_close_system_workers`、`_close_system_final`、`_system_heartbeat_operation`、`_system_heartbeat_queues`。钩子的调用位置和判断条件与原代码相同，基类的默认实现什么都不做。读写 `lastConfiguration.json` 的 5 个参数文件方法第一步原样留在微流控，基类只放空实现；第二步换成每套系统各一个本机配置文件。
+
+SIM 面板顶层对象名必须是 `panel_sim`：微流控表单保留同名的空容器，运行时把面板直接装进去，分组的父对象和容器名都不变。pyuic5 按顶层对象名生成类名，所以生成类叫 `Ui_panel_sim`，不叫方案里写的 `Ui_SimMainPanel`。
+
+第一步用三种办法证明行为不变：AST 核对搬走的方法除类名外完全相同，微流控方法和参数文件方法一字未改；两份 `.ui` 拼回后与原文件逐字节相同；在仿真后端、假设备枚举下录制构造窗口和五种关闭情况的调用顺序、元对象、信号接收者数量、控件树和宽窄两种尺寸下的几何，拆分前后一致。有意的输出差异有两处：卡顿日志里队列键的顺序（微流控的 4 项排到最后）；搬走的 SIM 方法写日志用的记录器从 `control_wangbo.main` 改成 `sim_control.main_window`（直接运行 `main.py` 时原来是 `main`）。只测 SIM 的测试移到 `tests/` 根目录，直接测 `SimMainWindow`；依赖微流控窗口的组合测试留在 `tests/microfluidics/`。
+
 ## 2026-12-03（两套 SIM 系统按目录管理）
 
 用户确认第四路红光 638 nm 的那台是 SIM-Microfluidics，647 nm 的那台是 SIM-FLM。两台都跑本仓库代码，控制代码以后会分化。决定在同一仓库、同一组分支（`main`/`dev`）里按目录管理：两套共用的核心留在 `sim_control/`，系统专用的入口、配置和代码放 `systems/<key>/`（`microfluidics`、`flm`）。不为某套系统开长期分支，因为共用核心的修复要同时到达两台机器，长期分支会让两边反复合并。依赖方向只能是“系统专用 → 共用核心”，由边界测试钉住。
