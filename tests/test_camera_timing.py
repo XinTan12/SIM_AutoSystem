@@ -20,6 +20,7 @@ class CameraTriggerGapTests(unittest.TestCase):
             readout_s=0.002534,
             cyclic_s=0.002,
             min_tb_s=0.002583,
+            min_trigger_interval_s=0.001,
         )
 
         self.assertEqual(CAMERA_TRIGGER_GAP_SAFETY_MARGIN_US, 500)
@@ -35,6 +36,7 @@ class CameraTriggerGapTests(unittest.TestCase):
             readout_s=0.031649,
             cyclic_s=0.0155,
             min_tb_s=0.0,
+            min_trigger_interval_s=0.010,
         )
 
         self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 5_501)
@@ -46,6 +48,7 @@ class CameraTriggerGapTests(unittest.TestCase):
             readout_s=0.002534,
             cyclic_s=0.0015,
             min_tb_s=0.002583001,
+            min_trigger_interval_s=0.001,
         )
 
         self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 2_584)
@@ -57,6 +60,7 @@ class CameraTriggerGapTests(unittest.TestCase):
             readout_s=0.002534,
             cyclic_s=0.003,
             min_tb_s=0.0003001,
+            min_trigger_interval_s=0.003,
         )
 
         self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 301)
@@ -68,6 +72,7 @@ class CameraTriggerGapTests(unittest.TestCase):
             readout_s=0.002534,
             cyclic_s=0.003,
             min_tb_s=0.0003001,
+            min_trigger_interval_s=0.003001,
         )
 
         self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 301)
@@ -79,6 +84,7 @@ class CameraTriggerGapTests(unittest.TestCase):
             readout_s=0.002534,
             cyclic_s=0.0,
             min_tb_s=0.0,
+            min_trigger_interval_s=0.001,
         )
 
         self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 0)
@@ -91,12 +97,14 @@ class CameraTriggerGapTests(unittest.TestCase):
             readout_s=0.001,
             cyclic_s=0.0155,
             min_tb_s=0.0003,
+            min_trigger_interval_s=0.010,
         )
         long_readout = calculate_camera_trigger_gap(
             exposure_us=10_000,
             readout_s=0.1,
             cyclic_s=0.0155,
             min_tb_s=0.0003,
+            min_trigger_interval_s=0.010,
         )
 
         self.assertEqual(
@@ -116,6 +124,7 @@ class CameraTriggerGapTests(unittest.TestCase):
                     readout_s=invalid_value,
                     cyclic_s=0.002,
                     min_tb_s=0.0003,
+                    min_trigger_interval_s=0.001,
                 )
 
                 self._assert_fallback(result, "TIMING_READOUTTIME")
@@ -128,6 +137,7 @@ class CameraTriggerGapTests(unittest.TestCase):
                     readout_s=0.0025,
                     cyclic_s=invalid_value,
                     min_tb_s=0.0003,
+                    min_trigger_interval_s=0.001,
                 )
 
                 self._assert_fallback(result, "TIMING_CYCLICTRIGGERPERIOD")
@@ -140,9 +150,63 @@ class CameraTriggerGapTests(unittest.TestCase):
                     readout_s=0.0025,
                     cyclic_s=0.002,
                     min_tb_s=invalid_value,
+                    min_trigger_interval_s=0.001,
                 )
 
                 self._assert_fallback(result, "TIMING_MINTRIGGERBLANKING")
+
+    def test_min_trigger_interval_constrains_c15440_20_ms_exposure(self):
+        result = calculate_camera_trigger_gap(
+            exposure_us=20_000,
+            readout_s=0.031649,
+            cyclic_s=0.0,
+            min_tb_s=0.0,
+            min_trigger_interval_s=0.031649,
+        )
+
+        self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 11_649)
+        self.assertEqual(result["recommended_inter_frame_gap_us"], 12_149)
+        self.assertFalse(result["timing_fallback_used"])
+
+    def test_min_trigger_interval_at_or_below_exposure_adds_no_constraint(self):
+        for interval_s in (0.020, 0.010):
+            with self.subTest(min_trigger_interval_s=interval_s):
+                result = calculate_camera_trigger_gap(
+                    exposure_us=20_000,
+                    readout_s=0.031649,
+                    cyclic_s=0.0,
+                    min_tb_s=0.0,
+                    min_trigger_interval_s=interval_s,
+                )
+
+                self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 0)
+                self.assertEqual(result["recommended_inter_frame_gap_us"], 500)
+
+    def test_submicrosecond_min_trigger_interval_requirement_rounds_up(self):
+        result = calculate_camera_trigger_gap(
+            exposure_us=20_000,
+            readout_s=0.031649,
+            cyclic_s=0.0,
+            min_tb_s=0.0,
+            min_trigger_interval_s=0.0200000001,
+        )
+
+        self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 1)
+        self.assertEqual(result["recommended_inter_frame_gap_us"], 501)
+
+    def test_invalid_min_trigger_interval_returns_fallback_metadata(self):
+        invalid_values = (None, 0.0, -0.1, math.nan, math.inf, -math.inf, "invalid")
+        for invalid_value in invalid_values:
+            with self.subTest(min_trigger_interval_s=invalid_value):
+                result = calculate_camera_trigger_gap(
+                    exposure_us=1_000,
+                    readout_s=0.0025,
+                    cyclic_s=0.002,
+                    min_tb_s=0.0003,
+                    min_trigger_interval_s=invalid_value,
+                )
+
+                self._assert_fallback(result, "TIMING_MINTRIGGERINTERVAL")
 
     def _assert_fallback(self, result, expected_property_name: str) -> None:
         self.assertIsNone(result["theoretical_min_inter_frame_gap_us"])
@@ -201,3 +265,58 @@ class CameraConfigSignatureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_global_reset_level_recovers_after_gated_exposure():
+    inputs = dict(exposure_us=20_000, readout_s=0.002837838, cyclic_s=0.0,
+                  min_tb_s=0.0, min_trigger_interval_s=0.002847574)
+    level = calculate_camera_trigger_gap(**inputs, trigger_active="level")
+    assert level["theoretical_min_inter_frame_gap_us"] == 2848
+    assert level["recommended_inter_frame_gap_us"] == 3348
+    assert calculate_camera_trigger_gap(**inputs, trigger_active="edge")[
+        "recommended_inter_frame_gap_us"
+    ] == 500
+
+
+def test_level_recovery_preserves_other_constraints_and_rounds_up():
+    base = dict(trigger_active="level", exposure_us=10_000, cyclic_s=0.0,
+                readout_s=0.001234001, min_tb_s=0.0, min_trigger_interval_s=0.001)
+    for overrides, minimum in (
+        ({}, 1235),
+        ({"cyclic_s": 0.0155}, 5501),
+        ({"min_tb_s": 0.0025}, 2500),
+        ({"min_trigger_interval_s": 0.0015001}, 1501),
+    ):
+        result = calculate_camera_trigger_gap(**(base | overrides))
+        assert result["theoretical_min_inter_frame_gap_us"] == minimum
+        assert result["recommended_inter_frame_gap_us"] == minimum + 500
+
+
+def test_unknown_trigger_activity_does_not_claim_a_timing_recommendation():
+    result = calculate_camera_trigger_gap(
+        trigger_active=None, exposure_us=20_000, cyclic_s=0,
+        readout_s=0.002, min_tb_s=0, min_trigger_interval_s=0.003,
+    )
+    assert result["timing_fallback_used"]
+    assert result["recommended_inter_frame_gap_us"] is None
+    assert "TRIGGERACTIVE" in result["timing_fallback_reason"]
+
+
+def test_partial_level_readback_retains_any_known_bound_above_fallback():
+    base = dict(trigger_active="level", exposure_us=10_000, readout_s=0.002,
+                cyclic_s=0.0, min_tb_s=None, min_trigger_interval_s=0.002)
+    for overrides, recommended in (
+        ({"readout_s": 0.0700001}, 70501),
+        ({"readout_s": 0.075, "cyclic_s": None}, 75500),
+        ({"min_trigger_interval_s": 0.060}, 60500),
+        ({"cyclic_s": 0.060}, 50501),
+        ({"min_tb_s": 0.07, "readout_s": None}, 70500),
+        ({"readout_s": 0.0495}, None),
+        ({"readout_s": float("nan")}, None),
+        ({"trigger_active": "edge", "readout_s": 0.070}, None),
+    ):
+        result = calculate_camera_trigger_gap(**(base | overrides))
+        assert result["timing_fallback_used"]
+        assert result["theoretical_min_inter_frame_gap_us"] is None
+        assert "unavailable" in result["timing_fallback_reason"] or "invalid" in result["timing_fallback_reason"]
+        assert result["recommended_inter_frame_gap_us"] == recommended

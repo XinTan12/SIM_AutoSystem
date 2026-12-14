@@ -4,7 +4,7 @@
     覆盖 ``summary.build_sim_settings_summary`` 五类场景：
         1. ``backend`` 段不出现在摘要里（避免暴露本机 SDK 绝对路径）；旧 640nm
            配置经迁移后，DAQ 线位等主 GUI 已显示字段也不再出现在摘要里。
-        2. 给定且相机配置签名匹配的 runtime_timing 时，完整显示三个原始 timing、
+        2. 给定且相机配置签名匹配的 runtime_timing 时，完整显示四个原始 timing、
            理论最小 gap、安全余量、最终有效 gap 与 fallback 状态。
         3. 没有 runtime_timing 时使用默认 50ms 帧间隔；总时长公式不变。
         4. 总时长会随相机曝光变化（10ms → 550.100 ms vs 20ms → 640.100 ms）。
@@ -138,8 +138,9 @@ class SimSettingsSummaryTests(unittest.TestCase):
             ),
         )
 
-        # 2) 模拟与当前正式配置完全匹配的相机回报；严格不等式下理论最小
-        #    gap=5.501 ms，固定安全余量=0.5 ms，最终有效 gap=6.001 ms。
+        # 2) 模拟与当前正式配置完全匹配的 C15440 相机回报。20 ms 曝光下
+        #    MinTI=31.649 ms，因此理论最小 gap=11.649 ms；固定安全余量
+        #    0.5 ms 后，最终有效 gap=12.149 ms。
         summary = build_sim_settings_summary(
             config,
             runtime_timing={
@@ -147,9 +148,10 @@ class SimSettingsSummaryTests(unittest.TestCase):
                 "timing_readout_time_s": 0.031649,
                 "timing_cyclic_trigger_period_s": 0.0255,
                 "timing_min_trigger_blanking_s": 0.0003,
-                "theoretical_min_inter_frame_gap_us": 5501,
+                "timing_min_trigger_interval_s": 0.031649,
+                "theoretical_min_inter_frame_gap_us": 11649,
                 "inter_frame_gap_safety_margin_us": 500,
-                "recommended_inter_frame_gap_us": 6001,
+                "recommended_inter_frame_gap_us": 12149,
                 "timing_fallback_used": False,
                 "timing_fallback_reason": "",
             },
@@ -164,17 +166,18 @@ class SimSettingsSummaryTests(unittest.TestCase):
         self.assertIn("TIMING_READOUTTIME: 31.649 ms", summary)
         self.assertIn("TIMING_CYCLICTRIGGERPERIOD: 25.500 ms", summary)
         self.assertIn("TIMING_MINTRIGGERBLANKING: 0.300 ms", summary)
-        self.assertIn("TIMING_THEORETICAL_MIN_INTER_FRAME_GAP: 5.501 ms", summary)
+        self.assertIn("TIMING_MINTRIGGERINTERVAL: 31.649 ms", summary)
+        self.assertIn("TIMING_THEORETICAL_MIN_INTER_FRAME_GAP: 11.649 ms", summary)
         self.assertIn("TIMING_INTER_FRAME_GAP_SAFETY_MARGIN: 0.500 ms", summary)
-        self.assertIn("TIMING_EFFECTIVE_INTER_FRAME_GAP: 6.001 ms", summary)
-        self.assertIn("DAQ_CAMERA_TRIGGER_LOW_TIME: 6.301 ms", summary)
+        self.assertIn("TIMING_EFFECTIVE_INTER_FRAME_GAP: 12.149 ms", summary)
+        self.assertIn("DAQ_CAMERA_TRIGGER_LOW_TIME: 12.449 ms", summary)
         self.assertIn("TIMING_FALLBACK_USED: no", summary)
         self.assertIn("TIMING_FALLBACK_REASON: -", summary)
-        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 246.809 ms", summary)
+        self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 302.141 ms", summary)
         # 4) 全部 timing 明细后才紧接 ``SIM9_ESTIMATED_TOTAL_TIME``。
         lines = summary.splitlines()
-        effective_index = lines.index("TIMING_EFFECTIVE_INTER_FRAME_GAP: 6.001 ms")
-        self.assertEqual(lines[effective_index + 4], "SIM9_ESTIMATED_TOTAL_TIME: 246.809 ms")
+        effective_index = lines.index("TIMING_EFFECTIVE_INTER_FRAME_GAP: 12.149 ms")
+        self.assertEqual(lines[effective_index + 4], "SIM9_ESTIMATED_TOTAL_TIME: 302.141 ms")
         # 5) 末尾固定是只读 Timing 区块，``inter_frame_gap_us`` 使用最终有效值。
         self.assertTrue(
             summary.endswith(
@@ -183,7 +186,7 @@ class SimSettingsSummaryTests(unittest.TestCase):
                         "Timing:",
                         "  sample_rate_hz: 1000000",
                         "  edge_pulse_us: 50",
-                        "  inter_frame_gap_us: 6001",
+                        "  inter_frame_gap_us: 12149",
                         "  slm_enable_guard_us: 50",
                     ]
                 )
@@ -208,6 +211,7 @@ class SimSettingsSummaryTests(unittest.TestCase):
         self.assertIn("TIMING_READOUTTIME: -", summary)
         self.assertIn("TIMING_CYCLICTRIGGERPERIOD: -", summary)
         self.assertIn("TIMING_MINTRIGGERBLANKING: -", summary)
+        self.assertIn("TIMING_MINTRIGGERINTERVAL: -", summary)
         self.assertIn("TIMING_THEORETICAL_MIN_INTER_FRAME_GAP: -", summary)
         self.assertIn("TIMING_INTER_FRAME_GAP_SAFETY_MARGIN: -", summary)
         self.assertIn("TIMING_EFFECTIVE_INTER_FRAME_GAP: 50.000 ms", summary)
@@ -218,6 +222,14 @@ class SimSettingsSummaryTests(unittest.TestCase):
         self.assertIn("SIM9_ESTIMATED_TOTAL_TIME: 554.700 ms", summary)
         # 3) 默认间隔显示为 50000 µs；用户在 timing 字段填的 15000 不生效。
         self.assertIn("  inter_frame_gap_us: 50000", summary)
+
+    def test_summary_rejects_nonpositive_daq_rate_instead_of_inventing_a_1_hz_timing(self):
+        from sim_control.models import AppConfig, TimingConfig
+        from sim_control.summary import build_sim_settings_summary
+
+        for rate in (0, -2_147_483_648):
+            with self.subTest(rate=rate), self.assertRaisesRegex(ValueError, "sample_rate_hz"):
+                build_sim_settings_summary(AppConfig(timing=TimingConfig(sample_rate_hz=rate)))
 
     def test_build_sim_settings_summary_estimate_changes_with_exposure(self):
         """曝光从 10 ms 增到 20 ms 时，总时长应严格按 9 帧差异增加。"""
@@ -304,6 +316,7 @@ class SimSettingsSummaryTests(unittest.TestCase):
                 "timing_readout_time_s": 0.002534,
                 "timing_cyclic_trigger_period_s": 0.0035,
                 "timing_min_trigger_blanking_s": 0.002583,
+                "timing_min_trigger_interval_s": 0.004,
                 "theoretical_min_inter_frame_gap_us": 2583,
                 "inter_frame_gap_safety_margin_us": 1000,
                 "recommended_inter_frame_gap_us": 3583,
@@ -316,6 +329,7 @@ class SimSettingsSummaryTests(unittest.TestCase):
             "TIMING_READOUTTIME",
             "TIMING_CYCLICTRIGGERPERIOD",
             "TIMING_MINTRIGGERBLANKING",
+            "TIMING_MINTRIGGERINTERVAL",
             "TIMING_THEORETICAL_MIN_INTER_FRAME_GAP",
             "TIMING_INTER_FRAME_GAP_SAFETY_MARGIN",
         ):

@@ -467,6 +467,12 @@ class SettingsMixin:
         try:
             if candidate.sim_config is not None:
                 merged = merge_sim_candidate(self.sim_app_config, candidate.sim_config)
+                expected_red = getattr(self, "_expected_red_laser_nm", None)
+                if expected_red is not None and merged.red_laser_nm != expected_red:
+                    return (
+                        f"本机第四路红光固定为 {expected_red} nm，而这份配置是 {merged.red_laser_nm} nm。"
+                        "请选择与本机光路和 DAQ 接线一致的配置。"
+                    )
                 SimMainWindow._compute_sim_control_values(
                     self, merged.camera, merged.red_laser_nm, merged.selected_laser_nm,
                 )
@@ -524,7 +530,7 @@ class SettingsMixin:
     def _load_apply_sim_config(self, sim_config) -> None:
         """SIM 部分：合并进当前配置（不动 backend、LED、SDK 路径和 ``system``），回填控件。"""
         self.sim_app_config = merge_sim_candidate(self.sim_app_config, sim_config)
-        # 先按新机器红光重建"按红光"的 UI 选项（采集/recon 波长项 + 红光下拉），
+        # 先按本机红光重建采集/recon 波长项并刷新 DAQ 红光标签，
         # **必须先于下方 sync_sim_camera_controls_from_config 的 findData 回显**：否则 647 机器
         # 配置选 647 时下拉项还只有 638，findData(647) 失败回落 488（B-1 关键顺序）。
         self._apply_sim_red_laser_options(int(getattr(self.sim_app_config, "red_laser_nm", 638)))

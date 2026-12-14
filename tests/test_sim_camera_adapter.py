@@ -190,6 +190,7 @@ def _fake_dcamapi4():
                     "TIMING_READOUTTIME": 501,
                     "TIMING_CYCLICTRIGGERPERIOD": 502,
                     "TIMING_MINTRIGGERBLANKING": 503,
+                    "TIMING_MINTRIGGERINTERVAL": 506,
                 },
             ),
             "DCAMPROP": type(
@@ -703,10 +704,11 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                 self.set_calls = []
                 self.get_calls = []
                 self.values = {
-                    501: 0.031649,
+                    501: 0.028,
                     502: 0.0155,
                     503: 0.0,
                     504: 16,
+                    506: 0.031649,
                 }
 
             def prop_setgetvalue(self, prop_id, value):
@@ -767,6 +769,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                         "TIMING_READOUTTIME": 501,
                         "TIMING_CYCLICTRIGGERPERIOD": 502,
                         "TIMING_MINTRIGGERBLANKING": 503,
+                        "TIMING_MINTRIGGERINTERVAL": 506,
                     },
                 ),
                 "DCAMPROP": type(
@@ -812,15 +815,20 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
         )
 
         self.assertEqual(result["applied_readout_speed_text"], "Fast scan")
+        self.assertEqual(result["dcam_raw_timing_source"], "dcam_property_readback")
+        self.assertEqual(result["dcam_camera_index"], 0)
+        self.assertEqual(result["dcam_verified_trigger_mode"], "external_level")
         self.assertEqual(result["applied_bit_depth"], 12)
         self.assertEqual(result["supported_bit_depths"], [8, 12, 16])
-        self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 5501)
+        self.assertEqual(result["timing_trigger_active"], "level")
+        self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 31649)
         self.assertEqual(result["inter_frame_gap_safety_margin_us"], 500)
-        self.assertEqual(result["recommended_inter_frame_gap_us"], 6001)
+        self.assertEqual(result["recommended_inter_frame_gap_us"], 32149)
         self.assertFalse(result["timing_fallback_used"])
-        self.assertEqual(result["timing_readout_time_s"], 0.031649)
+        self.assertEqual(result["timing_readout_time_s"], 0.028)
         self.assertEqual(result["timing_cyclic_trigger_period_s"], 0.0155)
         self.assertEqual(result["timing_min_trigger_blanking_s"], 0.0)
+        self.assertEqual(result["timing_min_trigger_interval_s"], 0.031649)
         self.assertIn((504, 12), adapter._dcam_camera.set_calls)
         self.assertIn((505, 2), adapter._dcam_camera.set_calls)
 
@@ -836,19 +844,22 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                 bit_depth=16,
             )
         )
-        for timing_prop_id in (501, 502, 503):
+        for timing_prop_id in (501, 502, 503, 506):
             self.assertEqual(adapter._dcam_camera.get_calls.count(timing_prop_id), 2)
 
-    def test_apply_config_omits_recommended_gap_when_readout_time_is_unavailable(self):
+    def test_apply_config_omits_recommended_gap_when_required_timing_is_unavailable(self):
         from sim_control.adapters import FusionBtCameraAdapter
         from sim_control.models import CameraConfig
 
         class FakeCamera:
-            def __init__(self):
+            def __init__(self, missing_prop_id):
+                self.missing_prop_id = missing_prop_id
                 self.values = {
+                    501: 0.0056,
                     502: 0.0120,
                     503: 0.0003,
                     504: 16,
+                    506: 0.0120,
                 }
 
             def prop_setgetvalue(self, prop_id, value):
@@ -863,8 +874,8 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                 return self.values[prop_id]
 
             def prop_getvalue(self, prop_id):
-                if prop_id == 501:
-                    raise RuntimeError("TIMING_READOUTTIME unavailable")
+                if prop_id == self.missing_prop_id:
+                    raise RuntimeError(f"timing property {prop_id} unavailable")
                 return self.values[prop_id]
 
             def prop_queryvalue(self, prop_id, value):
@@ -905,6 +916,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                         "TIMING_READOUTTIME": 501,
                         "TIMING_CYCLICTRIGGERPERIOD": 502,
                         "TIMING_MINTRIGGERBLANKING": 503,
+                        "TIMING_MINTRIGGERINTERVAL": 506,
                     },
                 ),
                 "DCAMPROP": type(
@@ -925,19 +937,39 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
             },
         )()
 
+        for missing_prop_id, result_field, property_name in (
+            (501, "timing_readout_time_s", "TIMING_READOUTTIME"),
+            (506, "timing_min_trigger_interval_s", "TIMING_MINTRIGGERINTERVAL"),
+        ):
+            with self.subTest(property_name=property_name):
+                adapter = FusionBtCameraAdapter()
+                adapter._initialized = True
+                adapter._dcamapi4 = dcamapi4
+                adapter._dcam_camera = FakeCamera(missing_prop_id)
+                adapter._connection_info = {"model": "ORCA-Fusion BT", "camera_id": "C15440-20UP"}
+                adapter._ensure_camera_open = mock.Mock(return_value=dict(adapter._connection_info))
+
+                result = adapter.apply_config(CameraConfig(bit_depth=16))
+
+                self.assertIsNone(result[result_field])
+                self.assertNotIn("recommended_inter_frame_gap_us", result)
+                self.assertTrue(result["timing_fallback_used"])
+                self.assertIn(property_name, result["timing_fallback_reason"])
+
+        delattr(dcamapi4.DCAM_IDPROP, "TIMING_MINTRIGGERINTERVAL")
         adapter = FusionBtCameraAdapter()
         adapter._initialized = True
         adapter._dcamapi4 = dcamapi4
-        adapter._dcam_camera = FakeCamera()
+        adapter._dcam_camera = FakeCamera(missing_prop_id=None)
         adapter._connection_info = {"model": "ORCA-Fusion BT", "camera_id": "C15440-20UP"}
         adapter._ensure_camera_open = mock.Mock(return_value=dict(adapter._connection_info))
 
         result = adapter.apply_config(CameraConfig(bit_depth=16))
 
-        self.assertIsNone(result["timing_readout_time_s"])
+        self.assertIsNone(result["timing_min_trigger_interval_s"])
         self.assertNotIn("recommended_inter_frame_gap_us", result)
         self.assertTrue(result["timing_fallback_used"])
-        self.assertIn("TIMING_READOUTTIME", result["timing_fallback_reason"])
+        self.assertIn("TIMING_MINTRIGGERINTERVAL", result["timing_fallback_reason"])
 
     def test_flash_camera_uses_standard_scan_and_falls_back_to_16_bit_combo(self):
         from sim_control.adapters import FusionBtCameraAdapter
@@ -950,6 +982,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                     502: 0.0120,
                     503: 0.0003,
                     504: 16,
+                    506: 0.0120,
                 }
                 self.set_calls = []
 
@@ -1008,6 +1041,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                         "TIMING_READOUTTIME": 501,
                         "TIMING_CYCLICTRIGGERPERIOD": 502,
                         "TIMING_MINTRIGGERBLANKING": 503,
+                        "TIMING_MINTRIGGERINTERVAL": 506,
                     },
                 ),
                 "DCAMPROP": type(
@@ -1044,8 +1078,8 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
         self.assertEqual(result["applied_readout_speed_text"], "Standard scan")
         self.assertEqual(result["supported_bit_depths"], [12, 16])
         self.assertEqual(result["applied_bit_depth"], 16)
-        self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 2001)
-        self.assertEqual(result["recommended_inter_frame_gap_us"], 2501)
+        self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 12000)
+        self.assertEqual(result["recommended_inter_frame_gap_us"], 12500)
 
     def test_flash_camera_clips_fusion_roi_to_dcam_subarray_limits(self):
         from sim_control.adapters import FusionBtCameraAdapter
@@ -1066,6 +1100,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                     503: 0.0003,
                     504: 16,
                     505: 2,
+                    506: 0.0120,
                 }
 
             def prop_setgetvalue(self, prop_id, value):
@@ -1141,6 +1176,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                     503: 0.0003,
                     504: 16,
                     505: 2,
+                    506: 0.0120,
                 }
 
             def prop_setgetvalue(self, prop_id, value):
@@ -1207,6 +1243,7 @@ class FusionBtCameraAdapterTests(unittest.TestCase):
                     503: 0.0,
                     504: 16,
                     505: 2,
+                    506: 0.0155,
                 }
 
             def prop_setgetvalue(self, prop_id, value):
@@ -1278,9 +1315,11 @@ class SimAcquisitionControllerTests(unittest.TestCase):
         self.assertEqual(result["timing_readout_time_s"], 0.0025)
         self.assertEqual(result["timing_cyclic_trigger_period_s"], 0.0035)
         self.assertEqual(result["timing_min_trigger_blanking_s"], 0.00025)
-        self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 501)
+        self.assertEqual(result["timing_min_trigger_interval_s"], 0.0035)
+        self.assertEqual(result["timing_trigger_active"], "level")
+        self.assertEqual(result["theoretical_min_inter_frame_gap_us"], 3500)
         self.assertEqual(result["inter_frame_gap_safety_margin_us"], 500)
-        self.assertEqual(result["recommended_inter_frame_gap_us"], 1001)
+        self.assertEqual(result["recommended_inter_frame_gap_us"], 4000)
         self.assertFalse(result["timing_fallback_used"])
 
     def test_647_machine_controller_validates_and_worker_selects_exact_647_zscan_ro(self):

@@ -141,9 +141,6 @@ class _RedLaserHost(QtWidgets.QWidget):
     def _sim_runtime_busy(self):
         return self._window_class._sim_runtime_busy(self)
 
-    def _on_main_red_laser_changed(self, *args):
-        self._window_class._on_main_red_laser_changed(self, *args)
-
     def _build_sim_immediate_and_acquire_controls(self):
         self._window_class._build_sim_immediate_and_acquire_controls(self)
 
@@ -181,7 +178,7 @@ class RedLaserSwitchGuiTests(unittest.TestCase):
             host._build_sim_immediate_and_acquire_controls()
             # 启动默认 638 机器：采集/recon/red 下拉就位。
             self.assertEqual(self._wavelength_items(host.ui.cmb_sCMOS_laser), [405, 488, 561, 638])
-            self.assertEqual(self._wavelength_items(host.ui.cmb_main_red_laser), [638, 647])
+            self.assertFalse(hasattr(host.ui, "cmb_main_red_laser"))
             # 选中第四档（红光槽位）后切到 647：保持槽位 index，红光档 itemData 变 647。
             host.ui.cmb_sCMOS_laser.setCurrentIndex(3)
             host._apply_sim_red_laser_options(647)
@@ -189,7 +186,7 @@ class RedLaserSwitchGuiTests(unittest.TestCase):
             self.assertEqual(host.ui.cmb_sCMOS_laser.currentIndex(), 3)
             self.assertEqual(host.ui.cmb_sCMOS_laser.currentData(), 647)
             self.assertEqual(self._wavelength_items(host.ui.cmb_main_recon_wavelength), [405, 488, 561, 647])
-            self.assertEqual(host.ui.lbl_main_daq_laser_red.text(), "Laser red")
+            self.assertEqual(host.ui.lbl_main_daq_laser_red.text(), "Laser 647")
         finally:
             host.close()
 
@@ -212,45 +209,17 @@ class RedLaserSwitchGuiTests(unittest.TestCase):
         finally:
             host.close()
 
-    def test_red_switch_rejected_when_busy_and_restores_control(self):
-        host = _RedLaserHost(self.window_class, red_laser_nm=638)
-        # 屏蔽模态弹窗。
-        original_info = QtWidgets.QMessageBox.information
-        QtWidgets.QMessageBox.information = staticmethod(lambda *a, **k: None)
-        try:
-            host._build_sim_immediate_and_acquire_controls()
-            host.sim_acquisition_in_progress = True  # worker 忙碌
-            # 用户把红光下拉切到 647（blockSignals 模拟程序态，手动调 handler）。
-            idx647 = host.ui.cmb_main_red_laser.findData(647)
-            host.ui.cmb_main_red_laser.blockSignals(True)
-            host.ui.cmb_main_red_laser.setCurrentIndex(idx647)
-            host.ui.cmb_main_red_laser.blockSignals(False)
-            host._on_main_red_laser_changed()
-            # 忙碌拒绝：red_laser_nm 不变、控件恢复到 638、未委托 camera setting changed。
-            self.assertEqual(host.sim_app_config.red_laser_nm, 638)
-            self.assertEqual(host.ui.cmb_main_red_laser.currentData(), 638)
-            self.assertEqual(host.camera_setting_changed_calls, 0)
-        finally:
-            QtWidgets.QMessageBox.information = original_info
-            host.close()
-
-    def test_red_switch_not_busy_writes_red_only_and_delegates(self):
-        host = _RedLaserHost(self.window_class, red_laser_nm=638, selected_laser_nm=488)
-        try:
-            host._build_sim_immediate_and_acquire_controls()
-            idx647 = host.ui.cmb_main_red_laser.findData(647)
-            host.ui.cmb_main_red_laser.blockSignals(True)
-            host.ui.cmb_main_red_laser.setCurrentIndex(idx647)
-            host.ui.cmb_main_red_laser.blockSignals(False)
-            host._on_main_red_laser_changed()
-            # 写机器红光身份 + 重建采集波长选项；委托 on_sim_camera_setting_changed 做安全序列；
-            # **不提前写 selected_laser_nm**（仍是 488，由被委托的 handler 经 sync 决定）。
-            self.assertEqual(host.sim_app_config.red_laser_nm, 647)
-            self.assertEqual(self._wavelength_items(host.ui.cmb_sCMOS_laser), [405, 488, 561, 647])
-            self.assertEqual(host.sim_app_config.selected_laser_nm, 488)
-            self.assertEqual(host.camera_setting_changed_calls, 1)
-        finally:
-            host.close()
+    def test_startup_label_uses_the_machine_wavelength(self):
+        for red_nm in (638, 647):
+            with self.subTest(red_nm=red_nm):
+                host = _RedLaserHost(self.window_class, red_laser_nm=red_nm)
+                try:
+                    host._build_sim_immediate_and_acquire_controls()
+                    self.assertFalse(hasattr(host.ui, "cmb_main_red_laser"))
+                    self.assertEqual(host.ui.lbl_main_daq_laser_red.text(), f"Laser {red_nm}")
+                    self.assertEqual(host.ui.cmb_sCMOS_laser.itemData(3), red_nm)
+                finally:
+                    host.close()
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ class FlmEntryTests(unittest.TestCase):
         window_class.assert_called_once_with(
             config=config, config_lock=lock,
             foreign_config_paths={"microfluidics": str(MICROFLUIDICS.config_path)},
+            expected_red_laser_nm=647,
         )
         self.assertIs(window, window_class.return_value)
 

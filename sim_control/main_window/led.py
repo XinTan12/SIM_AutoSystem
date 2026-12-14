@@ -1,6 +1,6 @@
 """SIM 主界面：LED 电源：连接、输出开关和错误提示的界面接线。
 
-由 ``sim_control.main_window.window.SimMainWindow`` 组合；两套系统（微流控、FLM）共用。
+由 ``sim_control.main_window.window.SimMainWindow`` 组合；仅在 SIM-微流控中启用。
 """
 
 from __future__ import annotations
@@ -19,6 +19,18 @@ class LedMixin:
 
     def setup_led_power_control(self):
         """只接线静态按钮；串口创建、查询和关闭由独立 worker 完成。"""
+        if self.sim_app_config.system == "flm":
+            group = getattr(self.ui, "grp_sim_led_actions", None)
+            if group is not None:
+                self.ui.layout_sim_acquisition_and_led.removeWidget(group)
+                group.hide()
+                group.setParent(None)
+                group.deleteLater()
+                del self.ui.grp_sim_led_actions
+                del self.ui.layout_sim_led_actions
+                del self.ui.btn_led_connect
+                del self.ui.btn_led_power
+            return
         if getattr(self, "led_power_controller", None) is not None:
             return
         self._led_close_pending = False

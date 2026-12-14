@@ -381,6 +381,11 @@ def test_inferred_config_refusal_says_how_to_mark_a_copy_and_the_marked_copy_mig
     marked = write_json(tmp_path / "red647_marked.json", {"system": "microfluidics", **raw})
     outcome = run(repo, marked, last)
     assert outcome.code == 0, outcome.err
+    preview = run(repo, marked, last, "--prefer", "config")
+    assert preview.code == 0 and "638 nm" in preview.out
+    refused = run(repo, marked, last, "--prefer", "config", "--write", answers=("y",))
+    assert refused.code == 2 and "638 nm" in refused.err and "647 nm" in refused.err
+    assert not target_of(repo).exists()
 
 
 def test_inferred_last_copy_refusal_says_how_to_mark_the_sim_section(repo, backups) -> None:

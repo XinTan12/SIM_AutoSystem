@@ -481,7 +481,7 @@ def _print_imports(
     if result.red_laser_nm != info.red_laser_nm:
         console.say(
             f"  注意：结果的第四路红光是 {result.red_laser_nm} nm，与 {info.display_name} 登记的 "
-            f"{info.red_laser_nm} nm 不一致；启动时会再要求确认。"
+            f"{info.red_laser_nm} nm 不一致，不能写入。请使用与本机光路和 DAQ 接线一致的备份。"
         )
 
 
@@ -613,6 +613,11 @@ def _migrate(
     console.say("")
     console.say("导入的其他内容：")
     _print_imports(info, config, last, result, console)
+    if args.write and result.red_laser_nm != info.red_laser_nm:
+        raise _Refused(
+            f"迁移结果的红光为 {result.red_laser_nm} nm，"
+            f"与 {info.display_name} 固定的 {info.red_laser_nm} nm 不一致，未写入。"
+        )
 
     try:
         parse_v25_payload(copy.deepcopy(payload), system=info.key, check_system_settings=check)

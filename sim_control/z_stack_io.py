@@ -27,6 +27,8 @@ from typing import Any, Callable, Iterator, Literal
 import numpy as np
 import tifffile
 
+from .tiff_timing import SIM9_TIMING_KEY, dcam_raw_timing_info, imagej_info_tags, tiff_datetime
+
 
 SeriesKind = Literal["zstack", "focus", "widefield"]
 SeriesOutcome = Literal["complete", "cancelled", "failed"]
@@ -135,6 +137,8 @@ class _WriterJobState:
     expected_uncompressed_bytes: int
     chunks: list[Path] = field(default_factory=list)
     focus_rows: list[dict[str, Any]] = field(default_factory=list)
+    sim9_layer_times: dict[int, str] = field(default_factory=dict)
+    sim9_layer_raw_timing_lines: dict[int, list[str]] = field(default_factory=dict)
     failure_message: str = ""
     staging_by_parent: dict[str, Path] = field(default_factory=dict)
 
@@ -946,6 +950,12 @@ class ZStackAsyncWriter:
         plane_index = int(payload["plane_index"])
         chunk = state.spool_path / f"plane-{plane_index:06d}.tif"
         assembling = state.spool_path / f"plane-{plane_index:06d}.assembling.tif"
+        diagnostics = payload.get("diagnostics")
+        sim9_timing = (
+            diagnostics.get(SIM9_TIMING_KEY)
+            if state.spec.kind == "zstack" and isinstance(diagnostics, dict) else None
+        )
+        layer_datetime = tiff_datetime(sim9_timing)
         with tifffile.TiffWriter(assembling) as writer:
             for frame_index, frame in enumerate(payload["frames"]):
                 metadata = {
@@ -964,14 +974,25 @@ class ZStackAsyncWriter:
                 }
                 if state.spec.kind == "widefield":
                     metadata["capture_mode"] = "widefield"
+                if isinstance(sim9_timing, dict):
+                    metadata[SIM9_TIMING_KEY] = sim9_timing
+                    metadata["z_diagnostics"] = {
+                        key: value for key, value in diagnostics.items() if key != SIM9_TIMING_KEY
+                    }
                 writer.write(
                     frame,
+                    datetime=layer_datetime,
                     description=json.dumps(metadata, ensure_ascii=False, separators=(",", ":")),
                     metadata=None,
                     compression=None,
                     photometric="minisblack",
                 )
         os.replace(assembling, chunk)
+        if layer_datetime is not None:
+            state.sim9_layer_times[plane_index] = sim9_timing["acquisition_started_utc"]
+            state.sim9_layer_raw_timing_lines[plane_index] = dcam_raw_timing_info(
+                sim9_timing.get("dcam_timing_raw"),
+            ).splitlines()
         return chunk
 
     def _write_focus_chunk(
@@ -1109,17 +1130,28 @@ class ZStackAsyncWriter:
     ) -> None:
         assembling = self._stage_path(state, target, "zstack-merged.tif")
         self._ensure_targets_absent(assembling)
-        with tifffile.TiffWriter(assembling, bigtiff=bigtiff) as output:
+        info_tags = None
+        if state.sim9_layer_times:
+            lines = ["SIM9 Z-stack acquisition times by layer (host UTC before each DAQ waveform).",
+                     "Per-layer frame timing is in each TIFF page's sim9_timing metadata."]
+            for index in range(len(state.chunks)):
+                lines.append(f"Layer {index + 1}: {state.sim9_layer_times.get(index, 'unavailable')}")
+                lines.extend(f"  {line}" for line in state.sim9_layer_raw_timing_lines.get(index, ()))
+            info_tags = imagej_info_tags("\n".join(lines))
+        with tifffile.TiffWriter(assembling, bigtiff=bigtiff, byteorder="<" if info_tags else None) as output:
             for chunk_path in state.chunks:
                 with tifffile.TiffFile(chunk_path) as chunk:
                     for page in chunk.pages:
                         output.write(
                             page.asarray(),
+                            datetime=page.tags["DateTime"].value if "DateTime" in page.tags else None,
                             description=page.description,
                             metadata=None,
                             compression=None,
                             photometric="minisblack",
+                            extratags=info_tags,
                         )
+                        info_tags = None  # ImageJ reads the whole stack's Info from the first IFD.
         self._publish_staged_file(assembling, target)
 
     def _merge_focus(

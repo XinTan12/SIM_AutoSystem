@@ -475,7 +475,7 @@ class AcquisitionMixin:
         return SimMainWindow._widefield_owns_hardware(self) or SimMainWindow._single_capture_camera_unavailable(self)
 
     def _set_manual_capture_inputs_enabled(self, enabled):
-        for name in ("cmb_sCMOS_laser", "cmb_main_red_laser", "btn_main_daq_test", "btn_sim9_acquire"):
+        for name in ("cmb_sCMOS_laser", "btn_main_daq_test", "btn_sim9_acquire"):
             widget = getattr(self.ui, name, None)
             if widget is not None:
                 widget.setEnabled(enabled)
@@ -672,7 +672,9 @@ class AcquisitionMixin:
         aotf = SimMainWindow._aotf_config(self)
         return None if aotf is None else aotf.record_percent.get(self.sim_app_config.selected_laser_nm, 0)
 
-    def trigger_sim_formal_acquisition(self, trigger_source="manual", raw_only=False, *, _record_percent=None):
+    def trigger_sim_formal_acquisition(
+        self, trigger_source="manual", raw_only=False, *, _record_percent=None, _illumination_confirmed=False,
+    ):
         # 关窗开始后不再开始新任务（手动和单片机触发都一样）；放在最前面，先于任何硬件和界面状态的改动。
         if getattr(self, "_sim_stage_position_closing", False):
             return False
@@ -729,32 +731,43 @@ class AcquisitionMixin:
         if _record_percent is None:
             _record_percent = SimMainWindow._snapshot_record_percent(self)
         record_nm = self.sim_app_config.selected_laser_nm if _record_percent is not None else None
+        confirmed_owner = getattr(self, "sim_acquisition_controller", None)
 
-        def resume_request():
+        def resume_request(*, illumination_confirmed=False):
+            if _illumination_confirmed and confirmed_owner is not getattr(self, "sim_acquisition_controller", None):
+                return False
             # Never apply a percentage captured for one laser to a different
             # laser if rebuilding the backend temporarily parked this trigger.
-            if record_nm is None or record_nm == self.sim_app_config.selected_laser_nm:
+            if ((record_nm is None or record_nm == self.sim_app_config.selected_laser_nm)
+                    and save_location == SimMainWindow._sim_save_location_token(self)):
                 return SimMainWindow.trigger_sim_formal_acquisition(
                     self, trigger_source=trigger_source, raw_only=raw_only, _record_percent=_record_percent,
+                    _illumination_confirmed=illumination_confirmed,
                 )
 
-        # 正式采集前必须先关找样品激光：SIM9 波形自己驱动激光线，且 set_line 整 port 写
-        # 绝不能与波形并存。此处只关光不清空 immediate RO 列表，采集后仍可继续找样品。
+        def warn_not_dark(error=""):
+            detail = str(error or getattr(self, "_sim_slm_stop_error", ""))
+            message = "找样品照明尚未确认关闭，SIM9 未启动。请检查 DAQ，并在 SLM 页点击「重试关光」。"
+            if detail:
+                message += f"\n{detail}"
+            qw.QMessageBox.warning(self, "SIM SLM", message)
+
+        # Formal TTL must not share the port with the static Live task. A pending
+        # stop isn't a failure: submit only after its specific successful ACK.
+        if SimMainWindow._slm_stop_failed(self):
+            warn_not_dark()
+            return False
         stop_immediate = getattr(self, "stop_immediate_live_mode", None)
-        if callable(stop_immediate):
+        if not _illumination_confirmed and callable(stop_immediate):
             stop_immediate(reset_dropdown=False)
-        if SimMainWindow._defer_aotf_record(self, resume_request):
-            return True
-        # 硬互锁：若找样品激光未能关闭（DAQ 拉低失败、状态仍 active/pending），绝不能启动
-        # SIM9 波形（set_line 整 port 与波形并存会破坏 TTL/时序）。中止采集并提示检查 DAQ。
+            if SimMainWindow._defer_until_illumination_off(
+                self, lambda: resume_request(illumination_confirmed=True), warn_not_dark,
+            ):
+                return True
         active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
-        if callable(active_or_pending) and active_or_pending():
-            qw.QMessageBox.warning(
-                self,
-                "SIM SLM",
-                "找样品激光未能关闭（DAQ 拉低失败），已中止 SIM9 采集以避免与采集波形冲突。请检查 DAQ 连接后重试。",
-            )
-            return
+        if SimMainWindow._slm_stop_failed(self) or (callable(active_or_pending) and active_or_pending()):
+            warn_not_dark()
+            return False
         select_none = getattr(self, "_select_immediate_ro_none_without_clearing", None)
         if callable(select_none):
             select_none()
@@ -1359,7 +1372,11 @@ class AcquisitionMixin:
         display_message = message_lines[0] if message_lines else "SIM acquisition failed."
         appended_warning_lines = set()
         for line in message_lines[1:]:
-            if "SLM may still be on z-scan RO" in line or "formal SIM running order could not be restored" in line:
+            if (
+                line.startswith("SIM9: ")
+                or "SLM may still be on z-scan RO" in line
+                or "formal SIM running order could not be restored" in line
+            ):
                 if line in appended_warning_lines:
                     continue
                 appended_warning_lines.add(line)

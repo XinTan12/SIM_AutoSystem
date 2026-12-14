@@ -8,7 +8,7 @@
 
 ## RepzPro 生成参数
 
-使用现有 RepzPro v1.22。全部十四档配置见 `config/repzpro_f180.ini`，原两批配置仍可用于分批生成。软件的 `Diameter(mm)` 输入为半径的两倍。INI 保存半径列表、波长和模式，焦距、角度和分辨率需要在软件主面板明确设置。
+使用现有 RepzPro v1.22。全部十四档配置见 `patterns/repzpro_presets/repzpro_f180.ini`，原两批配置仍可用于分批生成。软件的 `Diameter(mm)` 输入为半径的两倍。INI 保存半径列表、波长和模式，焦距、角度和分辨率需要在软件主面板明确设置。
 
 | 半径 mm | RepzPro 直径 mm | 怀柔一楼 100× 照明 NA | 怀柔一楼 60× 照明 NA |
 |---|---|---|---|

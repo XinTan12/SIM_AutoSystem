@@ -122,6 +122,17 @@ class LoadRejectionTests(LoadTestBase):
                     world.wait_idle()
                     self.assert_nothing_changed(world, *before)
 
+    def test_opposite_red_wavelength_is_rejected_before_config_or_daq_changes(self):
+        path = write_config_file(self.root / "wrong_red.json", candidate_config(red_laser_nm=647))
+        with load_world(self.root) as world:
+            world.window._expected_red_laser_nm = 638
+            before = (world.config_dump(), world.ui_snapshot(), world.window._config_writer.latest_version)
+            world.load(path)
+            world.wait_idle()
+            self.assert_nothing_changed(world, *before)
+            self.assertIn("638 nm", world.texts()[0])
+            self.assertIn("647 nm", world.texts()[0])
+
     def test_unidentified_legacy_params_are_rejected_by_a_system_without_own_parameters(self):
         # 没有 sim_control 段的老参数文件：身份未知。基类窗口（FLM 同款）没有系统参数键，不接受。
         path = write_payload(self.root / "legacy.json", {"sim_save_folder": "x", "spb_sCMOS_exposureTime": 30})

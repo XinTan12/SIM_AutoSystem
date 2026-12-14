@@ -410,6 +410,23 @@ class NIDaqAdapterSetLineTests(unittest.TestCase):
         self.assertEqual(added_channels, [("Dev2/port0", "all_lines")] * 2)
         self.assertEqual(writes, [(1, True), (0, True)])
 
+    def test_ni_inventory_lists_only_present_supported_output_lines(self):
+        from types import SimpleNamespace
+        from sim_control import adapters
+
+        device = SimpleNamespace(
+            name="Dev2", do_lines=[SimpleNamespace(name=name) for name in (
+                "Dev2/port0/line15", "Dev2/port1/line0", "Dev2/port0/line3",
+                "Dev2/port0/line16", "incompatible terminal", "Dev2/port0/line0",
+            )],
+        )
+        system = SimpleNamespace(local=lambda: SimpleNamespace(devices=[device]))
+        with mock.patch.object(adapters, "nidaqmx", SimpleNamespace(system=SimpleNamespace(System=system))):
+            adapter = adapters.NIDaqAdapter()
+            self.assertEqual(adapter.list_port0_lines(device_name="Dev2"),
+                             ["Dev2/port0/line0", "Dev2/port0/line3", "Dev2/port0/line15"])
+            self.assertEqual(adapter.list_port0_lines(device_name="Dev1"), [])
+
     def test_set_line_rejects_invalid_line_index(self):
         """line_index 超出 [0, 31] 时应抛 HardwareError，不触碰 NI 任务。"""
         from sim_control import adapters

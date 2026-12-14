@@ -35,6 +35,77 @@ def _frame(value: int, shape: tuple[int, int] = (4, 5)) -> np.ndarray:
 
 
 class TestZStackAsyncWriter(unittest.TestCase):
+    def test_zstack_merge_preserves_layer_acquisition_time_and_frames(self) -> None:
+        import json
+
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "timed-zstack.tif"
+            writer = ZStackAsyncWriter()
+            writer.begin_job(
+                SeriesWriteJob("timed", "zstack", output, 3, (4, 5), 488, 30_000, "formal")
+            )
+            timings = [
+                {
+                    "acquisition_started_utc": f"2026-12-14T09:42:0{index}+00:00",
+                    "frame_camera_timestamps_s": [index + frame / 10 for frame in range(9)],
+                    "frame_camera_adjacent_intervals_s": [0.1] * 8,
+                    "dcam_timing_raw": {
+                        "source": "formal_camera_apply_pre_arm",
+                        "unit": "s",
+                        "values_s": {
+                            "TIMING_READOUTTIME": (0.0123456789012345, 0.021)[index],
+                            "TIMING_CYCLICTRIGGERPERIOD": (0.03, 0.04)[index],
+                            "TIMING_MINTRIGGERBLANKING": (0.0, None)[index],
+                            "TIMING_MINTRIGGERINTERVAL": (None, 0.025)[index],
+                        },
+                    },
+                }
+                for index in range(2)
+            ]
+            timings.append({"acquisition_started_utc": "2026-12-14T09:42:02+00:00"})
+            for index, timing in enumerate(timings):
+                writer.submit_z_layer(
+                    index, _stack(index + 1), float(index), float(index), f"b{index}",
+                    timestamp="2026-12-14T10:00:00+00:00",
+                    diagnostics={"sim9_timing": timing, "custom_marker": "preserved"},
+                )
+            self.assertEqual(writer.finalize("complete").outcome, "complete")
+            writer.shutdown()
+            with tifffile.TiffFile(output) as saved:
+                self.assertEqual(len(saved.pages), 27)
+                from tifffile.tifffile import imagej_metadata
+                first = saved.pages[0]
+                data_tag = first.tags[50839].value
+                # tifffile decodes private ImageJ tags eagerly in current versions.
+                info = (data_tag if isinstance(data_tag, dict) else imagej_metadata(
+                    data_tag, first.tags[50838].value, saved.byteorder,
+                ))["Info"]
+                self.assertIn("Layer 1: 2026-12-14T09:42:00+00:00", info)
+                self.assertIn("Layer 2: 2026-12-14T09:42:01+00:00", info)
+                layer1, after_first = info.split("Layer 2:", 1)
+                layer2, layer3 = after_first.split("Layer 3:", 1)
+                self.assertIn("2026-12-14T09:42:02+00:00", layer3)
+                self.assertIn("TIMING_READOUTTIME: unavailable", layer3)
+                self.assertRegex(layer1, r"TIMING_READOUTTIME[^\n]+0\.0123456789012345")
+                self.assertRegex(layer1, r"TIMING_CYCLICTRIGGERPERIOD[^\n]+0\.03")
+                self.assertRegex(layer1, r"TIMING_MINTRIGGERBLANKING[^\n]+\b0(?:\.0)?\s+s")
+                self.assertRegex(layer1, r"TIMING_MINTRIGGERINTERVAL[^\n]+unavailable")
+                self.assertRegex(layer2, r"TIMING_READOUTTIME[^\n]+0\.021")
+                self.assertRegex(layer2, r"TIMING_CYCLICTRIGGERPERIOD[^\n]+0\.04")
+                self.assertRegex(layer2, r"TIMING_MINTRIGGERBLANKING[^\n]+unavailable")
+                self.assertRegex(layer2, r"TIMING_MINTRIGGERINTERVAL[^\n]+0\.025")
+                for index, page in enumerate(saved.pages):
+                    layer, frame = divmod(index, 9)
+                    payload = json.loads(page.description)
+                    self.assertEqual(payload["sim9_timing"], timings[layer])
+                    self.assertEqual(payload["timestamp_kind"], "layer_submission_utc")
+                    self.assertEqual(payload["timestamp"], "2026-12-14T10:00:00+00:00")
+                    self.assertEqual(payload["z_diagnostics"], {"custom_marker": "preserved"})
+                    self.assertEqual(payload["frame_index"], frame)
+                    self.assertEqual(page.tags["DateTime"].value, f"2026:12:14 09:42:0{layer}")
+                    self.assertEqual(page.shape, (4, 5))
+                    np.testing.assert_array_equal(page.asarray(), _stack(layer + 1)[frame])
+
     def test_submit_rejects_immediately_while_terminal_waiter_holds_operation_lock(self) -> None:
         with TemporaryDirectory() as tmp:
             writer = ZStackAsyncWriter(sync_timeout_s=2.0, enqueue_poll_s=0.01)

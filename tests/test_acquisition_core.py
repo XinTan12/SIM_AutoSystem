@@ -37,9 +37,49 @@ if str(PROJECT_ROOT) not in sys.path:
 class AcquisitionCoreTests(unittest.TestCase):
     """验证单次采集核心在正常、异常和取消路径下都能保持硬件清理顺序。"""
 
+    def test_partial_dcam_timeout_reports_planned_timing_without_claiming_ni_output(self):
+        from sim_control.acquisition_core import AcquisitionCancelled, run_single_acquisition
+        from sim_control.adapters import HardwareError
+        from sim_control.models import DaqLineConfig, PatternPreparationResult, SimTaskConfig
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                event = threading.Event()
+                camera, daq = mock.Mock(), mock.Mock()
+                original = HardwareError("DCAM frame wait failed: TIMEOUT; captured 3/9 frames.")
+
+                def read(**kwargs):
+                    if cancel:
+                        event.set()
+                    raise original
+
+                camera.read_frame_sequence.side_effect = read
+                daq.play_waveform.return_value = None
+                cfg = DaqLineConfig()
+                task = SimTaskConfig()
+                expected = AcquisitionCancelled if cancel else HardwareError
+                with self.assertRaises(expected) as result:
+                    run_single_acquisition(
+                        task=task, daq_config=cfg,
+                        pattern_result=PatternPreparationResult(pattern_files=["p"] * 9, handles=list(range(9))),
+                        camera=camera, slm=mock.Mock(), daq=daq, stop_event=event,
+                    )
+                self.assertIs(result.exception.__cause__, original)
+                if cancel:
+                    self.assertEqual(str(result.exception), "Acquisition cancelled.")
+                else:
+                    message = str(result.exception)
+                    self.assertTrue(message.startswith(str(original)))
+                    self.assertIn(f"Prepared trigger={task.camera.trigger_mode}", message)
+                    self.assertIn(f"camera terminal={cfg.camera_trigger_line}", message)
+                    for field in ("planned exposure=", "gate=", "trigger period=", "inter-frame gap=", "(generated count unavailable)"):
+                        self.assertIn(field, message)
+                camera.disarm.assert_called_once()
+                daq.set_all_low.assert_called_with(cfg.device_name)
+
     def test_z_scan_uses_task_laser_and_restores_formal_name_from_prepared_metadata(self):
         from sim_control.acquisition_core import run_single_acquisition
-        from sim_control.models import DaqLineConfig, PatternPreparationResult, SimTaskConfig, ZScanConfig
+        from sim_control.models import CameraConfig, DaqLineConfig, PatternPreparationResult, SimTaskConfig, ZScanConfig
         from sim_control.z_scan_core import ZScanResult
 
         task = SimTaskConfig(laser_wavelength_nm=561)
@@ -69,10 +109,18 @@ class AcquisitionCoreTests(unittest.TestCase):
         stage.get_position_um.return_value = 0.0
         stage.get_z_ranges_um.return_value = (-10.0, 10.0)
 
-        with mock.patch(
-            "sim_control.acquisition_core.run_z_scan",
-            return_value=ZScanResult(best_z_um=0.0, focus_curve=[], exposure_actual_us=7_884),
-        ) as run_z_scan_mock:
+        formal_raw = 0.012345678912345677
+        camera.apply_config.side_effect = [
+            {"dcam_raw_timing_source": "dcam_property_readback", "timing_readout_time_s": 0.99},
+            {"dcam_raw_timing_source": "dcam_property_readback", "timing_readout_time_s": formal_raw,
+             "timing_min_trigger_blanking_s": 0.0, "recommended_inter_frame_gap_us": 50_000},
+        ]
+
+        def fake_focus_scan(**_kwargs):
+            camera.apply_config(CameraConfig(exposure_us=7_884))
+            return ZScanResult(best_z_um=0.0, focus_curve=[], exposure_actual_us=7_884)
+
+        with mock.patch("sim_control.acquisition_core.run_z_scan", side_effect=fake_focus_scan) as run_z_scan_mock:
             batch = run_single_acquisition(
                 task=task,
                 daq_config=DaqLineConfig(),
@@ -89,6 +137,14 @@ class AcquisitionCoreTests(unittest.TestCase):
         self.assertEqual(task.running_order_name, "")
         self.assertEqual(batch.metadata["running_order_name"], "561_1.75_2d_10ms")
         slm.select_running_order.assert_called_once_with(3)
+        self.assertEqual(camera.apply_config.call_count, 2)
+        raw = batch.metadata["sim9_timing"]["dcam_timing_raw"]
+        self.assertEqual(raw["source"], "formal_dcam_property_readback")
+        self.assertEqual(raw["camera_context"]["requested_exposure_us"], 10_000)
+        self.assertEqual(raw["values_s"], {
+            "TIMING_READOUTTIME": formal_raw, "TIMING_CYCLICTRIGGERPERIOD": None,
+            "TIMING_MINTRIGGERBLANKING": 0.0, "TIMING_MINTRIGGERINTERVAL": None,
+        })
 
     def test_z_scan_failure_restores_formal_running_order_before_reraising(self):
         from sim_control.acquisition_core import run_single_acquisition

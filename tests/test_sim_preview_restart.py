@@ -352,6 +352,7 @@ class SimPreviewRestartTests(unittest.TestCase):
             def __init__(self):
                 # Exercise real QObject event filters without starting hardware/workers.
                 QtWidgets.QWidget.__init__(self)
+                self._initial_height_fitted = True  # This fixture uses a fixed comparison size.
                 self.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
                 # 搬家前宿主是整张集成主界面表单（1440×900）：SIM 面板在两列布局的右列，与左列按 3:2
                 # 分宽度（外边距 10、列间距 10），1440 宽时面板 564 px，缩到 1120 时 436 px。这里照同样的

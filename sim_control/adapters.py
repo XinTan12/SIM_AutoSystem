@@ -73,7 +73,7 @@ from .ni_static_port import (
 )
 from .runtime_diagnostics import command_stage
 from .sim_camera_presets import DEFAULT_SIM_CAMERA_SIZE, SIM_CAMERA_ROI_STEP_PX, build_sim_camera_size_presets
-from .waveform import WaveformPlan
+from .waveform import WaveformPlan, parse_line_name
 # HardwareError 现集中定义在 ``errors.py``；此处导入并 re-export，保持
 # ``from sim_control.adapters import HardwareError`` 等既有调用点不变。
 from .errors import HardwareError, SingleCaptureCleanupError
@@ -1265,21 +1265,30 @@ class NIDaqAdapter:
             return []
 
     def list_port0_lines(self, device_name: str | None = None, default_device: str | None = None) -> list[str]:
-        # 1) 解析最终设备名：参数 > 默认参数 > ``"Dev1"``。
+        """Read routable digital outputs supported by the packed port0 waveform."""
+        if not self._available:
+            return []
         selected_device = (device_name or default_device or "Dev1").strip()
         if not selected_device:
             return []
         try:
-            # 2) 仅当 ``list_devices`` 报告该设备存在时才返回 16 条 line 名。
-            devices = self.list_devices(default_device=selected_device)
-            if selected_device not in devices:
-                return []
-            return [f"{selected_device}/port0/line{i}" for i in range(16)]
+            with ni_driver_access():
+                device = next((d for d in nidaqmx.system.System.local().devices if d.name == selected_device), None)
+                if device is None:
+                    return []
+                lines = {}
+                for terminal in device.do_lines:
+                    try:
+                        name, port, index = parse_line_name(terminal.name)
+                    except ValueError:
+                        continue
+                    if name == selected_device and port == 0 and 0 <= index < 16:
+                        lines[index] = terminal.name
+                return [lines[index] for index in sorted(lines)]
         except NIDriverBusy:
             raise
         except Exception:
-            # 同 list_devices：驱动故障与无设备同相，记 debug 不改变 GUI 行为。
-            logger.debug("Failed to list NI-DAQmx port0 lines.", exc_info=True)
+            logger.debug("Failed to list NI-DAQmx port0 outputs.", exc_info=True)
             return []
 
     def play_waveform(self, device_name: str, plan: WaveformPlan, stop_event: Any | None = None) -> None:
@@ -1953,19 +1962,19 @@ class FusionBtCameraAdapter:
         supported_bit_depths: list[int],
         applied_bit_depth: int,
         applied_readout_speed_value: float,
+        trigger_active: str | None,
     ) -> dict[str, Any]:
-        """读取 DCAM 原始 timing，并按厂商触发条件计算安全帧间隔。
-
-        关键字段：
-            - ``timing_readout_time_s``：相机读出一帧需要的时间（秒）。
-            - ``TIMING_READOUTTIME`` 只用于诊断与完整性校验，不重复加入 gap。
-            - 推荐 gap 为官方理论最低值加固定 500 µs 安全余量。
-        """
+        """Read the settings-specific DCAM timing used for the trigger gap."""
         dcamapi4 = self._dcamapi4
-        # 1) 读取三个 timing 字段（部分相机不支持某项，此处 try_get 容错）。
-        timing_readout_time_s = self._try_get_property(dcamapi4.DCAM_IDPROP.TIMING_READOUTTIME)
-        timing_cyclic_trigger_period_s = self._try_get_property(dcamapi4.DCAM_IDPROP.TIMING_CYCLICTRIGGERPERIOD)
-        timing_min_trigger_blanking_s = self._try_get_property(dcamapi4.DCAM_IDPROP.TIMING_MINTRIGGERBLANKING)
+        # An old SDK may omit an enum; a newer camera can still reject its read.
+        def read_optional_property(name):
+            prop = getattr(dcamapi4.DCAM_IDPROP, name, None)
+            return self._try_get_property(prop) if prop is not None else None
+
+        timing_readout_time_s = read_optional_property("TIMING_READOUTTIME")
+        timing_cyclic_trigger_period_s = read_optional_property("TIMING_CYCLICTRIGGERPERIOD")
+        timing_min_trigger_blanking_s = read_optional_property("TIMING_MINTRIGGERBLANKING")
+        timing_min_trigger_interval_s = read_optional_property("TIMING_MINTRIGGERINTERVAL")
         # 2) 拼装基础摘要字典（GUI 摘要、controller 缓存都依赖这里的字段名）。
         summary = {
             "camera_model": str(self._connection_info.get("model", "")),
@@ -1980,6 +1989,8 @@ class FusionBtCameraAdapter:
             "timing_readout_time_s": timing_readout_time_s,
             "timing_cyclic_trigger_period_s": timing_cyclic_trigger_period_s,
             "timing_min_trigger_blanking_s": timing_min_trigger_blanking_s,
+            "timing_min_trigger_interval_s": timing_min_trigger_interval_s,
+            "timing_trigger_active": trigger_active,
         }
         # 3) LEVEL 外触发下 Tx 是 USB-6423 camera_trigger 的高电平门宽，因此这里
         #    使用 DAQ 请求曝光时间。波形会把它向上量化到整数采样点，实际 Tx 不会
@@ -1991,6 +2002,8 @@ class FusionBtCameraAdapter:
                 readout_s=timing_readout_time_s,
                 cyclic_s=timing_cyclic_trigger_period_s,
                 min_tb_s=timing_min_trigger_blanking_s,
+                min_trigger_interval_s=timing_min_trigger_interval_s,
+                trigger_active=trigger_active,
             )
         )
         # 4) fallback 时不对外暴露 None recommendation，保持既有消费者的
@@ -2090,6 +2103,9 @@ class FusionBtCameraAdapter:
             # 4) 任何配置失败都关相机，防止下次 apply_config 继承坏状态。
             self._close_camera()
             raise
+        result["dcam_raw_timing_source"] = "dcam_property_readback"
+        result["dcam_camera_index"] = self._connected_device_index
+        result["dcam_verified_trigger_mode"] = "external_level"
         return result
 
     def _set_global_reset_level_trigger(self, trigger_settings: tuple[tuple[int, int], ...]) -> None:
@@ -2129,8 +2145,11 @@ class FusionBtCameraAdapter:
             (dcamapi4.DCAM_IDPROP.TRIGGER_MODE, dcamapi4.DCAMPROP.TRIGGER_MODE.NORMAL),
             (dcamapi4.DCAM_IDPROP.TRIGGERPOLARITY, dcamapi4.DCAMPROP.TRIGGERPOLARITY.POSITIVE),
         )
+        applied_trigger_active = None
         for prop_id, value in trigger_settings:
-            self._set_property(prop_id, value)
+            applied = self._set_property(prop_id, value)
+            if prop_id == dcamapi4.DCAM_IDPROP.TRIGGERACTIVE:
+                applied_trigger_active = applied
         # 2) Readout speed：按型号挑档位；SDK 返回实际接受值。
         applied_readout_speed_value = self._set_property(
             dcamapi4.DCAM_IDPROP.READOUTSPEED,
@@ -2144,10 +2163,18 @@ class FusionBtCameraAdapter:
         self._apply_roi_config(roi_summary)
         # 5) 曝光：转换 us → s，写入 DCAM EXPOSURETIME。
         exposure_s = config.exposure_us / 1_000_000.0
-        self._set_property(dcamapi4.DCAM_IDPROP.EXPOSURETIME, exposure_s)
+        exposure_setting_s = self._set_property(dcamapi4.DCAM_IDPROP.EXPOSURETIME, exposure_s)
         # 采集时序必须来自已确认的外部全局复位电平触发模式。
         if global_reset_level:
             self._set_global_reset_level_trigger(trigger_settings)
+            # The verified SDK readback above matched the requested activity.
+            applied_trigger_active = trigger_active
+        activity = dcamapi4.DCAMPROP.TRIGGERACTIVE
+        applied_trigger_name = (
+            "level" if applied_trigger_active == activity.LEVEL else
+            "edge" if applied_trigger_active == getattr(activity, "EDGE", None)
+            and applied_trigger_active is not None else None
+        )
         config.bit_depth = int(applied_bit_depth)
         applied_roi = roi_summary["applied_roi"]
         config.roi_x = int(applied_roi["x"])
@@ -2160,8 +2187,12 @@ class FusionBtCameraAdapter:
             supported_bit_depths=supported_bit_depths,
             applied_bit_depth=applied_bit_depth,
             applied_readout_speed_value=applied_readout_speed_value,
+            trigger_active=applied_trigger_name,
         )
         summary.update(roi_summary)
+        if global_reset_level:
+            # This is the SDK exposure setting, not the externally timed TTL gate.
+            summary["dcam_exposure_setting_s"] = exposure_setting_s
         # 7) 把支持位深更新到 connection_info，让 GUI 在断开预览前能拿到一致数据。
         self._connection_info["supported_bit_depths"] = list(supported_bit_depths)
         return summary

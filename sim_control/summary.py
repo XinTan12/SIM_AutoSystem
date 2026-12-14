@@ -187,7 +187,9 @@ def _format_sim9_waveform_times_ms(
 ) -> tuple[str, str]:
     """返回相邻曝光间的相机 TTL 低电平时长与 SIM9 总时长估算。"""
     timing = sim_config.timing
-    sample_rate_hz = max(1, int(timing.sample_rate_hz))
+    sample_rate_hz = int(timing.sample_rate_hz)
+    if sample_rate_hz <= 0:
+        raise ValueError("DAQ 采样率 timing.sample_rate_hz 必须大于 0")
     exposure_samples = _duration_us_to_samples(int(sim_config.camera.exposure_us), sample_rate_hz)
     gap_samples = _duration_us_to_samples(effective_gap_us, sample_rate_hz)
     guard_samples = _duration_us_to_samples(int(timing.slm_enable_guard_us), sample_rate_hz)
@@ -249,6 +251,8 @@ def build_sim_settings_summary(
         f"{_format_runtime_seconds_ms(valid_runtime_timing, 'timing_cyclic_trigger_period_s')}",
         "TIMING_MINTRIGGERBLANKING: "
         f"{_format_runtime_seconds_ms(valid_runtime_timing, 'timing_min_trigger_blanking_s')}",
+        "TIMING_MINTRIGGERINTERVAL: "
+        f"{_format_runtime_seconds_ms(valid_runtime_timing, 'timing_min_trigger_interval_s')}",
         "TIMING_THEORETICAL_MIN_INTER_FRAME_GAP: "
         f"{_format_runtime_microseconds_ms(valid_runtime_timing, 'theoretical_min_inter_frame_gap_us')}",
         "TIMING_INTER_FRAME_GAP_SAFETY_MARGIN: "

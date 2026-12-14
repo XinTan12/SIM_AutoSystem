@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol
 
 import numpy as np
@@ -49,10 +51,12 @@ from .models import (
     PatternPreparationResult,
     SimTaskConfig,
     ZScanConfig,
+    effective_inter_frame_gap_us,
     new_task_id,
     normalize_mask_radius_mm,
 )
 from .protocols import CameraAdapter, DaqAdapter, SlmAdapter
+from .tiff_timing import SIM9_TIMING_KEY, build_sim9_timing, dcam_raw_timing_snapshot
 from .z_acquisition_monitor import ZAcquisitionMonitor
 from .waveform import NIDaqWaveformBuilder, validate_daq_line_config
 from .z_scan_core import (
@@ -305,19 +309,21 @@ def _run_single_acquisition_impl(
     # 2) 广播"采集开始"事件，便于 GUI 切换状态显示。
     on_status("acquisition_starting", {"task_id": task_id, "laser_wavelength_nm": task.laser_wavelength_nm})
 
-    # 3) 构建 9 帧 SIM 波形计划。生产路径不需要 role_matrix 以节省内存。
-    plan = waveform_builder.build(
-        daq_config=daq_config,
-        timing=task.timing,
-        laser_wavelength_nm=task.laser_wavelength_nm,
-        exposure_us=task.camera.exposure_us,
-        frame_count=9,
-        include_role_matrix=False,
-    )
-    on_status("waveform_ready", {"task_id": task_id, "sample_count": plan.sample_count, "duration_s": plan.duration_s})
-    # 4) builder 收集的告警逐条广播；上层日志/GUI 据此提示用户。
-    for warning in getattr(plan, "warnings", []):
-        on_status("waveform_warning", {"task_id": task_id, "message": warning})
+    def build_plan(timing):
+        return waveform_builder.build(
+            daq_config=daq_config,
+            timing=timing,
+            laser_wavelength_nm=task.laser_wavelength_nm,
+            exposure_us=task.camera.exposure_us,
+            frame_count=9,
+            include_role_matrix=False,
+        )
+
+    # Preflight the waveform before any autofocus motion. Announce only the
+    # final plan after the capture-specific camera configuration is in effect.
+    planned_gap_us = int(task.timing.inter_frame_gap_us)
+    planned_exposure_us = int(task.camera.exposure_us)
+    plan = build_plan(task.timing)
 
     # 5) 记录"已上报的帧索引"集合，避免 finally 路径补发已发过的 frame_captured 事件。
     emitted_frames: set[int] = set()
@@ -374,6 +380,58 @@ def _run_single_acquisition_impl(
         except Exception:
             logger.warning("Failed to set DAQ outputs low before Z-scan Return.", exc_info=True)
 
+    formal_dcam_timing = None
+    formal_gap_us = None
+
+    def apply_formal_camera_config() -> None:
+        """Capture this camera's readback, never the UI's earlier timing cache."""
+        nonlocal formal_dcam_timing, formal_gap_us
+        config = task.camera
+        response = camera.apply_config(config)
+        readback = response if isinstance(response, Mapping) else {}
+        if (
+            "recommended_inter_frame_gap_us" in readback
+            or readback.get("timing_fallback_used") is True
+            or readback.get("dcam_raw_timing_source") == "dcam_property_readback"
+        ):
+            formal_gap_us = effective_inter_frame_gap_us(readback.get("recommended_inter_frame_gap_us"))
+        roi = readback.get("applied_roi")
+        roi = roi if isinstance(roi, Mapping) else {}
+        roi_keys = {"x", "y", "width", "height"}
+        roi_source = (
+            "adapter_configured_roi" if roi_keys <= roi.keys() else
+            "adapter_configured_roi_with_requested_fallback" if roi_keys & roi.keys() else
+            "requested_camera_config"
+        )
+        formal_dcam_timing = dcam_raw_timing_snapshot(
+            readback,
+            camera_context={
+                "readback_stage": "formal_camera_config_before_arm",
+                "camera_index": readback.get("dcam_camera_index", config.device_index),
+                "camera_index_source": (
+                    "connected_dcam_camera" if "dcam_camera_index" in readback else "requested_camera_config"
+                ),
+                "camera_model": readback.get("camera_model"),
+                "camera_id": readback.get("camera_id"),
+                "roi_x_px": roi.get("x", config.roi_x),
+                "roi_y_px": roi.get("y", config.roi_y),
+                "roi_width_px": roi.get("width", config.roi_width),
+                "roi_height_px": roi.get("height", config.roi_height),
+                "roi_source": roi_source,
+                "bit_depth": readback.get("applied_bit_depth", config.bit_depth),
+                "bit_depth_source": (
+                    "adapter_configured_bit_depth" if "applied_bit_depth" in readback else "requested_camera_config"
+                ),
+                "trigger_mode": readback.get("dcam_verified_trigger_mode", config.trigger_mode),
+                "trigger_mode_source": (
+                    "dcam_verified_global_reset_level" if "dcam_verified_trigger_mode" in readback
+                    else "requested_camera_config"
+                ),
+                "requested_exposure_us": config.exposure_us,
+                "dcam_exposure_setting_s": readback.get("dcam_exposure_setting_s"),
+            },
+        )
+
     def restore_formal_state_after_z_scan(
         *,
         running_order_status: str,
@@ -397,7 +455,7 @@ def _run_single_acquisition_impl(
             restore_errors.append((warning, restore_exc))
         if restore_camera_config:
             try:
-                camera.apply_config(task.camera)
+                apply_formal_camera_config()
             except Exception as restore_exc:
                 warning = (
                     "Z-scan ended and formal camera configuration could not be restored; "
@@ -529,6 +587,7 @@ def _run_single_acquisition_impl(
     formal_acquisition_error: Exception | None = None
     daq_call_started_s: float | None = None
     daq_call_finished_s: float | None = None
+    acquisition_started_utc: datetime | None = None
     validated_stack: np.ndarray | None = None
     position_diagnostics: dict[str, Any] | None = None
     capture_stop_event = (position_monitor.combined_stop_event
@@ -557,6 +616,11 @@ def _run_single_acquisition_impl(
                     metadata["frame_hardware_timestamps_s"] = [float(v) for v in values]
             except Exception:
                 logger.warning("Could not obtain optional DCAM hardware timestamps.", exc_info=True)
+        if acquisition_started_utc is not None:
+            metadata[SIM9_TIMING_KEY] = build_sim9_timing(
+                acquisition_started_utc, metadata.get("frame_hardware_timestamps_s"), timestamps,
+                plan, daq_config.camera_trigger_line, dcam_timing_raw=formal_dcam_timing,
+            )
         if z_scan_result is not None:
             metadata["z_scan"] = {
                 "best_z_um": z_scan_result.best_z_um,
@@ -588,7 +652,21 @@ def _run_single_acquisition_impl(
             position_monitor.check_health()
         # 6a) 把 task.camera 参数下发给相机（曝光、ROI、bit depth、超时）。
         if not formal_camera_config_applied:
-            camera.apply_config(task.camera)
+            apply_formal_camera_config()
+        _raise_if_cancelled(stop_event)
+
+        # The preflight recommendation can be stale after the final ROI/exposure
+        # application or after restoring the camera following autofocus. Increase
+        # the gap when required by this capture's readback, never shorten a safe plan.
+        final_gap_us = max(planned_gap_us, formal_gap_us) if formal_gap_us is not None else planned_gap_us
+        if final_gap_us != planned_gap_us or planned_exposure_us != int(task.camera.exposure_us):
+            plan = build_plan(replace(task.timing, inter_frame_gap_us=final_gap_us))
+        on_status("waveform_ready", {
+            "task_id": task_id, "sample_count": plan.sample_count, "duration_s": plan.duration_s,
+            "inter_frame_gap_us": final_gap_us,
+        })
+        for warning in getattr(plan, "warnings", []):
+            on_status("waveform_warning", {"task_id": task_id, "message": warning})
         _raise_if_cancelled(stop_event)
         # 6b) arm：相机进入"等待外触发"状态，frame_count 必须与 9 一致。
         if position_monitor is not None:
@@ -621,6 +699,7 @@ def _run_single_acquisition_impl(
             daq_call_started_s = time.perf_counter()
             if position_monitor is not None:
                 position_monitor.mark_event("daq_call_started", daq_call_started_s)
+            acquisition_started_utc = datetime.now(timezone.utc)
             daq.play_waveform(daq_config.device_name, plan, stop_event=capture_stop_event)
             daq_call_finished_s = time.perf_counter()
             if position_monitor is not None:
@@ -646,6 +725,35 @@ def _run_single_acquisition_impl(
         except Exception as exc:
             if _stop_requested(stop_event):
                 raise AcquisitionCancelled("Acquisition cancelled.") from exc
+            if isinstance(exc, HardwareError) and "captured " in str(exc):
+                timing = plan.metadata
+                starts = timing["frame_start_samples"]
+                ends = timing["frame_end_samples"]
+                us_per_sample = 1_000_000 / plan.sample_rate_hz
+                context = {
+                    "prepared_trigger_mode": task.camera.trigger_mode,
+                    "camera_terminal": daq_config.camera_trigger_line,
+                    "planned_exposure_us": timing["exposure_us"],
+                    "planned_gate_us": (ends[0] - starts[0]) * us_per_sample,
+                    "planned_trigger_period_us": (starts[1] - starts[0]) * us_per_sample,
+                    "planned_camera_low_us": (starts[1] - ends[0]) * us_per_sample,
+                    "roi_px": f"{task.camera.roi_width}x{task.camera.roi_height}",
+                    "planned_inter_frame_gap_us": timing["inter_frame_gap_samples"] * us_per_sample,
+                    "planned_ni_samples": plan.sample_count,
+                    "verified_ni_samples": None,  # play_waveform does not report a generated sample count.
+                }
+                logger.error("Formal SIM9 camera read failed: %s; %s", exc, context)
+                detail = (
+                    f"Prepared trigger={context['prepared_trigger_mode']}, "
+                    f"camera terminal={context['camera_terminal']}; ROI={context['roi_px']}; "
+                    f"planned exposure={context['planned_exposure_us']} us, "
+                    f"gate={context['planned_gate_us']:g} us, "
+                    f"trigger period={context['planned_trigger_period_us']:g} us, "
+                    f"camera LOW interval={context['planned_camera_low_us']:g} us, "
+                    f"inter-frame gap={context['planned_inter_frame_gap_us']:g} us, "
+                    f"NI samples={context['planned_ni_samples']} (generated count unavailable)."
+                )
+                raise HardwareError(f"{exc}\nSIM9: {detail}") from exc
             raise
         if position_monitor is not None:
             position_monitor.complete_capture(9)
@@ -894,6 +1002,9 @@ def _run_z_stack_acquisition_impl(
                 "daq_call_finished_monotonic_s": batch.metadata.get("daq_call_finished_monotonic_s"),
                 "daq_call_time_basis": batch.metadata.get("daq_call_time_basis"),
             })
+            sim9_timing = batch.metadata.get(SIM9_TIMING_KEY)
+            if isinstance(sim9_timing, dict):
+                diagnostics[SIM9_TIMING_KEY] = sim9_timing
             layer_sink.submit_z_layer(
                 plane_index=int(plane_index),
                 frames=frames,

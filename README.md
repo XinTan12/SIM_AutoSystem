@@ -38,7 +38,7 @@
 | 新建配置时用 | 模板 `sim_control_config.default.json`（受 git 跟踪） | 代码默认值（没有模板） |
 | 主界面 | 共用的 `SimMainWindow` 加微流控一列（`control_wangbo/main.py`） | 共用的 `SimMainWindow`，不含任何微流控代码和部件 |
 
-- 两套系统放在同一个仓库、同一组分支（`main`/`dev`）里，按目录区分：两套共用的核心放 `sim_control/`（`reconstruction/`、`patterns/`、`z-scan/`、`tools/` 和 `config/repzpro_*.ini` 也是共用的），只属于某套系统的入口、配置和代码放 `systems/<key>/`。不为某套系统单独开长期分支。
+- 两套系统放在同一个仓库、同一组分支（`main`/`dev`）里，按目录区分：两套共用的核心放 `sim_control/`（`reconstruction/`、`patterns/`、`z-scan/`、`tools/` 和 `patterns/repzpro_presets/repzpro_*.ini` 也是共用的），只属于某套系统的入口、配置和代码放 `systems/<key>/`。不为某套系统单独开长期分支。
 - `system` 和 `red_laser_nm` 各管一件事：`system` 表示这份配置属于哪套系统，决定用哪个入口、哪份配置、以后加载哪套专用代码；`red_laser_nm` 仍只表示第四路红光波长。两者的对应关系固定为 638 = 微流控、647 = FLM。正式配置（v25 / v26）必须写明 `system`；只有迁移命令读旧版备份时，没有 `system` 字段才按红光推断（647 → `flm`，其余 → `microfluidics`）。
 - 两套系统的主界面都以 `sim_control/main_window/` 的 `SimMainWindow` 为基础：微流控入口在它之上加微流控那一列，FLM 入口直接用它；FLM 专用代码以后放 `systems/flm/`。按系统选择硬件（`adapter_factory`）是后续的工作。
 - 每套系统只读写自己的那一份本机配置，两份互不影响；同一份配置同一时间只允许一个程序打开（见“配置说明”）。
@@ -51,7 +51,7 @@ SIM_AutoSystem/
 │  ├─ main_window/           两套共用的 SIM 主界面 SimMainWindow
 │  └─ sim_acquisition_app.py 独立 SIM 采集 GUI 入口，用于单独调试 SIM 采集链路
 ├─ reconstruction/  patterns/  z-scan/  tools/    两套共用
-├─ config/repzpro_*.ini      两套共用的 RepzPro 参数
+├─ patterns/repzpro_presets/   两套共用的 RepzPro 参数
 ├─ systems/
 │  ├─ __init__.py            系统登记表：每套系统的 key、显示名、配置路径、启动脚本、红光波长
 │  ├─ startup.py             启动前检查（不依赖 Qt）
@@ -68,7 +68,6 @@ SIM_AutoSystem/
 │     └─ config/             本机配置 sim_control_config.json（首次启动确认后生成，不入库）
 ├─ start_mf.cmd              微流控启动脚本
 ├─ start_flm.cmd             FLM 启动脚本
-├─ start.cmd                 提示桩：只打印新入口名并退出
 ├─ tests/                    根目录：两套共用的核心测试
 │  ├─ microfluidics/         微流控专用测试
 │  └─ flm/                   FLM 专用测试
@@ -168,7 +167,7 @@ start_mf.cmd
 start_flm.cmd
 ```
 
-两个脚本都用根目录 `.venv\Scripts\python.exe` 启动对应系统的入口。根目录的 `start.cmd` 只保留为提示：运行后打印这两个新入口名并退出，不再启动 GUI。
+两个脚本都用根目录 `.venv\Scripts\python.exe` 启动对应系统的入口。
 
 ### 方式二：手动启动
 
@@ -186,10 +185,36 @@ start_flm.cmd
 - 配置文件不存在：先弹“是/否”确认，选“是”才新建（微流控用模板 `sim_control_config.default.json`，FLM 用代码默认值）。这台机器如果原来有设置，应该选“否”，先用迁移命令导入（见下面的更新步骤）。
 - 配置文件存在：严格读取，不补默认值。开头带 BOM、不是合法 JSON、`system` 缺失或与入口不符、字段缺失或类型不对、`save` 段不合法（微流控还要过 51 项界面参数 `system_settings` 的检查），都拒绝启动，弹窗里逐条写原因和处理办法。
 - `config_version` 必须正好是 25：小于 25（旧版配置，或误复制的 production 示例）拒绝，并提示先运行迁移命令；大于 25 提示先更新代码。
-- 配置里的第四路红光波长与本系统不符（微流控应为 638，FLM 应为 647）时，先弹“是/否”确认；选“否”程序退出。
+- 第四路红光按入口固定。微流控显示 `Laser 638`，FLM 显示 `Laser 647`。DAQ 页只保留该通道的线位映射，不再切换红光波长。配置与本系统波长不一致时拒绝启动或加载，迁移命令也不会写入不匹配的结果。LED 控制仅在微流控入口启用。
 - 这份配置已被另一个程序打开时（另一个主界面、独立 SIM 采集 GUI、迁移命令 `--write`），拒绝启动。
 
 拒绝启动或在确认框选“否”时，不写任何文件、不打开主窗口。启动检查不再搬动或改名旧位置的文件，也不再读 `lastConfiguration.json`。弹窗正文可以用鼠标选中复制。
+
+### DAQ 通道设置
+
+打开 **SIM Configuration → DAQ** 时，程序查询 NI 设备实际提供的 port0 数字输出通道，用于八个角色的下拉选项。插拔设备后可点 **Refresh**。发现设备只更新候选项，不会自动换设备或重写线位；改值时拒绝重复通道，控制器接受后才保存。启用 AOTF 的微流控配置仍锁定设备及线位。
+
+### 已连接 SLM，但 Pattern 不可选
+
+SLM 的 USB 连接成功不等于 DAQ 已确认输出全低。若提示设备不可用（NI 状态码 `-201003`），先在 **DAQ → Refresh** 核对 NI 设备名和每个通道的实际接线；默认的 `Dev1` 不一定是本机设备名。排除重复线位并确认配置已应用后，回到 **SLM → Refresh**。只有当前设备完成低电平复位后才读取板载图案，刷新本身不会开启激光。若仍失败，将鼠标悬停在 SLM 标题或 Refresh 按钮上查看具体错误。
+
+### 导入和导出配置
+
+两套集成主界面均通过**SIM Configuration** 标签栏右侧的 **配置 → 导入配置 / 导出配置** 切换或另存同系统的配置。正常关窗仍自动保存当前本机配置，不需要先导出。
+
+### 从 SIM9 TIFF 查看采集时间
+
+新保存的 SIM9 TIFF 会在文件内记录正式 DAQ 波形提交前的系统时间（UTC，含时区），不是文件写入时间。用 Fiji 打开普通 SIM9 TIFF，在 **Image → Show Info…** 查看采集时间和帧间隔。TIFF 的标准 `DateTime` 标签按 UTC 秒保存；`ImageDescription` 内 `sim9_timing` 保留完整精度和来源。
+
+有效的 DCAM 时间戳及其相邻差值使用相机时钟，不直接换算成绝对曝光时刻。相机时间戳不可用时，文件明确标注主机何时读到缓冲区进度；这些时间差不能当成曝光间隔。计划 TTL 周期也单独标注，不能当作实测。SIM9 Z-stack 的 Show Info 会列出各层采集时间，每页的 TIFF 元数据仍保留该层逐帧信息和原有层提交时间。此前保存的 TIFF 不会改写。
+
+在同一窗口的 **Raw DCAM camera properties** 区，新 TIFF 还会显示本次正式相机配置完成后、进入待触发状态前读取的四项原始值（单位秒）：`TIMING_READOUTTIME`、`TIMING_CYCLICTRIGGERPERIOD`、`TIMING_MINTRIGGERBLANKING`、`TIMING_MINTRIGGERINTERVAL`。未读到的值显示 `unavailable`，有效的 0 不会隐藏；这里不填入预览时序、推荐间隔或 50 ms 回退值。TIFF 的 `sim9_timing.dcam_timing_raw` 另带完整精度的数值与当次相机、ROI、位深、触发和曝光设置；Z-stack 按层记录。
+
+### SIM9 只收到部分帧
+
+选择 SLM 找样品图案后，可直接点击 **SIM9帧采集**。程序先等待 DAQ 确认关光，再交接给正式采集；关光失败不会启动任务。
+
+若 DCAM 报超时或只收到部分帧，查看提示里的相机触发端子、计划脉宽、周期、间隔及 NI 样点数。它们来自本次采集波形，不是示波器或实际生成样点的回读。在正式的 C15440 Global Reset LEVEL 模式下，高电平结束后才开始读出。程序从当前 ROI、位深和外触发设置的 DCAM 回读取保守低电平下限：读出时长、最小触发间隔、最小消隐和周期约束中的最大值，再加 500 µs 余量。不从读出恢复时长减去曝光。最终配置若要求更长间隔，程序在相机进入待触发前重建这次波形；缺少读数时至少保留 50 ms，已获得的更长安全下限仍然生效。若仍复现，请对照现场接线，在相机触发输入处核对是否收到完整的 9 个脉冲，再区分 DAQ 输出与相机接受触发的问题。不要仅凭捕获帧数修改线位或超时。
 
 ### 独立 SIM 采集 GUI
 
@@ -270,13 +295,13 @@ start_flm.cmd
    - 两份设置不一致时，默认采用 `lastConfiguration` 副本里的值（旧版实际运行用的值）；要改用旧配置文件里的值，加 `--prefer config`。
    - `lastConfiguration` 里没有 `sim_control` 段时，会问“这份 lastConfiguration 确实来自这台机器吗？”；确认是，就输入 `y`，或加 `--last-from-this-machine`。
    - 备份属于另一套系统、带 BOM、JSON 损坏、版本比程序新：命令拒绝并说明原因，不写任何文件。
-   - 备份里没写 `system`、按红光被认成另一套系统（这台机器曾把红光下拉切到另一种波长并保存过）：拒绝提示会写明在哪一处加哪一行（配置在开头的 `{` 后，`lastConfiguration` 在 `"sim_control": {` 后，加 `"system": "microfluidics",` 或 `"system": "flm",`，连同逗号）。照提示另存一份副本改好，用副本运行迁移命令；备份本身不用改。
+   - 备份里没写 `system`、按红光被认成另一套系统（这台机器曾把红光下拉切到另一种波长并保存过）：拒绝提示会写明在哪一处加哪一行（配置在开头的 `{` 后，`lastConfiguration` 在 `"sim_control": {` 后，加 `"system": "microfluidics",` 或 `"system": "flm",`，连同逗号）。请先核对实际光路和 DAQ 接线，仅修改备份的副本：除 `system` 外，还需核对 `red_laser_nm`；若 `selected_laser_nm` 指向旧红光，可改选 488。不要仅因更正波长就改动 `daq.laser_red_line`。用副本预览迁移结果，备份本身不用改。
    - 提示“已有主界面……在用这份配置”：关掉主界面和独立 SIM 采集 GUI 后重试。
    - 目标已存在时，加 `--overwrite` 才覆盖，预览会先列出差异。
 
 5. 用 `start_mf.cmd`（微流控）或 `start_flm.cmd`（FLM）启动。
    旧位置如果多出未跟踪的 `config\sim_control_config.json` 或 `control_wangbo\`，可以删掉，对新版没有影响；删之前先看一眼 `control_wangbo\` 里有没有还要留的 `*ROI_recordData` 记录目录（新的 ROI 记录写在 `systems\microfluidics\control_wangbo\` 下，旧数据不会自动搬走）。
-6. 桌面快捷方式改指向新的 `start_mf.cmd`（微流控那台）或 `start_flm.cmd`（FLM 那台）。旧的 `start.cmd` 现在只打印新入口名并退出。
+6. 桌面快捷方式改指向新的 `start_mf.cmd`（微流控那台）或 `start_flm.cmd`（FLM 那台）。
 
 ### 开发机（已经是拆分后的布局）
 
@@ -320,7 +345,7 @@ stable worktree（`E:\Intelligent_SR\SIM_AutoSystem-stable`）等 `main` 更新�
 
 - SIM-Microfluidics：`systems/microfluidics/config/sim_control_config.json`。
 - SIM-FLM：`systems/flm/config/sim_control_config.json`。
-- `config/repzpro_*.ini`：RepzPro 参数，仍放在根目录 `config/`，两套共用。
+- `patterns/repzpro_presets/repzpro_*.ini`：两套共用的图案生成模板，不是系统运行配置。
 
 仓库里 `systems/microfluidics/config/` 下受 git 跟踪的有两个文件，都不是本机配置：
 

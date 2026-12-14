@@ -50,6 +50,7 @@ import tifffile
 
 from .illumination_na import effective_reconstruction_config, mask_radius_from_running_order_name
 from .models import AcquisitionBatch, DecisionResult, FeatureResult, ReconstructionConfig, ReconstructionResult
+from .tiff_timing import SIM9_TIMING_KEY, tiff_timing_options
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RAW_STACK_OUTPUT_DIR = Path("data") / "sim_9frames"
@@ -196,7 +197,7 @@ def _publish_staged_raw_stack(staging_path: Path, target: Path) -> Path:
     raise FileExistsError(f"{target.name} 以及 _2 到 _{_RAW_STACK_PUBLISH_MAX_SUFFIX} 都已存在")
 
 
-def _publish_raw_stack_exclusively(stack: np.ndarray, target: Path) -> Path:
+def _publish_raw_stack_exclusively(stack: np.ndarray, target: Path, *, timing=None) -> Path:
     """SIM9 原图独占发布：先写同目录临时文件，再独占地改名成 ``target``，返回实际写出的路径。
 
     - 目标名已被占用（文件或目录）就依次试 ``<stem>_2<suffix>``、``_3``……，到
@@ -220,6 +221,7 @@ def _publish_raw_stack_exclusively(stack: np.ndarray, target: Path) -> Path:
                 staging,
                 stack,
                 photometric="minisblack",
+                **tiff_timing_options(timing),
             )
         staging_complete = True
     finally:
@@ -270,7 +272,8 @@ class RawStackSaveWorker(QObject):
             output_dir = _dated_output_dir(self.output_dir, save_time)
             output_dir.mkdir(parents=True, exist_ok=True)
             output_path = _publish_raw_stack_exclusively(
-                stack, output_dir / _build_raw_stack_filename(batch, stack, save_time)
+                stack, output_dir / _build_raw_stack_filename(batch, stack, save_time),
+                timing=(getattr(batch, "metadata", None) or {}).get(SIM9_TIMING_KEY),
             )
             self.signal_stack_saved.emit(task_id, str(output_path))
         except Exception as exc:
@@ -288,7 +291,9 @@ class RawStackSaveWorker(QObject):
             requested_path = Path(path)
             requested_path.parent.mkdir(parents=True, exist_ok=True)
             # 目标名已被占用时改存 _2、_3……；界面只拿信号里的实际路径显示和打印。
-            output_path = _publish_raw_stack_exclusively(stack, requested_path)
+            output_path = _publish_raw_stack_exclusively(
+                stack, requested_path, timing=(getattr(batch, "metadata", None) or {}).get(SIM9_TIMING_KEY),
+            )
             self.signal_stack_saved.emit(task_id, str(output_path))
         except Exception as exc:
             logger.warning("Failed to save raw SIM9 stack for %s: %s", task_id, exc)
@@ -582,6 +587,7 @@ class ReconstructionWorker(QObject):
                 "task_id": batch.task_id,
                 "path": str(output_path),
                 "array": reconstruction.astype(np.float32, copy=False),
+                SIM9_TIMING_KEY: (getattr(batch, "metadata", None) or {}).get(SIM9_TIMING_KEY),
             }
         else:
             metadata["output_path"] = ""
@@ -673,6 +679,7 @@ class ReconstructionWorker(QObject):
                 str(output_path),
                 np.asarray(save_job["array"], dtype=np.float32),
                 photometric="minisblack",
+                **tiff_timing_options(save_job.get(SIM9_TIMING_KEY)),
             )
             self.signal_reconstruction_saved.emit(task_id, "saved", str(output_path), "")
         except Exception as exc:

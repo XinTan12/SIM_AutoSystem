@@ -224,11 +224,11 @@ class RefreshResyncTests(G1Base):
             self.assertIsNone(window._daq_output_block_reason())
             self.assertEqual(controller.daq_config, window.sim_app_config.daq)
             self.assertEqual(controller.daq_config.slm_enable_line, BASE_LINE_0)
-            # 补同步结束后 DAQ 输入恢复：Test 按钮可用，改线位正常生效。
+            # 同步结束后恢复输入；编辑要等 controller 接受才落入配置。
             self.assertTrue(ui.btn_main_daq_test.isEnabled())
             edit_line(window, "slm_enable_line", LINE_13)
-            self.assertEqual(window.sim_app_config.daq.slm_enable_line, LINE_13)
             self.assertTrue(wait_for_qt_condition(lambda: window._sim_hardware_command_thread is None))
+            self.assertEqual(window.sim_app_config.daq.slm_enable_line, LINE_13)
             self.assertEqual(controller.daq_config.slm_enable_line, LINE_13)
 
     def test_config_changed_elsewhere_during_the_resync_is_not_cleared_but_synced_again(self):
@@ -285,15 +285,12 @@ class LoadAbortWaitsForResyncTests(G1Base):
         path = write_config_file(self.root / "candidate_a.json", config)
         with async_world(self.root) as (world, controller):
             window = world.window
-            # 造 B / A：命令槽位被占时改一次线位，配置变 B，controller 仍是 A。
-            blocker = threading.Event()
-            started = SimMainWindow._start_sim_hardware_command(
-                window, lambda: blocker.wait(10), lambda _r: None, lambda _m: None, "占位命令",
-            )
-            self.assertTrue(started)
-            edit_line(window, "slm_enable_line", LINE_13)
-            blocker.set()
-            self.assertTrue(wait_for_qt_condition(lambda: window._sim_hardware_command_thread is None))
+            # 模拟旧版留下的 B / A 不一致；忙时编辑现在会被拒绝。
+            changed = daq_config(BASE_DEVICE)
+            changed.slm_enable_line = LINE_13
+            window.sim_app_config.daq = changed
+            window._init_daq_module_from_config()
+            SimMainWindow._submit_sim_config_snapshot(window)
             settle_writer(window)
             self.assertEqual(window.sim_app_config.daq.slm_enable_line, LINE_13)
             self.assertEqual(controller.daq_config.slm_enable_line, BASE_LINE_0)

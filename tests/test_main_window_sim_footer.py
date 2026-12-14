@@ -30,6 +30,62 @@ class SimFooterHarmonizationTests(unittest.TestCase):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         load_windows_gui_fonts()
 
+    def test_config_button_shares_tab_row_and_calls_existing_handlers(self):
+        host = QtWidgets.QWidget()
+        self.addCleanup(host.close)
+        calls = []
+        host.btn_loadConfigureSettings_function = lambda: calls.append("load")
+        host.btn_saveConfigureSettings_function = lambda: calls.append("save")
+        SimMainWindow._build_content(host)
+        SimMainWindow._install_config_menu(host)
+        host.show()
+        self.app.processEvents()
+
+        self.assertIsNone(host.layout().menuBar())
+        tabs = host.ui.tabWidget_simConfiguration
+        bar = tabs.tabBar()
+        button = tabs.cornerWidget(QtCore.Qt.TopRightCorner)
+        self.assertIsInstance(button, QtWidgets.QPushButton)
+        self.assertTrue(button.isVisible())
+        self.assertEqual(button.text(), "配置")
+        self.assertGreaterEqual(button.geometry().left(), bar.geometry().right())
+        self.assertLessEqual(button.geometry().top(), bar.geometry().bottom())
+        self.assertFalse(hasattr(host.ui, "btn_loadConfigureSettingsMain"))
+        self.assertFalse(hasattr(host.ui, "btn_saveConfigureSettingsMain"))
+        menu = button.menu()
+        load, save = menu.actions()
+        self.assertEqual([load.text(), save.text()], ["导入配置", "导出配置"])
+        load.trigger()
+        save.trigger()
+        self.assertEqual(calls, ["load", "save"])
+
+    def test_initial_height_only_scrolls_when_needed(self):
+        host = QtWidgets.QWidget()
+        self.addCleanup(host.close)
+        host.btn_loadConfigureSettings_function = lambda: None
+        host.btn_saveConfigureSettings_function = lambda: None
+        SimMainWindow._build_content(host)
+        host._content_widget = lambda: host.sim_content_widget
+        SimMainWindow._install_config_menu(host)
+        host.resize(900, 600)
+        host.show()
+        self.app.processEvents()
+
+        SimMainWindow._fit_initial_window_height(host, available_height=4000)
+        self.app.processEvents()
+        area = host.sim_scroll_area
+        fit = host.height()
+        self.assertEqual(area.verticalScrollBar().maximum(), 0)
+        self.assertEqual(area.horizontalScrollBar().maximum(), 0)
+        host.resize(host.width(), fit - 1)
+        self.app.processEvents()
+        self.assertGreater(area.verticalScrollBar().maximum(), 0)
+
+        SimMainWindow._fit_initial_window_height(host, available_height=fit - 50)
+        self.app.processEvents()
+        self.assertEqual(host.height(), fit - 50)
+        self.assertGreater(area.verticalScrollBar().maximum(), 0)
+
     def test_sim_camera_connection_sits_above_sim_configuration(self):
         host = QtWidgets.QWidget()
         self.addCleanup(host.close)
@@ -50,6 +106,25 @@ class SimFooterHarmonizationTests(unittest.TestCase):
         for upper, lower in zip(rectangles, rectangles[1:]):
             self.assertLess(upper.bottom(), lower.top())
         self.assertTrue(ui.grp_hardvareConnection_sCMOS.isAncestorOf(ui.btn_sCMOS_live))
+
+    def test_daq_tab_has_room_for_every_control_and_no_red_selector(self):
+        host = QtWidgets.QWidget()
+        self.addCleanup(host.close)
+        SimMainWindow._build_content(host)
+        ui = host.ui
+        host.show()
+        ui.tabWidget_simConfiguration.setCurrentWidget(ui.tab_sim_daq)
+        self.app.processEvents()
+
+        self.assertFalse(hasattr(ui, "cmb_main_red_laser"))
+        self.assertFalse(hasattr(ui, "lbl_main_red_laser"))
+        self.assertIsInstance(ui.cmb_main_daq_laser_red, QtWidgets.QComboBox)
+        self.assertEqual(ui.tab_sim_daq.verticalScrollBar().maximum(), 0)
+        self.assertEqual(ui.tab_sim_daq.horizontalScrollBar().maximum(), 0)
+        viewport = ui.tab_sim_daq.viewport()
+        for control in (ui.cmb_main_daq_laser_red, ui.btn_main_daq_test):
+            rect = QtCore.QRect(control.mapTo(viewport, QtCore.QPoint()), control.size())
+            self.assertTrue(viewport.rect().contains(rect), control.objectName())
 
     def test_main_ui_hosts_connection_and_live_ui_hosts_all_camera_settings(self):
         from sim_control.live_view import SimLiveViewWindow
@@ -78,7 +153,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
                 # 和 SimMainWindow 一样建窗口内容（SIM 面板、滚动区、窗口样式表），self.ui.panel_sim 是面板。
                 SimMainWindow._build_content(self)
                 self.raw_acquire_calls = []
-                # _build_... 现按本机红光（默认 638）填充波长下拉并接红光切换下拉。
+                # _build_... 现按本机红光（默认 638）填充波长下拉。
                 self.sim_app_config = types.SimpleNamespace(red_laser_nm=638)
 
             def _reset_immediate_ro_dropdown(self):
@@ -86,9 +161,6 @@ class SimFooterHarmonizationTests(unittest.TestCase):
 
             def _update_immediate_ro_dropdown_tooltip(self, text=None):
                 SimMainWindow._update_immediate_ro_dropdown_tooltip(self, text)
-
-            def _on_main_red_laser_changed(self, *_args):
-                pass
 
             def on_immediate_ro_changed(self, _index=None):
                 pass
@@ -129,7 +201,7 @@ class SimFooterHarmonizationTests(unittest.TestCase):
                 super().__init__()
                 # 和 SimMainWindow 一样建窗口内容（SIM 面板、滚动区、窗口样式表），self.ui 是 SIM 面板的 Ui 对象。
                 SimMainWindow._build_content(self)
-                # _build_... 现按本机红光（默认 638）填充波长下拉并接红光切换下拉。
+                # _build_... 现按本机红光（默认 638）填充波长下拉。
                 self.sim_app_config = types.SimpleNamespace(red_laser_nm=638)
 
             def _reset_immediate_ro_dropdown(self):
@@ -137,9 +209,6 @@ class SimFooterHarmonizationTests(unittest.TestCase):
 
             def _update_immediate_ro_dropdown_tooltip(self, text=None):
                 SimMainWindow._update_immediate_ro_dropdown_tooltip(self, text)
-
-            def _on_main_red_laser_changed(self, *_args):
-                pass
 
             def on_immediate_ro_changed(self, index=None):
                 activated_calls.append(index)
@@ -265,9 +334,6 @@ class SimFooterHarmonizationTests(unittest.TestCase):
 
             def _update_immediate_ro_dropdown_tooltip(self, text=None):
                 SimMainWindow._update_immediate_ro_dropdown_tooltip(self, text)
-
-            def _on_main_red_laser_changed(self, *_args):
-                pass
 
             def on_immediate_ro_changed(self, _index=None):
                 pass

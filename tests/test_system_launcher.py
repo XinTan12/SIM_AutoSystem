@@ -238,29 +238,19 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(before, {}, "没有新建配置文件夹，也没有临时文件")
         self.assert_lock_released(FLM_CONFIG)
 
-    def test_declining_the_red_laser_confirmation_exits_with_1(self):
-        self.write(MF_CONFIG, payload("microfluidics", 647, selected_laser_nm=647))
-        before = self.snapshot()
-        ui = FakeUi(answers=[False])
+    def test_mismatched_red_laser_refuses_both_entries_without_writes(self):
+        for system, path, wrong_red in ((MICROFLUIDICS, MF_CONFIG, 647), (FLM, FLM_CONFIG, 638)):
+            with self.subTest(system=system.key):
+                self.write(path, payload(system.key, wrong_red, selected_laser_nm=wrong_red))
+                before = self.snapshot()
+                ui = FakeUi()
 
-        exit_code = self.run_launcher(MICROFLUIDICS, ui)
-
-        self.assertEqual(exit_code, launcher.EXIT_DECLINED)
-        self.assertEqual(ui.kinds(), ["confirm"])
-        self.assertIn("647 nm", ui.calls[0][1])
-        self.assert_not_started(before)
-        self.assert_lock_released(MF_CONFIG)
-
-    def test_accepted_red_laser_confirmation_continues_to_the_window(self):
-        self.write(MF_CONFIG, payload("microfluidics", 647, selected_laser_nm=647))
-        ui = FakeUi(answers=[True])
-
-        exit_code = self.run_launcher(MICROFLUIDICS, ui)
-
-        self.assertEqual(exit_code, 7)
-        self.assertEqual(ui.kinds(), ["confirm"])
-        self.assertEqual(len(self.windows), 1)
-        self.assertEqual(self.windows[0].context.config.red_laser_nm, 647)
+                self.assertEqual(self.run_launcher(system, ui), launcher.EXIT_REFUSED)
+                self.assertEqual(ui.kinds(), ["refuse"])
+                self.assertIn(f"{wrong_red} nm", ui.calls[0][1])
+                self.assertIn(f"{system.red_laser_nm} nm", ui.calls[0][1])
+                self.assert_not_started(before)
+                self.assert_lock_released(path)
 
     def test_accepting_a_new_flm_config_creates_it_from_code_defaults(self):
         ui = FakeUi(answers=[True])

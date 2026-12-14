@@ -268,11 +268,14 @@ class SimulatedCameraAdapter:
         readout_s = max(0.00025, (int(config.roi_height) / 2048.0) * 0.010)
         cyclic_s = readout_s + 0.001
         min_tb_s = 0.00025
+        min_trigger_interval_s = cyclic_s
         timing_result = calculate_camera_trigger_gap(
             exposure_us=config.exposure_us,
             readout_s=readout_s,
             cyclic_s=cyclic_s,
             min_tb_s=min_tb_s,
+            min_trigger_interval_s=min_trigger_interval_s,
+            trigger_active="level",
         )
         return {
             "camera_model": "Simulated ORCA-Fusion BT",
@@ -282,6 +285,8 @@ class SimulatedCameraAdapter:
             "timing_readout_time_s": readout_s,
             "timing_cyclic_trigger_period_s": cyclic_s,
             "timing_min_trigger_blanking_s": min_tb_s,
+            "timing_min_trigger_interval_s": min_trigger_interval_s,
+            "timing_trigger_active": "level",
             **timing_result,
             "simulation": True,
         }

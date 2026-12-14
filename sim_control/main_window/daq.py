@@ -13,10 +13,11 @@ import time
 from threading import Event
 from sim_control.config_store import app_config_from_dict, app_config_to_dict
 from sim_control.daq_testing import DaqTestRunner, _PulseTestWorker, build_daq_test_target_items
-from sim_control.gui import populate_daq_line_combos, read_daq_config_from_line_combos
+from sim_control.gui import read_daq_config_from_line_combos
 from sim_control.models import LASER_ROLE_MAP
 from sim_control.main_window.helpers import _ConnectWorker, _GuiCallbackBridge
 from sim_control.main_window.settings import _LoadSession
+from sim_control.waveform import parse_line_name, validate_daq_line_config
 
 
 logger = logging.getLogger(__name__)
@@ -311,6 +312,8 @@ class DaqMixin:
         if getattr(self, "_daq_controls_unsynced", False) is True or SimMainWindow._daq_controller_unsynced(self):
             return
         SimMainWindow._restore_capture_controls(self)
+        if SimMainWindow._current_daq_inventory(self) is None:
+            SimMainWindow._queue_visible_daq_inventory(self)
         label = getattr(getattr(self, "ui", None), "lbl_main_daq_status", None)
         if label is not None:
             label.setText("DAQ configuration applied.")
@@ -321,7 +324,7 @@ class DaqMixin:
 
         控件（``*_main_daq_*`` 前缀）已由 CellSorting_ui 在 Z-Scan 组与 Recon 组之间静态定义：
         设备下拉 + Refresh、8 路 TTL 线位下拉（2 列）、测试目标下拉 + Test 按钮、状态标签。
-        设备/线位的真实枚举走 Refresh（按需 ensure_sim_runtime 用 controller 共享 daq_adapter）；
+        打开 DAQ 页或点击 Refresh 时枚举真实设备/线位，使用 controller 共享的 daq_adapter；
         诊断测试在后台 ``_PulseTestWorker`` 执行、可取消，启动前做 immediate-live/preview 安全互锁。
         """
         group = getattr(self.ui, "grp_daq", None)
@@ -338,7 +341,11 @@ class DaqMixin:
         self._main_daq_refresh_thread = None
         self._main_daq_refresh_worker = None
         self._main_daq_refresh_bridge = None
-        # 角色 -> 线位下拉 映射（供 read_daq_config_from_line_combos / populate_daq_line_combos 复用）。
+        self._main_daq_inventory = None
+        self._daq_inventory_timer = QTimer(self)
+        self._daq_inventory_timer.setSingleShot(True)
+        self._daq_inventory_timer.timeout.connect(lambda: SimMainWindow._discover_visible_daq(self))
+        # 角色 -> 线位下拉映射。
         self.main_daq_line_combos = {
             "slm_enable_line": self.ui.cmb_main_daq_slm_enable,
             "slm_trigger_line": self.ui.cmb_main_daq_slm_trigger,
@@ -363,35 +370,25 @@ class DaqMixin:
             combo.currentTextChanged.connect(self.on_main_daq_setting_changed)
         self.ui.btn_main_daq_test.clicked.connect(lambda _checked=False: self.on_main_daq_test_clicked())
         self._daq_module_wired = True
+        tabs = getattr(self.ui, "tabWidget_simConfiguration", None)
+        if tabs is not None:
+            tabs.currentChanged.connect(lambda _index: SimMainWindow._queue_visible_daq_inventory(self))
 
     def _init_daq_module_from_config(self):
-        """从 ``self.sim_app_config.daq`` 填充 DAQ 控件（blockSignals 防回环）。
-
-        启动不查硬件：每个线位下拉只放配置当前线名（单项占位）、设备下拉放配置设备名，
-        测试目标下拉按当前配置构建；用户点 Refresh 才枚举真实设备/线位。
-        """
+        """回填已应用映射，保留已发现的候选项，不选用替代线位。"""
         if not hasattr(self.ui, "cmb_main_daq_device"):
             return
         daq = self.sim_app_config.daq
+        inventory = SimMainWindow._current_daq_inventory(self)
+        locked = SimMainWindow._aotf_config(self) is not None
         device = self.ui.cmb_main_daq_device
-        device.blockSignals(True)
-        try:
-            device.clear()
-            if str(daq.device_name):
-                device.addItem(str(daq.device_name))
-                device.setCurrentText(str(daq.device_name))
-        finally:
-            device.blockSignals(False)
+        devices = tuple(inventory) if inventory is not None and not locked else ()
+        lines = inventory.get(daq.device_name, ()) if inventory is not None and not locked else ()
+        SimMainWindow._fill_daq_choices(device, daq.device_name, devices)
         for role, combo in self.main_daq_line_combos.items():
-            line_name = str(getattr(daq, role, "") or "")
-            combo.blockSignals(True)
-            try:
-                combo.clear()
-                if line_name:
-                    combo.addItem(line_name)
-                    combo.setCurrentText(line_name)
-            finally:
-                combo.blockSignals(False)
+            SimMainWindow._fill_daq_choices(combo, getattr(daq, role), lines)
+        if inventory is None and getattr(self, "_daq_module_wired", False):
+            SimMainWindow._queue_visible_daq_inventory(self)
         if SimMainWindow._aotf_config(self) is not None:
             # A calibrated machine is not a general-purpose pulse generator.
             # A DAQ refresh must never move its AO and gate map to another device.
@@ -399,6 +396,62 @@ class DaqMixin:
             for combo in self.main_daq_line_combos.values():
                 combo.setEnabled(False)
         self._refresh_main_daq_test_targets()
+
+    @staticmethod
+    def _fill_daq_choices(combo, current, choices):
+        """Keep an unavailable configured value visible, not as a selectable alternative."""
+        previous = combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItems(list(choices))
+            if current:
+                if current not in choices:
+                    index = combo.count()
+                    combo.addItem(current)
+                    item = combo.model().item(index)
+                    item.setEnabled(False)
+                combo.setCurrentText(current)
+        finally:
+            combo.blockSignals(previous)
+
+    def _current_daq_inventory(self):
+        cache = getattr(self, "_main_daq_inventory", None)
+        adapter = getattr(getattr(self, "sim_acquisition_controller", None), "daq_adapter", None)
+        if cache is not None and cache[0] is adapter:
+            return cache[1]
+        return None
+
+    def _queue_visible_daq_inventory(self):
+        tabs = getattr(self.ui, "tabWidget_simConfiguration", None)
+        page = getattr(self.ui, "tab_sim_daq", None)
+        if (tabs is None or page is None or tabs.currentWidget() is not page
+                or getattr(self, "_sim_stage_position_closing", False)):
+            return
+        if not self._daq_inventory_timer.isActive():
+            self._daq_inventory_timer.start(0)
+
+    def _discover_visible_daq(self):
+        if getattr(self, "_sim_stage_position_closing", False):
+            return
+        tabs = self.ui.tabWidget_simConfiguration
+        if tabs.currentWidget() is not self.ui.tab_sim_daq:
+            return
+        if getattr(self, "_main_daq_refresh_thread", None) is not None:
+            return
+        if SimMainWindow._sim_runtime_busy(self) or SimMainWindow._sim_alignment_engaged(self):
+            self._daq_inventory_timer.start(250)
+            return
+        if not (SimMainWindow._daq_controls_locked(self) or SimMainWindow._daq_controller_unsynced(self)):
+            SimMainWindow._enumerate_main_daq_inventory(self)
+
+    def _main_daq_inventory_block_reason(self):
+        inventory = SimMainWindow._current_daq_inventory(self)
+        if inventory is None:
+            return None
+        daq = self.sim_app_config.daq
+        if not set(daq.line_map().values()).issubset(inventory.get(daq.device_name, ())):
+            return "Configured DAQ output lines are unavailable. Check the device and wiring, then click Refresh."
+        return None
 
     def _refresh_main_daq_test_targets(self):
         """按当前 DAQ 配置重建测试目标下拉（保留当前选中项，按 itemData 比较）。"""
@@ -430,6 +483,7 @@ class DaqMixin:
                 combo.count() > 0
                 and getattr(self, "_daq_test_thread", None) is None
                 and not SimMainWindow._daq_controls_locked(self)
+                and not SimMainWindow._main_daq_inventory_block_reason(self)
             )
 
     def _daq_test_role_for_wavelength(self, wavelength_nm):
@@ -483,96 +537,78 @@ class DaqMixin:
         if getattr(self, "_daq_controls_unsynced", False) is True or SimMainWindow._daq_controller_unsynced(self):
             SimMainWindow._retry_daq_sync(self)
             return
-        adapter = self._shared_main_daq_adapter()
+        return SimMainWindow._enumerate_main_daq_inventory(self)
+
+    def _enumerate_main_daq_inventory(self):
+        """Query actual routable DO lines; results are presentation only."""
+        if getattr(self, "_main_daq_refresh_thread", None) is not None or SimMainWindow._sim_runtime_busy(self):
+            return
+        adapter = SimMainWindow._shared_main_daq_adapter(self)
         if adapter is None:
             return
-        current = self.ui.cmb_main_daq_device.currentText().strip() or str(self.sim_app_config.daq.device_name)
-        backend = getattr(self.sim_app_config, "backend", None)
-        if (
-            SimMainWindow._async_sim_hardware_available(self)
-            and backend is not None
-            and not bool(getattr(backend, "simulation_mode", True))
-        ):
-            if getattr(self, "_main_daq_refresh_thread", None) is not None:
+        daq = self.sim_app_config.daq
+        current = daq.device_name
+        pinned = SimMainWindow._aotf_config(self) is not None
+
+        def _query():
+            devices = adapter.list_devices(default_device=current)
+            return {
+                device: tuple(adapter.list_port0_lines(device_name=device, default_device=device))
+                for device in devices if not pinned or device == current
+            }
+
+        def _success(inventory):
+            if (getattr(self, "_sim_stage_position_closing", False)
+                    or SimMainWindow._daq_controls_locked(self)
+                    or getattr(self.sim_acquisition_controller, "daq_adapter", None) is not adapter):
                 return
+            self._main_daq_inventory = (adapter, inventory)
+            self._init_daq_module_from_config()
+            daq_now = self.sim_app_config.daq
+            device = daq_now.device_name
+            lines = inventory.get(device, ())
+            missing = set(daq_now.line_map().values()).difference(lines)
+            if pinned:
+                status = ("AOTF: configured lines found. Wiring locked." if not missing
+                          else "AOTF: verify configured DAQ and lines. Wiring unchanged.")
+            elif device not in inventory:
+                detected = ", ".join(inventory) or "-"
+                status = f"Configured DAQ {device} not found. Detected: {detected}. Wiring unchanged."
+            elif missing:
+                status = f"{device}: configured lines unavailable: {', '.join(sorted(missing))}."
+            else:
+                status = f"{device}: {len(lines)} available port0 output lines."
+            self.ui.lbl_main_daq_status.setText(status)
 
-            def _fn():
-                devices = list(adapter.list_devices(default_device=current or "Dev1"))
-                selected = current if current in devices else (devices[0] if devices else "")
-                lines = (
-                    list(adapter.list_port0_lines(device_name=selected, default_device=selected))
-                    if selected
-                    else []
-                )
-                return {"devices": devices, "selected": selected, "lines": lines}
-
-            def _success(payload):
-                devices = list(payload.get("devices", []))
-                selected = str(payload.get("selected", ""))
-                self._apply_main_daq_devices(devices, selected)
-                if devices and selected and payload.get("lines"):
-                    self._apply_main_daq_lines(payload["lines"], selected)
-
-            return self._start_main_daq_refresh(_fn, _success)
+        if SimMainWindow._daq_sync_uses_async_command(self):
+            return self._start_main_daq_refresh(_query, _success)
         try:
-            devices = adapter.list_devices(default_device=current or "Dev1")
+            _success(_query())
         except Exception as exc:
-            self.ui.lbl_main_daq_status.setText(f"DAQ device query failed: {exc}")
-            return
-        selected = current if current in devices else (devices[0] if devices else "")
-        self._apply_main_daq_devices(devices, selected)
-        if not devices:
-            self.ui.lbl_main_daq_status.setText("No NI DAQ devices detected.")
-            return
-        self._refresh_main_daq_lines()
+            self.ui.lbl_main_daq_status.setText(f"DAQ query failed: {exc}")
 
     def _refresh_main_daq_lines(self):
-        """按当前设备枚举 port0 线位灌入 8 个角色下拉（复用 populate_daq_line_combos）。"""
-        if SimMainWindow._manual_capture_owns_hardware(self):
-            return
-        if getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._daq_controls_locked(self):
-            # 设备下拉框改值的路径：关窗后、等 Load 硬件结果、控件没同步成功、补同步没做完时都只从配置重填。
+        """Explicit device selection; discovery never switches the configured card."""
+        if SimMainWindow._main_daq_edit_blocked(self):
             SimMainWindow._refill_main_daq_controls_from_config(self, mark_unsynced=False)
             return
-        if SimMainWindow._sim_alignment_engaged(self):
-            self._init_daq_module_from_config()
-            SimMainWindow._block_during_sim_alignment(self)
+        device = self.ui.cmb_main_daq_device.currentText().strip()
+        daq = self.sim_app_config.daq
+        if device == daq.device_name:
             return
-        adapter = self._shared_main_daq_adapter()
-        if adapter is None:
-            return
-        selected_device = self.ui.cmb_main_daq_device.currentText().strip() or str(self.sim_app_config.daq.device_name)
-        backend = getattr(self.sim_app_config, "backend", None)
-        if (
-            SimMainWindow._async_sim_hardware_available(self)
-            and backend is not None
-            and not bool(getattr(backend, "simulation_mode", True))
-        ):
-            if getattr(self, "_main_daq_refresh_thread", None) is not None:
-                return
-
-            def _fn():
-                return list(
-                    adapter.list_port0_lines(
-                        device_name=selected_device,
-                        default_device=selected_device,
-                    )
-                )
-
-            return self._start_main_daq_refresh(
-                _fn,
-                lambda lines: self._apply_main_daq_lines(lines, selected_device),
-            )
+        inventory = SimMainWindow._current_daq_inventory(self) or {}
         try:
-            lines = adapter.list_port0_lines(device_name=selected_device, default_device=selected_device)
-        except Exception as exc:
-            self.ui.lbl_main_daq_status.setText(f"DAQ line query failed: {exc}")
+            replacements = {}
+            for role, line in daq.line_map().items():
+                _, port, index = parse_line_name(line)
+                replacements[role] = f"{device}/port{port}/line{index}"
+            if not set(replacements.values()).issubset(inventory.get(device, ())):
+                raise ValueError(f"{device}: current channel numbers do not fit the available output lines.")
+            candidate = type(daq)(device_name=device, **replacements)
+        except ValueError as exc:
+            SimMainWindow._reject_main_daq_edit(self, str(exc))
             return
-        if not selected_device or not lines:
-            if selected_device:
-                self.ui.lbl_main_daq_status.setText(f"No DAQ lines available for {selected_device}.")
-            return
-        self._apply_main_daq_lines(lines, selected_device)
+        SimMainWindow._apply_main_daq_edit(self, candidate)
 
     def _start_main_daq_refresh(self, operation, on_success):
         if getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._daq_controls_locked(self):
@@ -631,110 +667,89 @@ class DaqMixin:
         thread.deleteLater()
         SimMainWindow.update_sim_slm_controls(self)
 
-    def _apply_main_daq_devices(self, devices, selected):
-        if SimMainWindow._aotf_config(self) is not None:
-            if self.sim_app_config.daq.device_name not in devices:
-                self.ui.lbl_main_daq_status.setText("AOTF: configured DAQ not found. Wiring unchanged.")
-            return
-        devices = list(devices or [])
-        self.ui.cmb_main_daq_device.blockSignals(True)
-        try:
-            self.ui.cmb_main_daq_device.clear()
-            self.ui.cmb_main_daq_device.addItems(devices)
-            if selected:
-                self.ui.cmb_main_daq_device.setCurrentText(str(selected))
-        finally:
-            self.ui.cmb_main_daq_device.blockSignals(False)
-
-    def _apply_main_daq_lines(self, lines, selected_device):
-        if SimMainWindow._aotf_config(self) is not None:
-            pinned = self.sim_app_config.daq
-            if selected_device == pinned.device_name and set(pinned.line_map().values()).issubset(lines or ()):
-                self.ui.lbl_main_daq_status.setText("AOTF: configured lines found. Wiring locked.")
-            else:
-                self.ui.lbl_main_daq_status.setText("AOTF: verify configured DAQ and lines. Wiring unchanged.")
-            self._init_daq_module_from_config()
-            return
-        lines = list(lines or [])
-        if not selected_device or not lines:
-            if selected_device:
-                self.ui.lbl_main_daq_status.setText(
-                    f"No DAQ lines available for {selected_device}."
-                )
-            return
-        current_values = {role: combo.currentText() for role, combo in self.main_daq_line_combos.items()}
-        populate_daq_line_combos(
-            self.main_daq_line_combos,
-            lines,
-            current_values,
-            self.sim_app_config.daq,
-            selected_device,
+    def _main_daq_edit_blocked(self):
+        return (
+            getattr(self, "_loading_configure_settings", False)
+            or getattr(self, "_sim_stage_position_closing", False)
+            or not getattr(self, "_daq_module_wired", False)
+            or SimMainWindow._aotf_config(self) is not None
+            or SimMainWindow._daq_controls_locked(self)
+            or SimMainWindow._daq_controller_unsynced(self)
+            or SimMainWindow._manual_capture_owns_hardware(self)
+            or SimMainWindow._sim_runtime_busy(self)
+            or SimMainWindow._block_during_sim_alignment(self)
         )
-        self.on_main_daq_setting_changed()
+
+    def _reject_main_daq_edit(self, message):
+        self._init_daq_module_from_config()
+        self.ui.lbl_main_daq_status.setText(f"DAQ configuration unchanged: {message}")
 
     def on_main_daq_setting_changed(self, *_):
-        """DAQ 线位/设备改值 → 写回 daq 配置 + 落盘 + 同步 controller + 重建测试项 + 刷新摘要。"""
-        if getattr(self, "_loading_configure_settings", False) or SimMainWindow._manual_capture_owns_hardware(self):
+        """Commit a user edit only after validation and controller acceptance."""
+        if getattr(self, "_loading_configure_settings", False) or not getattr(self, "_daq_module_wired", False):
             return
-        if not getattr(self, "_daq_module_wired", False):
-            return
-        if SimMainWindow._aotf_config(self) is not None:
-            self._init_daq_module_from_config()
-            return
-        if getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._daq_controls_locked(self):
-            # 关窗后、等 Load 的硬件结果、DAQ 控件没同步成功、补同步没做完：改动一律还原成配置里的值，不写配置、不派发命令。
+        if SimMainWindow._main_daq_edit_blocked(self):
             SimMainWindow._refill_main_daq_controls_from_config(self, mark_unsynced=False)
             return
-        if SimMainWindow._sim_alignment_engaged(self):
-            self._init_daq_module_from_config()
-            SimMainWindow._block_during_sim_alignment(self)
-            return
         try:
-            daq_config = read_daq_config_from_line_combos(
+            config = read_daq_config_from_line_combos(
                 self.main_daq_line_combos,
-                device_name=self.ui.cmb_main_daq_device.currentText(),
+                device_name=self.sim_app_config.daq.device_name,
             )
-        except ValueError:
-            self._refresh_main_daq_test_targets()
+            inventory = SimMainWindow._current_daq_inventory(self)
+            if inventory is not None:
+                old_lines = self.sim_app_config.daq.line_map()
+                available = inventory.get(config.device_name, ())
+                for role, line in config.line_map().items():
+                    if line != old_lines[role] and line not in available:
+                        raise ValueError(f"DAQ output line unavailable: {line}")
+        except ValueError as exc:
+            SimMainWindow._reject_main_daq_edit(self, str(exc))
             return
-        self.sim_app_config.daq = daq_config
+        SimMainWindow._apply_main_daq_edit(self, config)
+
+    def _apply_main_daq_edit(self, candidate):
+        if candidate == self.sim_app_config.daq:
+            return
         try:
-            SimMainWindow._submit_sim_config_snapshot(self)
-        except Exception as exc:
-            print(f"SIM daq config save failed: {exc}")
+            validate_daq_line_config(candidate)
+        except ValueError as exc:
+            SimMainWindow._reject_main_daq_edit(self, str(exc))
+            return
         controller = getattr(self, "sim_acquisition_controller", None)
-        if controller is not None:
-            backend = getattr(self.sim_app_config, "backend", None)
-            if (
-                SimMainWindow._async_sim_hardware_available(self)
-                and backend is not None
-                and not bool(getattr(backend, "simulation_mode", True))
-            ):
-                config_snapshot = copy.copy(self.sim_app_config.daq)
 
-                def _daq_applied(_result):
-                    self.ui.lbl_main_daq_status.setText("DAQ configuration applied.")
+        def _applied(_result=None):
+            self.sim_app_config.daq = candidate
+            self._init_daq_module_from_config()
+            self.ui.lbl_main_daq_status.setText("DAQ configuration applied.")
+            try:
+                SimMainWindow._submit_sim_config_snapshot(self)
+            except Exception as exc:
+                self.ui.lbl_main_daq_status.setText(f"DAQ configuration applied, but save failed: {exc}")
+            if getattr(self, "_sim_slm_needs_daq_reset", False):
+                self.update_sim_slm_controls()
+            refresh_summary = getattr(self, "refresh_sim_settings_summary", None)
+            if callable(refresh_summary):
+                refresh_summary()
 
-                def _daq_apply_error(message):
-                    print(f"SIM apply_daq_config failed: {message}")
-                    self.ui.lbl_main_daq_status.setText(f"DAQ configuration failed: {message}")
+        def _failed(message):
+            SimMainWindow._reject_main_daq_edit(self, str(message))
 
-                SimMainWindow._start_sim_hardware_command(
-                    self,
-                    lambda: controller.apply_daq_config(config_snapshot),
-                    _daq_applied,
-                    _daq_apply_error,
-                    "DAQ configuration",
-                )
+        if controller is None:
+            _applied()
+        elif SimMainWindow._daq_sync_uses_async_command(self):
+            started = SimMainWindow._start_sim_hardware_command(
+                self, lambda: controller.apply_daq_config(candidate), _applied, _failed, "DAQ configuration"
+            )
+            if not started:
+                _failed("SIM hardware is busy.")
+        else:
+            try:
+                controller.apply_daq_config(candidate)
+            except Exception as exc:
+                _failed(exc)
             else:
-                try:
-                    controller.apply_daq_config(self.sim_app_config.daq)
-                except Exception as exc:
-                    print(f"SIM apply_daq_config failed: {exc}")
-        self._refresh_main_daq_test_targets()
-        refresh_summary = getattr(self, "refresh_sim_settings_summary", None)
-        if callable(refresh_summary):
-            refresh_summary()
+                _applied()
 
     def _set_main_daq_inputs_enabled(self, enabled):
         """启用/禁用 DAQ 模块输入控件（测试按钮除外，运行期作取消按钮保持可点）。
@@ -792,6 +807,10 @@ class DaqMixin:
         # 2) 与 SIM9 采集互斥。
         if getattr(self, "sim_acquisition_in_progress", False):
             qw.QMessageBox.information(self, "DAQ Test", "SIM9 acquisition is running. Please test DAQ later.")
+            return
+        inventory_block = SimMainWindow._main_daq_inventory_block_reason(self)
+        if inventory_block:
+            self.ui.lbl_main_daq_status.setText(inventory_block)
             return
         target_id = self.ui.cmb_main_daq_test_target.currentData()
         if not target_id:

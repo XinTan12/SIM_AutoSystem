@@ -1,6 +1,8 @@
 # KA3005PS LED 控制与验收
 
-主 GUI 使用“SIM9帧采集”右侧上下两个按钮：上方为“LED连接”/“断开LED”，下方为 LED 输出开关。默认工作预设为 **2.70 V / 0.300 A / OVP 开启 / OCP 开启**，保存在本系统配置文件（微流控 `systems/microfluidics/config/sim_control_config.json`，FLM `systems/flm/config/sim_control_config.json`）的 `led_power` 段；修改后重启 GUI 生效。点击连接时自动串口匹配唯一 USB `0416:5011`，9600/8N1、无流控；也可配置明确端口。
+SIM-微流控主 GUI 使用“SIM9帧采集”右侧上下两个按钮：上方为“LED连接”/“断开LED”，下方为 LED 输出开关。默认工作预设为 **2.70 V / 0.300 A / OVP 开启 / OCP 开启**，保存在微流控配置文件（`systems/microfluidics/config/sim_control_config.json`）的 `led_power` 段；修改后重启 GUI 生效。点击连接时自动串口匹配唯一 USB `0416:5011`，9600/8N1、无流控；也可配置明确端口。
+
+SIM-FLM 不提供 LED 电源控制，也不会启动 LED 控制器；旧配置中的 `led_power` 不会启用此功能。
 
 ## 行为
 

@@ -142,6 +142,11 @@ class MainWindowSplitTests(unittest.TestCase):
             for dialog in dialogs:
                 dialog.assert_not_called()
 
+    def test_daq_red_laser_label_is_638(self):
+        with self._main_window() as window:
+            self.assertEqual(window.ui.lbl_main_daq_laser_red.text(), "Laser 638")
+            self.assertFalse(hasattr(window.ui, "cmb_main_red_laser"))
+
     def test_main_window_is_a_sim_main_window(self):
         self.assertTrue(issubclass(self.main.MainWindow, SimMainWindow))
 

@@ -1,4 +1,4 @@
-"""SIM 主界面：运行环境：后台设备刷新与硬件命令线程、SIM 运行环境（controller、预览）的创建和忙闲互锁、红光切换、运行状态灯和设置摘要。
+"""SIM 主界面：运行环境：后台设备刷新与硬件命令线程、SIM 运行环境（controller、预览）的创建和忙闲互锁、本机波长选项、运行状态灯和设置摘要。
 
 由 ``sim_control.main_window.window.SimMainWindow`` 组合；两套系统（微流控、FLM）共用。
 """
@@ -118,7 +118,7 @@ SimMainWindow = None
 
 
 class RuntimeMixin:
-    """运行环境：后台设备刷新与硬件命令线程、SIM 运行环境（controller、预览）的创建和忙闲互锁、红光切换、运行状态灯和设置摘要。
+    """运行环境：后台设备刷新与硬件命令线程、SIM 运行环境（controller、预览）的创建和忙闲互锁、本机波长选项、运行状态灯和设置摘要。
 
     方法体从微流控主窗口原样搬来；``SimMainWindow`` 把各个混入类组合成完整的主界面。
     """
@@ -301,8 +301,8 @@ class RuntimeMixin:
                     if success:
                         on_success(payload)
                         record.succeeded = True
-                    else:
-                        on_error(payload)
+                    elif record.on_error is not None:
+                        record.on_error(payload)
                 except Exception as exc:
                     print(f"SIM {title} completion handling failed: {exc}")
                 finally:
@@ -312,13 +312,14 @@ class RuntimeMixin:
             def _check_result():
                 if record.claimed or (isinstance(self, QObject) and sip.isdeleted(self)):
                     return
-                # An AOTF command thread that actually exited without publishing
-                # an ACK must not strand the owner or silently transfer to Record.
-                # Check native exit *before* reading state to avoid replacing an
-                # ACK that raced this poll. A slow/blocked worker is still live.
-                if (title.startswith("immediate-live ") and SimMainWindow._aotf_config(self) is not None
-                        and SimMainWindow._sim_hardware_command_thread_exited(thread) and record.is_running):
-                    record.publish_result(False, "AOTF 命令线程未返回结果，须确认关光。")
+                # A worker that exited without an ACK cannot release illumination.
+                # Check native exit first so an ACK that raced the poll still wins.
+                needs_ack = title == "immediate-live stop" or (
+                    title.startswith("immediate-live ") and SimMainWindow._aotf_config(self) is not None
+                )
+                if (needs_ack and SimMainWindow._sim_hardware_command_thread_exited(thread)
+                        and record.is_running):
+                    record.publish_result(False, "照明命令线程未返回结果，须确认关光。")
                 _consume_result()
                 if not record.claimed and getattr(self, "_sim_hardware_command_dispatch", None) is record:
                     QTimer.singleShot(_SIM_HARDWARE_COMMAND_RESULT_POLL_MS, _check_result)
@@ -491,26 +492,46 @@ class RuntimeMixin:
         SimMainWindow._delete_sim_hardware_command_bridge(bridge)
 
     def _defer_aotf_record(self, resume):
-        """Bind a single continuation to the exact Live-off command, never to a timer."""
+        if SimMainWindow._aotf_config(self) is None:
+            return False
+        return SimMainWindow._defer_until_illumination_off(self, resume)
+
+    def _defer_until_illumination_off(self, resume, on_failure=None):
+        """A single continuation belongs to the exact stop ACK, in either laser mode."""
         command = getattr(self, "_sim_hardware_command_dispatch", None)
-        if (SimMainWindow._aotf_config(self) is None or command is None
-                or command.title != "immediate-live stop" or command.after_dark is not None):
+        if (command is None or command.title != "immediate-live stop"
+                or command.after_dark is not None or command.gui_done):
             return False
         owner = self.sim_acquisition_controller
         generation = getattr(self, "_sim_preview_request_generation", 0)
         wavelength = self.sim_app_config.selected_laser_nm
 
+        def still_requested():
+            return (
+                owner is self.sim_acquisition_controller
+                and not getattr(self, "_sim_stage_position_closing", False)
+                and not getattr(self, "_sim_camera_disconnecting", False)
+                and not getattr(self, "_sim_aotf_camera_disconnect_pending", False)
+                and not getattr(self, "_sim_alignment_disconnect_pending", False)
+                and generation == getattr(self, "_sim_preview_request_generation", 0)
+                and wavelength == self.sim_app_config.selected_laser_nm
+            )
+
         def confirmed():
-            if (owner is self.sim_acquisition_controller
-                    and not getattr(self, "_sim_stage_position_closing", False)
-                    and not getattr(self, "_sim_aotf_camera_disconnect_pending", False)
-                    and not getattr(self, "_sim_alignment_disconnect_pending", False)
-                    and generation == getattr(self, "_sim_preview_request_generation", 0)
-                    and wavelength == self.sim_app_config.selected_laser_nm
-                    and not self._immediate_live_active_or_pending()
+            if (still_requested() and not self._immediate_live_active_or_pending()
                     and not SimMainWindow._slm_stop_failed(self)):
                 resume()
 
+        if on_failure is not None:
+            original_error = command.on_error
+
+            def failed(message):
+                if original_error is not None:
+                    original_error(message)
+                if still_requested():
+                    on_failure(message)
+
+            command.on_error = failed
         command.after_dark = confirmed
         return True
 
@@ -571,7 +592,7 @@ class RuntimeMixin:
         self.refresh_sim_camera_devices(show_dialog_on_error=True)
 
     def _sim_runtime_busy(self, *, stopping_illumination=False):
-        """SIM 硬件 worker 是否正忙——忙时拒绝红光切换 / Load 配置，避免 UI/config/硬件状态分裂。
+        """SIM 硬件 worker 是否正忙——忙时拒绝 Load 配置，避免 UI/config/硬件状态分裂。
 
         仅重试关光允许相机单帧任务已经结束但相机仍需重连。实际在途的任务始终互斥。
         """
@@ -604,15 +625,7 @@ class RuntimeMixin:
         )
 
     def _apply_sim_red_laser_options(self, red_laser_nm):
-        """按机器红光波长重建所有"按红光"的 UI 选项（纯 UI，全程 blockSignals，绝不写 selected/不触发安全序列）。
-
-        统一供 启动初始化 / Load / 运行时红光切换 三条路径复用，防各写一套导致顺序漂移：
-          1) 采集波长下拉 ``cmb_sCMOS_laser``：重建项为 ``supported_lasers_for(red)``，保持当前选中
-             槽位 index（原选红光槽位则 currentData 自然变为新红光，供 ``on_sim_camera_setting_changed``
-             经 sync 检测 old≠new）；
-          2) recon 波长下拉 ``cmb_main_recon_wavelength``：重建项，保持选中槽位；
-          3) 红光切换下拉 ``cmb_main_red_laser`` 当前值（防程序化路径与控件分裂）。
-        """
+        """Refresh wavelength-dependent controls from the validated machine configuration."""
         red = int(red_laser_nm)
         wavelengths = supported_lasers_for(red)
         combo = getattr(self.ui, "cmb_sCMOS_laser", None)
@@ -636,13 +649,9 @@ class RuntimeMixin:
             if 0 <= prev_index < recon_combo.count():
                 recon_combo.setCurrentIndex(prev_index)
             recon_combo.blockSignals(False)
-        red_combo = getattr(self.ui, "cmb_main_red_laser", None)
-        if red_combo is not None:
-            idx = red_combo.findData(red)
-            if idx >= 0 and idx != red_combo.currentIndex():
-                red_combo.blockSignals(True)
-                red_combo.setCurrentIndex(idx)
-                red_combo.blockSignals(False)
+        red_label = getattr(self.ui, "lbl_main_daq_laser_red", None)
+        if red_label is not None:
+            red_label.setText(f"Laser {red}")
 
     @pyqtSlot()
     def _on_sim_controller_shutdown_finished(self):
@@ -680,47 +689,6 @@ class RuntimeMixin:
             owner.shutdown()
             return True
         return SimMainWindow._shutdown_complete(owner)
-
-    def _on_main_red_laser_changed(self, *_):
-        """红光机器切换（638↔647）：复用波长变更安全流程，绝不在调 on_sim_camera_setting_changed 前写 selected。
-
-        关键（codex blocking 修复）：
-          - 忙碌互锁（E3d）：任一 SIM worker 活动则拒绝并把控件恢复原值，不做部分写入。
-          - **不提前写 ``config.selected_laser_nm``**（B-1 新形式）：只写 ``red_laser_nm`` + 重建选项，
-            随后调 ``on_sim_camera_setting_changed``——它在入口读旧 selected、经 sync 从 combo 读新
-            selected、比较 old≠new 触发 stop+刷新+重选 RO 安全序列（含 stop 失败硬互锁）。
-        """
-        if getattr(self, "_loading_configure_settings", False):
-            return
-        red_combo = getattr(self.ui, "cmb_main_red_laser", None)
-        if red_combo is None:
-            return
-        new_red = red_combo.currentData()
-        if new_red is None:
-            return
-        new_red = int(new_red)
-        old_red = int(getattr(self.sim_app_config, "red_laser_nm", 638))
-        if new_red == old_red:
-            return
-        alignment_blocked = SimMainWindow._block_during_sim_alignment(self)
-        active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
-        # 重建红光档会移除旧波长，出光中不能再用旧值回显。先结束找样品再改机器档位。
-        if alignment_blocked or self._sim_runtime_busy() or (callable(active_or_pending) and active_or_pending()):
-            if not alignment_blocked:
-                qw.QMessageBox.information(
-                    self,
-                    "Red laser",
-                    "正在使用 SIM 设备。请先结束找样品或等待设备空闲，再切换机器红光档位。",
-                )
-            red_combo.blockSignals(True)
-            idx = red_combo.findData(old_red)
-            if idx >= 0:
-                red_combo.setCurrentIndex(idx)
-            red_combo.blockSignals(False)
-            return
-        self.sim_app_config.red_laser_nm = new_red
-        self._apply_sim_red_laser_options(new_red)
-        self.on_sim_camera_setting_changed()
 
     def ensure_sim_runtime(self):
         if getattr(self, "_sim_stage_position_closing", False):
@@ -860,6 +828,10 @@ class RuntimeMixin:
             shutdown_signal.connect(self._on_sim_preview_shutdown_finished)
         self.sim_runtime_backend_signature = signature
         self.sim_preview_backend_signature = signature
+        if getattr(self, "_main_daq_inventory", None) is not None:
+            # Device lists belong to the previous adapter, not merely its device alias.
+            self._main_daq_inventory = None
+            SimMainWindow._refill_main_daq_controls_from_config(self, mark_unsynced=True)
         if hasattr(self, "sim_stage_position_timer") and not self.sim_stage_position_timer.isActive():
             self.sim_stage_position_timer.start()
 

@@ -48,6 +48,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -68,6 +69,7 @@ qt_serial_port.QSerialPortInfo = NoSerialPorts
 
 # 外围 2：真实硬件 adapter 一构造就记下并报错；仿真后端不该用到它们。
 from sim_control import adapters, stage_adapter
+from sim_control.led_power_controller import LedPowerController
 
 forbidden = []
 
@@ -82,12 +84,14 @@ def forbid(cls):
 
 for real_adapter in (
     adapters.FusionBtCameraAdapter, adapters.KopinSlmAdapter, adapters.NIDaqAdapter,
-    adapters.KoradLedPowerAdapter, stage_adapter.Ti2ZStageAdapter,
+    adapters.KoradLedPowerAdapter, stage_adapter.Ti2ZStageAdapter, LedPowerController,
 ):
     forbid(real_adapter)
 
 # 外围 3：启动器补上临时仓库根、自动选“是”的弹窗、立即返回的事件循环，并记下工厂造出的窗口。
 import systems.launcher as launcher
+
+__EXTRA_SETUP__
 
 real_run = launcher.run
 ui_calls = []
@@ -114,6 +118,10 @@ def wrapped_run(system, window_factory, **kwargs):
     def exec_loop(app):
         # 启动器里的 app 是局部变量，run 返回后 QApplication 会被销毁、窗口跟着崩溃：在这里留一份引用。
         captured["app"] = app
+        try:
+            __EXEC_CHECKS__
+        except Exception:
+            captured["exec_error"] = traceback.format_exc()
         return 0
 
     kwargs.update(repo_root=temp_root, ui=YesUi(), exec_loop=exec_loop)
@@ -125,7 +133,7 @@ launcher.run = wrapped_run
 from systems.flm import app as flm_app
 
 exit_code = flm_app.main(argv=["flm_boundary_test"])
-result = {"exit_code": exit_code, "ui_calls": ui_calls, "modules": sorted(sys.modules), "forbidden": forbidden}
+result = {"exit_code": exit_code, "ui_calls": ui_calls, "modules": sorted(sys.modules), "forbidden": forbidden, "exec_error": captured.get("exec_error")}
 
 from PyQt5 import QtCore, QtTest
 
@@ -139,6 +147,7 @@ if window is not None:
         ui_names=sorted(vars(window.ui)),
         config_path=str(context.config_path),
         config_system=context.config.system,
+        red_laser_label=window.ui.lbl_main_daq_laser_red.text(),
         lock_held_in_factory=captured["lock_held_in_factory"],
         lock_held_after_run=context.config_lock.held,
     )
@@ -161,10 +170,15 @@ def microfluidics_widget_names() -> set[str]:
     return {name for name in names if name != "panel_sim" and not DESIGNER_LAYOUT_WIDGET.fullmatch(name)}
 
 
-def run_flm_main(temp_root: Path) -> dict:
+def run_flm_main(temp_root: Path, *, extra_setup: str = "", exec_checks: str = "") -> dict:
+    from textwrap import dedent, indent
+
+    child_script = CHILD_SCRIPT.replace("__EXTRA_SETUP__", dedent(extra_setup)).replace(
+        "            __EXEC_CHECKS__", indent(dedent(exec_checks).strip() or "pass", " " * 12),
+    )
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONIOENCODING="utf-8")
     completed = subprocess.run(
-        [sys.executable, "-c", CHILD_SCRIPT, str(PROJECT_ROOT), str(temp_root)],
+        [sys.executable, "-c", child_script, str(PROJECT_ROOT), str(temp_root)],
         cwd=str(temp_root),
         env=env,
         capture_output=True,
@@ -175,7 +189,9 @@ def run_flm_main(temp_root: Path) -> dict:
     )
     lines = [line for line in completed.stdout.splitlines() if line.startswith("RESULT ")]
     assert completed.returncode == 0 and lines, f"子进程失败（{completed.returncode}）：\n{completed.stderr[-4000:]}"
-    return json.loads(lines[-1][len("RESULT "):])
+    result = json.loads(lines[-1][len("RESULT "):])
+    assert not result["exec_error"], result["exec_error"]
+    return result
 
 
 def test_flm_main_builds_a_sim_main_window_without_microfluidics_code(tmp_path):
@@ -208,9 +224,13 @@ def test_flm_main_builds_a_sim_main_window_without_microfluidics_code(tmp_path):
     assert sorted(legacy_names & set(result["object_names"])) == []
     assert sorted(legacy_names & set(result["ui_names"])) == []
     assert "panel_sim" in result["ui_names"]
+    led_names = {"grp_sim_led_actions", "layout_sim_led_actions", "btn_led_connect", "btn_led_power"}
+    assert led_names.isdisjoint(result["object_names"])
+    assert led_names.isdisjoint(result["ui_names"])
 
     assert result["config_path"] == str(config_path)
     assert result["config_system"] == "flm"
+    assert result["red_laser_label"] == "Laser 647"
     assert result["lock_held_in_factory"] is True
     assert result["lock_held_after_run"] is False
     assert result["closed"] is True

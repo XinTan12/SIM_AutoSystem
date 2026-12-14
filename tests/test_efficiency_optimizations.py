@@ -802,13 +802,21 @@ class EfficiencyOptimizationTests(unittest.TestCase):
         新语义：先 emit 结果（metadata 标 output_save_status="requested"），再落盘；落盘
         结果经 signal_reconstruction_saved 通知。这里用 async=False 让落盘同步、可断言。
         """
+        import json
         import tempfile
 
         import tifffile
 
         from sim_control.models import AcquisitionBatch, ReconstructionConfig
         from sim_control.pipeline import ReconstructionWorker
+        from sim_control.tiff_timing import dcam_raw_timing_snapshot
 
+        dcam_timing = dcam_raw_timing_snapshot(
+            {"dcam_raw_timing_source": "dcam_property_readback", "timing_readout_time_s": 0.012345678901234567,
+             "timing_min_trigger_blanking_s": 0.0},
+            camera_context={"requested_exposure_us": 1000},
+        )
+        timing = {"acquisition_started_utc": "2026-12-14T09:42:00+00:00", "dcam_timing_raw": dcam_timing}
         stack = np.arange(9 * 2 * 3, dtype=np.uint16).reshape(9, 2, 3)
         reconstruction = np.arange(1 * 4 * 6, dtype=np.float32).reshape(1, 4, 6)
         ready = []
@@ -845,6 +853,7 @@ class EfficiencyOptimizationTests(unittest.TestCase):
                         laser_wavelength_nm=488,
                         exposure_us=1000,
                         pattern_files=[""] * 9,
+                        metadata={"sim9_timing": timing},
                     )
                 )
 
@@ -853,6 +862,9 @@ class EfficiencyOptimizationTests(unittest.TestCase):
             output_path = saved_paths[0]
             self.assertRegex(output_path.name, r"^sim_reconstruction_\d{8}_\d{6}\.tif$")
             saved = tifffile.imread(output_path)
+            with tifffile.TiffFile(output_path) as tiff:
+                stored = json.loads(tiff.pages[0].description)["sim9_timing"]["dcam_timing_raw"]
+                self.assertEqual(stored, dcam_timing)
 
         self.assertEqual(failed, [])
         self.assertEqual(len(ready), 1)

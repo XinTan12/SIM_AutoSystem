@@ -41,7 +41,10 @@ def create_main_window(context: LaunchContext) -> Any:
     from systems import SYSTEMS
 
     foreign = {key: str(info.config_path) for key, info in SYSTEMS.items() if key != context.system.key}
-    return SimMainWindow(config=context.config, config_lock=context.config_lock, foreign_config_paths=foreign)
+    return SimMainWindow(
+        config=context.config, config_lock=context.config_lock, foreign_config_paths=foreign,
+        expected_red_laser_nm=context.system.red_laser_nm,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

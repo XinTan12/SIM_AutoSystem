@@ -122,19 +122,34 @@ class SyncBase(unittest.TestCase):
         return titles
 
     def make_config_b_controller_a(self, world, controller) -> None:
-        """配置 B（slm_enable 在 line13）、controller A（line0）：命令槽位被占时改一次 DAQ 下拉框。"""
+        """Inject an old inconsistent state; busy UI edits no longer create it."""
         window = world.window
-        gate = threading.Event()
-        busy_command(window, gate)
-        edit_line(window, "slm_enable_line", LINE_13)
-        gate.set()
-        wait_slot_empty(window)
+        changed = copy.copy(window.sim_app_config.daq)
+        changed.slm_enable_line = LINE_13
+        window.sim_app_config.daq = changed
+        window._init_daq_module_from_config()
+        SimMainWindow._submit_sim_config_snapshot(window)
         wait_writer_idle(window)
         self.assertEqual(window.sim_app_config.daq.slm_enable_line, LINE_13)
         self.assertEqual(controller.daq_config.slm_enable_line, BASE_LINE_0)
 
 
 class LoadHardwareTests(SyncBase):
+    def test_busy_daq_edit_never_updates_config_or_controller(self):
+        with async_world(self.root) as (world, controller):
+            window = world.window
+            initial = window._config_writer.latest_version
+            gate = threading.Event()
+            busy_command(window, gate)
+            try:
+                edit_line(window, "slm_enable_line", LINE_13)
+                self.assertEqual(window.main_daq_line_combos["slm_enable_line"].currentText(), BASE_LINE_0)
+                self.assertEqual(window._config_writer.latest_version, initial)
+                self.assertEqual(window.sim_app_config.daq, controller.daq_config)
+            finally:
+                gate.set()
+                wait_slot_empty(window)
+
     def test_starting_controller_uses_the_machines_own_lines(self):
         with async_world(self.root) as (world, controller):
             self.assertEqual(controller.daq_config.device_name, BASE_DEVICE)

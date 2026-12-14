@@ -257,12 +257,6 @@ class CameraPreviewMixin:
             laser_data = laser_combo.currentData()
             if laser_data is not None:
                 self.sim_app_config.selected_laser_nm = int(laser_data)
-        # 机器红光身份：从红光切换下拉补读 red_laser_nm，防程序化回显绕过 handler 后 Save 写出旧值。
-        red_combo = getattr(self.ui, "cmb_main_red_laser", None)
-        if red_combo is not None:
-            red_data = red_combo.currentData()
-            if red_data is not None:
-                self.sim_app_config.red_laser_nm = int(red_data)
         self.sync_sim_camera_roi_position_controls()
         if hasattr(self.ui, "cmb_sCMOS_camera") and self.ui.cmb_sCMOS_camera.currentIndex() >= 0:
             selected_index = self.ui.cmb_sCMOS_camera.currentIndex()
@@ -738,9 +732,13 @@ class CameraPreviewMixin:
         _start_preview_after_config(preview_camera_config)
         return self.sim_preview_active
 
-    def stop_sim_preview(self, wait=True, clear_restart=True, clear_display=False, stop_immediate_live=True):
+    def stop_sim_preview(
+        self, wait=True, clear_restart=True, clear_display=False, stop_immediate_live=True,
+        *, invalidate_request=True,
+    ):
         SimMainWindow._set_aotf_preview_ready(self, False)
-        self._sim_preview_request_generation = getattr(self, "_sim_preview_request_generation", 0) + 1
+        if invalidate_request:
+            self._sim_preview_request_generation = getattr(self, "_sim_preview_request_generation", 0) + 1
         # AOTF clears the manual arm even on an ROI/exposure restart. v25 keeps
         # its existing planned-restart carve-out.
         if stop_immediate_live and not SimMainWindow._slm_stop_failed(self):

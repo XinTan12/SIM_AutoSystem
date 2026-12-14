@@ -15,7 +15,7 @@ from sim_control.controller import (
     immediate_live_wavelength_matches,
 )
 from sim_control.errors import HardwareError
-from sim_control.models import RED_LASER_CHOICES, supported_lasers_for
+from sim_control.models import DaqLineConfig, supported_lasers_for
 from sim_control.runtime_diagnostics import HardwareCommandTrace, command_stage
 from sim_control.main_window.helpers import logger, _ConnectWorker, _GuiCallbackBridge
 
@@ -26,6 +26,39 @@ SimMainWindow = None
 _WAIT_FOR_DISCONNECT = ("SLM patterns refresh", "running order selection", "immediate-live stop")
 _AOTF_POWER_ADJUSTMENT = "immediate-live power adjustment"
 _AOTF_LASER_SWITCH = "immediate-live laser switch"
+
+
+def _slm_reset_block_reason(window):
+    """A failed DAQ edit must not let a retry target the previous card."""
+    reason = SimMainWindow._daq_output_block_reason(window)
+    if reason:
+        return reason
+    requested = getattr(window.sim_app_config, "daq", None)
+    applied = getattr(window.sim_acquisition_controller, "daq_config", None)
+    if isinstance(requested, DaqLineConfig) and isinstance(applied, DaqLineConfig) and requested != applied:
+        return "DAQ 设备或线位未应用。请在 DAQ 页核对设备和线位，排除重复通道，再点击 Refresh。"
+    return None
+
+
+def _slm_reset_feedback(window):
+    device = getattr(getattr(window.sim_app_config, "daq", None), "device_name", "")
+    blocked = _slm_reset_block_reason(window)
+    error = getattr(window, "_sim_pattern_error", "")
+    if blocked:
+        return "SLM · DAQ 配置未同步，请检查 DAQ 页", blocked
+    if device != getattr(window, "_sim_slm_failed_daq_device", device):
+        # Previous NI error belongs to a different device; the new one still needs a low ACK.
+        error = ""
+    if "-201003" in error:
+        return (
+            f"SLM · {device} 不可用，请检查 DAQ 页",
+            "请先在 DAQ 页点击 Refresh，核对 NI 设备名和各通道接线，"
+            "再回到 SLM 页点击 Refresh，确认低电平后读取图案。\n" + error,
+        )
+    return (
+        f"SLM · DAQ {device} 低电平待确认，请点击 Refresh",
+        f"点击 Refresh 重试 DAQ {device} 低电平复位，成功后读取图案。\n{error}".strip(),
+    )
 
 
 class SlmFindSampleMixin:
@@ -74,19 +107,9 @@ class SlmFindSampleMixin:
                 lambda percent: SimMainWindow._on_aotf_power_preset(self, "record", percent)
             )
 
-        # 1b) 红光机器切换下拉（638/647）：选择本机第四路红光波长身份；变更时联动刷新采集/recon
-        #     波长选项并复用波长变更安全流程。项带 itemData，.ui 无法静态表达；blockSignals 防回环。
-        red_combo = getattr(self.ui, "cmb_main_red_laser", None)
-        if red_combo is not None:
-            red_combo.blockSignals(True)
-            red_combo.clear()
-            red_choices = (638,) if SimMainWindow._aotf_config(self) is not None else RED_LASER_CHOICES
-            for nm in red_choices:
-                red_combo.addItem(str(nm), nm)
-            red_index = red_combo.findData(red_laser_nm)
-            red_combo.setCurrentIndex(red_index if red_index >= 0 else 0)
-            red_combo.blockSignals(False)
-            red_combo.currentIndexChanged.connect(self._on_main_red_laser_changed)
+        red_label = getattr(self.ui, "lbl_main_daq_laser_red", None)
+        if red_label is not None:
+            red_label.setText(f"Laser {red_laser_nm}")
 
         # 2) SLM 的两行布局和列伸展由 .ui 定义，这里配置图案下拉的浮层和信号。
         slm_grid = getattr(self.ui, "gridLayout_SLMConnection", None)
@@ -511,6 +534,11 @@ class SlmFindSampleMixin:
             exposure_us = int(self.sim_app_config.camera.exposure_us)
             needs_daq_reset = getattr(self, "_sim_slm_needs_daq_reset", False)
 
+            if needs_daq_reset and _slm_reset_block_reason(self):
+                self.update_sim_slm_controls()
+                return False
+            reset_device = getattr(getattr(controller, "daq_config", None), "device_name", "")
+
             def _refresh_repertoire():
                 if needs_daq_reset:
                     controller.reset_all_daq_low()
@@ -528,6 +556,7 @@ class SlmFindSampleMixin:
 
             def _refresh_error(message):
                 if needs_daq_reset:
+                    self._sim_slm_failed_daq_device = reset_device
                     self._sim_pattern_error = str(message)
                     logger.error("SLM refresh after an unconfirmed DAQ reset failed: %s", message)
                 SimMainWindow._clear_sim_slm_repertoire_widgets(self)
@@ -700,6 +729,7 @@ class SlmFindSampleMixin:
         needs_daq_reset = getattr(self, "_sim_slm_needs_daq_reset", False)
         fault = SimMainWindow._slm_stop_failed(self)
         controller = getattr(self, "sim_acquisition_controller", None)
+        reset_tip = ""
         group = getattr(self.ui, "grp_hardvareConnection_SLM", None)
         if group is not None:
             if fault:
@@ -716,20 +746,26 @@ class SlmFindSampleMixin:
             elif getattr(controller, "is_immediate_live_active", False) is True:
                 group.setTitle(f"SLM · {self.sim_app_config.selected_laser_nm} nm 出光中")
             elif needs_daq_reset and self.sim_slm_connected:
-                group.setTitle("SLM · DAQ 低电平待确认，请点击 Refresh")
+                title, reset_tip = _slm_reset_feedback(self)
+                group.setTitle(title)
             elif getattr(self, "_sim_pattern_error", "") and self.sim_slm_connected:
                 group.setTitle("SLM · 图案未启动，请检查设备")
             elif not connected_camera and self.sim_slm_connected:
                 group.setTitle("SLM · 无相机调光：选图即出光")
             else:
                 group.setTitle("Hardvare Connection (SLM)")
-            group.setToolTip(getattr(self, "_sim_slm_stop_error", "") if fault else getattr(self, "_sim_pattern_error", ""))
+            group.setToolTip(
+                getattr(self, "_sim_slm_stop_error", "") if fault
+                else reset_tip or getattr(self, "_sim_pattern_error", "")
+            )
         self.ui.cmb_SLM_device.setEnabled((not self.sim_slm_connected) and has_devices and not busy)
         active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
         immediate_engaged = bool(callable(active_or_pending) and active_or_pending())
         refresh = self.ui.btn_SLM_refresh
         refresh.setText("重试关光" if fault else "Refresh")
-        refresh.setToolTip(getattr(self, "_sim_slm_stop_error", "") if fault else "刷新 SLM 设备或板载图案")
+        refresh.setToolTip(
+            getattr(self, "_sim_slm_stop_error", "") if fault else reset_tip or "刷新 SLM 设备或板载图案"
+        )
         if fault:
             refresh.setEnabled(not SimMainWindow._sim_runtime_busy(self, stopping_illumination=True))
         else:
@@ -907,6 +943,8 @@ class SlmFindSampleMixin:
 
         preserve_live = getattr(controller, "aotf_panel_live_allows_slm_scan", False) is True
         formal_ro = self.sim_app_config.selected_running_order
+        reset_blocked = _slm_reset_block_reason(self)
+        reset_device = getattr(getattr(controller, "daq_config", None), "device_name", "")
 
         def _slm_connect_fn():
             if preserve_live:
@@ -923,6 +961,8 @@ class SlmFindSampleMixin:
                     raise
             # 上次进程可能留下高电平。低电平尚未确认时只打开 R11，不扫描或选择图案。
             try:
+                if reset_blocked:
+                    raise HardwareError(reset_blocked)
                 if controller.is_busy:
                     raise HardwareError("DAQ 正忙，尚未确认低电平。")
                 controller.reset_all_daq_low()
@@ -953,6 +993,7 @@ class SlmFindSampleMixin:
             self.sim_slm_connected = True
             self._sim_slm_needs_daq_reset = "daq_reset_error" in result
             if self._sim_slm_needs_daq_reset:
+                self._sim_slm_failed_daq_device = reset_device
                 self._sim_pattern_error = result["daq_reset_error"]
                 SimMainWindow._clear_sim_slm_repertoire_widgets(self)
             else:
@@ -976,6 +1017,7 @@ class SlmFindSampleMixin:
             self.sim_slm_connected = bool(controller.slm_adapter.is_connected())
             self._sim_slm_needs_daq_reset = self.sim_slm_connected
             if self.sim_slm_connected:
+                self._sim_slm_failed_daq_device = reset_device
                 self._sim_pattern_error = str(msg)
             SimMainWindow._clear_sim_slm_repertoire_widgets(self)
             try:
@@ -1554,14 +1596,15 @@ class SlmFindSampleMixin:
                             self._reset_immediate_ro_dropdown()
                         else:
                             SimMainWindow._update_immediate_ro_dropdown_tooltip(self)
-                        # A user abort/formal acquisition clears the request
-                        # before asking for laser-off.  Complete that pending
-                        # preview stop only after the DAQ command has returned.
+                        # Complete an already requested preview stop. This is
+                        # internal cleanup, not a new cancellation of a SIM9 handoff.
                         if (
                             not getattr(self, "sim_preview_requested", False)
                             and (self.sim_preview_active or self.sim_preview_stop_in_progress)
                         ):
-                            self.stop_sim_preview(wait=False, stop_immediate_live=False)
+                            self.stop_sim_preview(
+                                wait=False, stop_immediate_live=False, invalidate_request=False,
+                            )
                         if getattr(self, "_sim_stage_position_closing", False):
                             self._schedule_legacy_close_retry()
 

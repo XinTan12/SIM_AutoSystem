@@ -6,14 +6,14 @@
            **不**含 ``SimControlWindow``，并经两套共用的启动流程（含启动前检查）；
            仓库根不再有 ``app.py``，旧 ``sim_control_app.py`` 已移除。
         2. Windows 启动脚本 ``start_mf.cmd`` 用 ``.venv\\Scripts\\python.exe -m systems.microfluidics.app``
-           启动，不再调用任何 ``sim_control_app.py`` / 旧脚本名；根目录 ``start.cmd`` 只是提示桩。
+           启动，不再调用任何 ``sim_control_app.py`` / 旧脚本名。
         3. 直接运行 ``control_wangbo/main.py`` 时，在加载任何硬件模块之前转到微流控入口。
         4. 独立 SIM 采集 GUI 入口保留在 ``sim_control/sim_acquisition_app.py``，并支持
            ``--config`` 命令行参数。
 
 协作关系：
     上游：``pytest``、文件系统。
-    下游：``systems/microfluidics/app.py``、``start_mf.cmd``、``start.cmd``、``control_wangbo/main.py``、
+    下游：``systems/microfluidics/app.py``、``start_mf.cmd``、``control_wangbo/main.py``、
     ``sim_control/sim_acquisition_app.py``。
 
 维护要点：
@@ -120,21 +120,15 @@ def test_microfluidics_window_factory_hands_the_strict_config_and_the_lock_to_th
     # 另一套系统（FLM）的本机配置路径交给窗口，Save 按路径拒绝覆盖它。
     window_class.assert_called_once_with(
         config=config, config_lock=lock, foreign_config_paths={"flm": str(FLM.config_path)},
+        expected_red_laser_nm=638,
     )
     assert window is window_class.return_value
 
 
-def test_retired_start_script_only_points_to_the_new_launchers():
-    """根目录 ``start.cmd`` 只提示新入口名并以非 0 退出；只用 ASCII，避免 cmd 代码页乱码。"""
-    start_script = PROJECT_ROOT / "start.cmd"
-    data = start_script.read_bytes()
-
-    assert all(byte < 128 for byte in data)
-    source = data.decode("ascii")
-    assert "start_mf.cmd" in source
-    assert "start_flm.cmd" in source
-    assert "exit /b 1" in source
-    assert "python" not in source.lower()
+def test_only_system_specific_windows_launchers_are_present():
+    assert not (PROJECT_ROOT / "start.cmd").exists()
+    assert (PROJECT_ROOT / "start_mf.cmd").is_file()
+    assert (PROJECT_ROOT / "start_flm.cmd").is_file()
 
 
 def test_direct_run_of_main_window_delegates_before_loading_hardware_modules():

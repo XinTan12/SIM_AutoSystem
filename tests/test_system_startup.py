@@ -200,6 +200,17 @@ class MissingConfigTests(StartupTestCase):
                 self.assertEqual(self.snapshot(), before)
                 self.assertFalse((self.root / MF_CONFIG).exists())
 
+    def test_mismatched_template_red_wavelength_is_refused_before_writing(self):
+        self.write(MF_TEMPLATE, payload("microfluidics", 647))
+        plan = plan_startup(MICROFLUIDICS, repo_root=self.root)
+        before = self.snapshot()
+
+        with self.assertRaisesRegex(StrictConfigError, "638 nm.*647 nm"):
+            apply_startup_plan(plan)
+
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.root / MF_CONFIG).exists())
+
     def test_the_system_check_is_applied_to_the_template_and_the_new_file(self):
         raw = payload("microfluidics", 638, system_settings={KERNEL_KEY: 0})
         self.write(MF_TEMPLATE, raw)
@@ -310,18 +321,16 @@ class ExistingConfigTests(StartupTestCase):
 
         self.assert_refused_without_writes(MICROFLUIDICS, "不是文件")
 
-    def test_red_laser_different_from_the_system_asks_for_confirmation(self):
+    def test_red_laser_different_from_the_system_is_refused_without_writes(self):
         self.write(MF_CONFIG, payload("microfluidics", 647, selected_laser_nm=647))
         before = self.snapshot()
 
         plan = plan_startup(MICROFLUIDICS, repo_root=self.root)
 
-        self.assertIsNone(plan.refusal)
-        self.assertIsNotNone(plan.config)
-        self.assertEqual(len(plan.confirmations), 1)
-        for needle in ("647 nm", "638 nm", "systems/microfluidics/config/sim_control_config.json", "“否”退出"):
-            self.assertIn(needle, plan.confirmations[0])
-        self.assertIs(apply_startup_plan(plan), plan.config)
+        self.assertIsNone(plan.config)
+        self.assertEqual(plan.confirmations, ())
+        self.assertIn("647 nm", plan.refusal)
+        self.assertIn("638 nm", plan.refusal)
         self.assertEqual(self.snapshot(), before)
 
 

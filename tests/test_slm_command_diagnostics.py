@@ -274,3 +274,80 @@ def test_disconnect_while_selecting_formal_order_after_wavelength_change(app, of
         release.set()
     wait_for(app, lambda: not gui.sim_slm_connected and gui._sim_hardware_command_thread is None)
     assert not controller.daq_adapter.set_line_calls
+
+
+@pytest.mark.parametrize("async_daq", [False, True], ids=["sync", "async"])
+def test_missing_daq_names_device_and_retries_only_after_correct_mapping(app, window, monkeypatch, async_daq):
+    """The SLM may connect to USB without a usable DAQ; don't guess a replacement card."""
+    controller = window.sim_acquisition_controller
+    daq = controller.daq_adapter
+    scan = Mock(wraps=controller.slm_adapter.list_running_orders_with_activation)
+    monkeypatch.setattr(controller.slm_adapter, "list_running_orders_with_activation", scan)
+    monkeypatch.setattr(daq, "list_devices", lambda **kwargs: ["Dev2"])
+    attempts = []
+
+    def reset(device):
+        attempts.append(device)
+        if device == "Dev1":
+            raise HardwareError("Device Specified: Dev1\n\nStatus Code: -201003")
+
+    monkeypatch.setattr(daq, "set_all_low", reset)
+    window.show()
+    window.refresh_sim_slm_devices()
+    ui = window.ui
+    ui.btn_SLM_connection.click()
+    wait_for(app, lambda: window.sim_slm_connected and window._slm_connect_thread is None)
+    group = ui.grp_hardvareConnection_SLM
+    assert "Dev1" in group.title() and "DAQ" in group.title()
+    assert "DAQ" in ui.btn_SLM_refresh.toolTip() and "-201003" in group.toolTip()
+    assert "Refresh" in ui.btn_SLM_refresh.toolTip()
+    assert not ui.cmb_SLM_immediateRO.isEnabled()
+    scan.assert_not_called()
+    assert attempts == ["Dev1"]
+
+    # Exercise the production dispatch path without replacing the simulation backend.
+    monkeypatch.setattr(type(window), "_daq_sync_uses_async_command", lambda self: async_daq)
+
+    def refresh_daq():
+        ui.btn_main_daq_refresh.click()
+        if async_daq:
+            assert window._main_daq_refresh_thread is not None
+        wait_for(app, lambda: window._main_daq_refresh_thread is None and window._sim_hardware_command_thread is None)
+
+    def select_dev2():
+        index = ui.cmb_main_daq_device.findText("Dev2")
+        assert index >= 0
+        ui.cmb_main_daq_device.setCurrentIndex(index)
+        wait_for(app, lambda: window._main_daq_refresh_thread is None and window._sim_hardware_command_thread is None)
+
+    # Discovery alone may not select a replacement device or apply mapping.
+    apply = controller.apply_daq_config
+    rejected = Mock(side_effect=HardwareError("rejected"))
+    monkeypatch.setattr(controller, "apply_daq_config", rejected)
+    refresh_daq()
+    rejected.assert_not_called()
+    assert window.sim_app_config.daq.device_name == controller.daq_config.device_name == "Dev1"
+    assert attempts == ["Dev1"]
+
+    # A rejected explicit edit leaves the previous effective mapping in place.
+    select_dev2()
+    rejected.assert_called_once()
+    assert window.sim_app_config.daq.device_name == controller.daq_config.device_name == "Dev1"
+    assert ui.cmb_main_daq_device.currentText() == "Dev1"
+    assert not ui.cmb_SLM_immediateRO.isEnabled()
+    scan.assert_not_called()
+    assert attempts == ["Dev1"]
+
+    monkeypatch.setattr(controller, "apply_daq_config", apply)
+    select_dev2()
+    assert window.sim_app_config.daq.device_name == "Dev2"
+    assert controller.daq_config.device_name == "Dev2"
+    assert "Dev2" in group.title() and "Refresh" in group.title()
+    assert not ui.cmb_SLM_immediateRO.isEnabled()
+    scan.assert_not_called()
+    ui.btn_SLM_refresh.click()
+    wait_for(app, lambda: window._sim_hardware_command_thread is None and ui.cmb_SLM_immediateRO.isEnabled())
+    scan.assert_called_once()
+    assert attempts == ["Dev1", "Dev2"]
+    assert not daq.set_line_calls and not controller.is_immediate_live_engaged
+    assert "Dev1" not in group.toolTip() and "Dev1" not in ui.btn_SLM_refresh.toolTip()

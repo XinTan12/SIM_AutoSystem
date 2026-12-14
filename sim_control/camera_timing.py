@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any
 
+from .models import DEFAULT_INTER_FRAME_GAP_US
+
 
 CAMERA_TRIGGER_GAP_SAFETY_MARGIN_US = 500
 
@@ -63,6 +65,8 @@ def calculate_camera_trigger_gap(
     readout_s: float | None,
     cyclic_s: float | None,
     min_tb_s: float | None,
+    min_trigger_interval_s: float | None,
+    trigger_active: str | None = "edge",
 ) -> dict[str, int | bool | str | None]:
     """Calculate the minimum and recommended exposure-to-trigger gap.
 
@@ -72,30 +76,48 @@ def calculate_camera_trigger_gap(
     value is expressed in whole microseconds and includes a fixed safety margin
     only in ``recommended_inter_frame_gap_us``.
 
-    ``TIMING_READOUTTIME`` is validated and reported by the caller, but is not
-    added to the formal DCAM gap formula.
+    EDGE preserves the start-to-start MinTI constraint. LEVEL deliberately
+    uses the larger of the sensor readout time and MinTI as a conservative
+    low-time floor after the gate falls. See the C15440 manual Fig. 11-8
+    (Global Reset Level) and the project's 5/9-trigger recovery evidence.
     """
 
+    if trigger_active not in ("edge", "level"):
+        return _fallback_metadata("TRIGGERACTIVE is unavailable or not EDGE/LEVEL.")
     invalid_reason = _validate_inputs(
         exposure_us=exposure_us,
         readout_s=readout_s,
         cyclic_s=cyclic_s,
         min_tb_s=min_tb_s,
+        min_trigger_interval_s=min_trigger_interval_s,
     )
     if invalid_reason is not None:
-        return _fallback_metadata(invalid_reason)
+        fallback = _fallback_metadata(invalid_reason)
+        if trigger_active == "level":
+            # Missing readback never makes a known lower bound shorter.
+            known_min = _known_level_gap_us(
+                exposure_us, readout_s, cyclic_s, min_tb_s, min_trigger_interval_s,
+            )
+            recommendation = known_min + CAMERA_TRIGGER_GAP_SAFETY_MARGIN_US
+            if recommendation > DEFAULT_INTER_FRAME_GAP_US:
+                fallback["recommended_inter_frame_gap_us"] = recommendation
+        return fallback
 
-    exposure_decimal_us = Decimal(str(exposure_us))
-    cyclic_decimal_us = Decimal(str(cyclic_s)) * Decimal(1_000_000)
-    min_tb_decimal_us = Decimal(str(min_tb_s)) * Decimal(1_000_000)
-
-    min_tb_requirement_us = int(min_tb_decimal_us.to_integral_value(rounding=ROUND_CEILING))
-    cyclic_requirement_us = 0
-    if cyclic_decimal_us > 0 and exposure_decimal_us < cyclic_decimal_us:
-        strict_boundary_us = cyclic_decimal_us - exposure_decimal_us
-        cyclic_requirement_us = int(strict_boundary_us.to_integral_value(rounding=ROUND_FLOOR)) + 1
-
-    theoretical_gap_us = max(min_tb_requirement_us, cyclic_requirement_us)
+    if trigger_active == "level":
+        theoretical_gap_us = _known_level_gap_us(
+            exposure_us, readout_s, cyclic_s, min_tb_s, min_trigger_interval_s,
+        )
+    else:
+        exposure_decimal_us = Decimal(str(exposure_us))
+        cyclic_decimal_us = Decimal(str(cyclic_s)) * Decimal(1_000_000)
+        min_tb_decimal_us = Decimal(str(min_tb_s)) * Decimal(1_000_000)
+        min_trigger_interval_decimal_us = Decimal(str(min_trigger_interval_s)) * Decimal(1_000_000)
+        theoretical_gap_us = max(
+            _ceil_us(min_tb_decimal_us),
+            _strict_cyclic_gap_us(exposure_decimal_us, cyclic_decimal_us),
+            _ceil_us(min_trigger_interval_decimal_us - exposure_decimal_us),
+            0,
+        )
     return {
         "theoretical_min_inter_frame_gap_us": theoretical_gap_us,
         "inter_frame_gap_safety_margin_us": CAMERA_TRIGGER_GAP_SAFETY_MARGIN_US,
@@ -105,12 +127,47 @@ def calculate_camera_trigger_gap(
     }
 
 
+def _valid_decimal(value, *, positive=False):
+    try:
+        number = Decimal(str(value))
+        finite = math.isfinite(float(number))
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+    if not finite or number < 0 or (positive and number == 0):
+        return None
+    return number
+
+
+def _ceil_us(duration_us: Decimal) -> int:
+    return int(duration_us.to_integral_value(rounding=ROUND_CEILING))
+
+
+def _strict_cyclic_gap_us(exposure_us: Decimal, cyclic_us: Decimal) -> int:
+    if exposure_us >= cyclic_us:
+        return 0
+    return int((cyclic_us - exposure_us).to_integral_value(rounding=ROUND_FLOOR)) + 1
+
+
+def _known_level_gap_us(exposure_us, readout_s, cyclic_s, min_tb_s, min_interval_s):
+    bounds = [0]
+    for seconds in (readout_s, min_tb_s, min_interval_s):
+        value = _valid_decimal(seconds)
+        if value is not None:
+            bounds.append(_ceil_us(value * Decimal(1_000_000)))
+    exposure = _valid_decimal(exposure_us, positive=True)
+    cyclic = _valid_decimal(cyclic_s)
+    if exposure is not None and cyclic is not None:
+        bounds.append(_strict_cyclic_gap_us(exposure, cyclic * Decimal(1_000_000)))
+    return max(bounds)
+
+
 def _validate_inputs(
     *,
     exposure_us: int | float,
     readout_s: float | None,
     cyclic_s: float | None,
     min_tb_s: float | None,
+    min_trigger_interval_s: float | None,
 ) -> str | None:
     try:
         exposure_value = float(exposure_us)
@@ -123,6 +180,7 @@ def _validate_inputs(
         ("TIMING_READOUTTIME", readout_s, True),
         ("TIMING_CYCLICTRIGGERPERIOD", cyclic_s, False),
         ("TIMING_MINTRIGGERBLANKING", min_tb_s, False),
+        ("TIMING_MINTRIGGERINTERVAL", min_trigger_interval_s, True),
     )
     for property_name, value, strictly_positive in timing_inputs:
         if value is None:

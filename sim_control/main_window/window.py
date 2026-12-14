@@ -131,16 +131,22 @@ class SimMainWindow(
         config: AppConfig | None = None,
         config_lock: ConfigLock | None = None,
         foreign_config_paths: Mapping[str, str] | None = None,
+        expected_red_laser_nm: int | None = None,
     ):
         """``config`` 是启动流程已读好的本系统配置，不给就自己 ``load_app_config()``（测试用）；
         ``config_lock`` 是启动流程拿到的配置锁，由关窗流程释放，不给为 None；
         ``foreign_config_paths`` 是另一套系统的本机配置路径（系统名 -> 路径），由各系统入口的窗口工厂按系统
         登记表传入（``sim_control`` 不能 import ``systems``），Save 按路径拒绝覆盖它们。"""
         super().__init__()
+        self._initial_height_fitted = False
         self._foreign_config_paths = dict(foreign_config_paths or {})
-        # 初始化UI
-        self._build_content()
+        self._expected_red_laser_nm = expected_red_laser_nm
         self.sim_app_config = config if config is not None else load_app_config()
+        if expected_red_laser_nm is not None and self.sim_app_config.red_laser_nm != expected_red_laser_nm:
+            raise ValueError(
+                f"Expected red laser {expected_red_laser_nm} nm, got {self.sim_app_config.red_laser_nm} nm"
+            )
+        self._build_content()
         self._config_lock = config_lock
         SimMainWindow._init_config_writer(self)
         self.sim_camera_adapter = None
@@ -353,6 +359,9 @@ class SimMainWindow(
             # 最后做 SIM 自己的清理；两个钩子出错只记日志，不能让窗口关不掉。
             SimMainWindow._call_close_hook(self, "_close_system_requested")
             self._sim_stage_position_closing = True
+            config_menu = getattr(self, "_config_menu_button", None)
+            if config_menu is not None:
+                config_menu.setEnabled(False)
             self._sim_pending_laser_nm = None
             for attr in ("_sim_alignment_cancel", "_sim_preview_activation_cancel"):
                 cancel = getattr(self, attr, None)
@@ -520,11 +529,26 @@ class SimMainWindow(
         logger.info("Window cleanup complete")
         event.accept()
 
+    def _install_config_menu(self):
+        """Keep configuration actions beside the SIM tabs, without a menu row."""
+        tabs = self.ui.tabWidget_simConfiguration
+        button = qw.QPushButton("配置", tabs)
+        button.setObjectName("btnSimConfigMenu")
+        button.setToolTip("导入或导出当前系统的配置")
+        button.setSizePolicy(qw.QSizePolicy.Minimum, qw.QSizePolicy.Fixed)
+        menu = qw.QMenu(button.text(), button)
+        menu.setObjectName("menuSimConfig")
+        import_action = menu.addAction("导入配置", self.btn_loadConfigureSettings_function)
+        import_action.setObjectName("actionImportConfig")
+        export_action = menu.addAction("导出配置", self.btn_saveConfigureSettings_function)
+        export_action.setObjectName("actionExportConfig")
+        button.setMenu(menu)
+        tabs.setCornerWidget(button, Qt.TopRightCorner)
+        self._config_menu_button = button
+        SimMainWindow._fit_daq_page_height(self.ui)
+
     def UI_Init(self):
-        """Config. 配置保存膜块"""
-        #配置保存按钮链接
-        self.ui.btn_saveConfigureSettingsMain.clicked.connect(self.btn_saveConfigureSettings_function)
-        self.ui.btn_loadConfigureSettingsMain.clicked.connect(self.btn_loadConfigureSettings_function)
+        self._install_config_menu()
         self.ui.pte_simSummary.setReadOnly(True)
 
         """sCMOS 相机模块"""
@@ -615,6 +639,42 @@ class SimMainWindow(
             self._refresh_sim_save_path_preview()
         return super().eventFilter(watched, event)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._initial_height_fitted and not self.isMinimized():
+            self._initial_height_fitted = True
+            if not (self.isMaximized() or self.isFullScreen()):
+                self._fit_initial_window_height()
+
+    def _fit_initial_window_height(self, available_height=None):
+        # At first show the final visible controls have
+        # sizes, and the microfluidics scroll area has chosen its column layout.
+        content = self._content_widget()
+        scroll = getattr(self, "sim_scroll_area", None)
+        if scroll is None:
+            scroll = getattr(self, "cellsorting_scroll_area", None)
+        if content is None or scroll is None:
+            return
+        self.layout().activate()
+        content_layout = content.layout()
+        content_layout.activate()
+        minimum = content.minimumSizeHint().expandedTo(content.minimumSize())
+        viewport_width = max(scroll.maximumViewportSize().width(), minimum.width())
+        required = minimum.height()
+        if content_layout.hasHeightForWidth():
+            required = max(required, content_layout.totalHeightForWidth(viewport_width))
+        root_chrome = max(0, self.height() - scroll.height())
+        required += root_chrome + 2 * scroll.frameWidth()
+        if minimum.width() > scroll.maximumViewportSize().width():
+            required += scroll.horizontalScrollBar().sizeHint().height()
+
+        if available_height is None:
+            screen = self.screen()
+            if screen is not None:
+                decorations = max(0, self.frameGeometry().height() - self.height())
+                available_height = max(1, screen.availableGeometry().height() - decorations)
+        self.resize(self.width(), min(required, available_height) if available_height else required)
+
     # ---- 窗口内容 ----
     def _build_content(self):
         """建窗口内容：SIM 面板放进可滚动区域，窗口小的时候可以滚动。微流控主窗口覆盖它。"""
@@ -642,6 +702,7 @@ class SimMainWindow(
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(scroll_area)
+        SimMainWindow._fit_daq_page_height(self.ui)
         self.setWindowTitle(SIM_WINDOW_TITLE)
         size = content.sizeHint() + QSize(scroll_area.verticalScrollBar().sizeHint().width(), 0)
         screen = self.screen()
@@ -653,6 +714,26 @@ class SimMainWindow(
         self.sim_content_widget = content
         self.sim_scroll_area = scroll_area
 
+    @staticmethod
+    def _fit_daq_page_height(ui):
+        # QScrollArea hides its content's minimum from the tab widget. Include
+        # the controls and tab chrome, but allow longer diagnostics to scroll.
+        ui.grp_daq.ensurePolished()
+        tabs, page = ui.tabWidget_simConfiguration, ui.tab_sim_daq
+        tabs.ensurePolished()
+        options = qw.QStyleOptionTabWidgetFrame()
+        tabs.initStyleOption(options)
+        content_height = ui.grp_daq.minimumSizeHint().height() + 2 * page.frameWidth()
+        tab_height = tabs.tabBar().sizeHint().height()
+        corner = tabs.cornerWidget(Qt.TopRightCorner)
+        if corner is not None:
+            corner.ensurePolished()
+            tab_height = max(tab_height, corner.sizeHint().height())
+        required = tabs.style().sizeFromContents(
+            qw.QStyle.CT_TabWidget, options, QSize(0, content_height + tab_height), tabs
+        ).height()
+        tabs.setMinimumHeight(required)
+
     def _setup_sim_panel(self, panel):
         """把共用 SIM 面板装进已有的 ``panel`` 容器，控件挂到 ``self.ui`` 上。
 
@@ -661,6 +742,7 @@ class SimMainWindow(
         """
         sim_ui = Ui_panel_sim()
         sim_ui.setupUi(panel)
+        SimMainWindow._fit_daq_page_height(sim_ui)
         for name, value in vars(sim_ui).items():
             if _DESIGNER_LAYOUT_WIDGET.fullmatch(name):
                 continue

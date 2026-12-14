@@ -480,16 +480,14 @@ def test_offline_slm_laser_tracks_machine_red_without_starting_illumination(app,
     window = offline_slm
     laser = window.ui.cmb_SLM_laser
     settings_laser = window.sim_preview_window.ui.cmb_sCMOS_laser
-    red = window.ui.cmb_main_red_laser
     combo = window.ui.cmb_SLM_immediateRO
     laser.setCurrentIndex(laser.findData(638))
     wait_for(app, lambda: window._sim_hardware_command_thread is None)
     assert laser.currentData() == settings_laser.currentData() == 638
     assert combo.findText("647_1.75_2d_imm_f1") > 0
-    red.setCurrentIndex(red.findData(647))
-    wait_for(app, lambda: window._sim_hardware_command_thread is None)
-    assert [laser.itemData(i) for i in range(laser.count())] == [405, 488, 561, 647]
-    assert laser.currentData() == settings_laser.currentData() == window.sim_app_config.selected_laser_nm == 647
+    assert not hasattr(window.ui, "cmb_main_red_laser")
+    assert [laser.itemData(i) for i in range(laser.count())] == [405, 488, 561, 638]
+    assert window.sim_app_config.selected_laser_nm == 638
     assert combo.currentData() is None and combo.findText("647_1.75_2d_imm_f1") > 0
     assert not window.sim_acquisition_controller.daq_adapter.set_line_calls
 

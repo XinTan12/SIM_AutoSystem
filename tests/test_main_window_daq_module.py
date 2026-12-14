@@ -186,8 +186,6 @@ class MainWindowDaqModuleTests(unittest.TestCase):
                 "cmb_main_daq_slm_enable", "cmb_main_daq_slm_trigger", "cmb_main_daq_slm_finish",
                 "cmb_main_daq_camera_trigger", "cmb_main_daq_laser_405", "cmb_main_daq_laser_488",
                 "cmb_main_daq_laser_561", "cmb_main_daq_laser_red",
-                # 红光机器切换下拉（638/647）+ 标签，移入 row 0 设备行 hbox_daq_device。
-                "cmb_main_red_laser", "lbl_main_red_laser",
                 "cmb_main_daq_test_target", "btn_main_daq_test", "lbl_main_daq_status",
             ):
                 self.assertTrue(hasattr(ui, name), name)
@@ -280,9 +278,8 @@ class MainWindowDaqModuleTests(unittest.TestCase):
             self.assertFalse(hasattr(ui, "lbl_main_daq_device"))
             # Device 行是跨 2 列的嵌套 HBox（设备下拉+Refresh+红光标签/下拉+spacer），防回退为平铺
             self.assertIs(grid.itemAtPosition(0, 0).layout(), ui.hbox_daq_device)
-            # 红光机器切换控件（638/647）已并入 row 0 的 hbox_daq_device；test/status 回到 row 9/10。
-            self.assertGreaterEqual(ui.hbox_daq_device.indexOf(ui.cmb_main_red_laser), 0)
-            self.assertGreaterEqual(ui.hbox_daq_device.indexOf(ui.lbl_main_red_laser), 0)
+            self.assertFalse(hasattr(ui, "cmb_main_red_laser"))
+            self.assertFalse(hasattr(ui, "lbl_main_red_laser"))
             self.assertIs(grid.itemAtPosition(9, 0).layout(), ui.hbox_daq_test)
             self.assertIs(grid.itemAtPosition(10, 0).widget(), ui.lbl_main_daq_status)
             self.assertEqual(grid.rowStretch(10), 1)
@@ -290,7 +287,6 @@ class MainWindowDaqModuleTests(unittest.TestCase):
             self.assertFalse(hasattr(ui, "lbl_main_daq_test"))
             self.assertEqual(ui.cmb_main_daq_test_target.sizePolicy().horizontalPolicy(), QtWidgets.QSizePolicy.Expanding)
             self.assertEqual(ui.btn_main_daq_refresh.text(), "Refresh")
-            self.assertEqual(ui.lbl_main_red_laser.text(), "Laser Red:")
             self.assertAlmostEqual(
                 ui.cmb_main_daq_slm_enable.width(), ui.cmb_main_daq_laser_405.width(), delta=1,
             )

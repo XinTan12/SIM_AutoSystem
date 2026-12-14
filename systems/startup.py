@@ -5,12 +5,12 @@
     （git 不跟踪）。本模块只看这一份文件，另一套系统的文件存在、损坏或红光不同都不影响结果，
     把结论分成三类：
 
-        - 拒绝：文件存在但没通过严格读取（``load_app_config_strict``：版本不是 v25、开头有 BOM、
-          不是合法 JSON、缺 ``system`` 或身份不符、字段缺失或类型不对、DAQ 线位不合法、系统专用参数不合格）。
+        - 拒绝：文件存在但没通过严格读取（``load_app_config_strict``：版本不受支持、开头有 BOM、
+          不是合法 JSON、缺 ``system``、身份或红光不符、字段缺失或类型不对、DAQ 线位不合法、系统专用参数不合格）。
           拒绝文字里有严格读取给出的逐条原因和怎么办；入口弹窗说明并以退出码 2 退出，不写任何文件，
           也不 import 主窗口。
-        - 确认：文件不存在（问是否新建；原来有设置的话应选“否”、先运行迁移命令导入），或配置里的第四路红光
-          与本系统不符。逐个问“是/否”，选“否”以退出码 1 退出，同样不写任何文件。
+        - 确认：文件不存在（问是否新建；原来有设置的话应选“否”、先运行迁移命令导入）。
+          选“否”以退出码 1 退出，同样不写任何文件。
         - 通过：文件通过严格读取，红光也相符，直接用。
 
     新建时微流控用受 git 跟踪的默认模板（先严格读取模板，通过才复制），FLM 用代码默认值。不再有旧位置的
@@ -93,17 +93,24 @@ def plan_startup(
         _show_registered_path(exc, config_path, registered_path)
         return StartupPlan(system=system, config_path=config_path, refusal=_refusal_text(system, exc))
 
-    confirmations: list[str] = []
+    try:
+        _check_red_laser(system, config, config_path)
+    except StrictConfigError as exc:
+        return StartupPlan(system=system, config_path=config_path, refusal=str(exc))
+    return StartupPlan(system=system, config_path=config_path, config=config)
+
+
+def _check_red_laser(system: SystemInfo, config: AppConfig, path: Path) -> None:
     if config.red_laser_nm != system.red_laser_nm:
-        confirmations.append(
-            f"配置里的第四路红光是 {config.red_laser_nm} nm（{config_relpath}），"
-            f"而 {system.display_name} 的红光是 {system.red_laser_nm} nm。\n\n"
-            f"选“是”按 {config.red_laser_nm} nm 继续启动（之后可在主界面的红光下拉里改回 {system.red_laser_nm} nm）；"
-            "选“否”退出，不改动任何文件。"
+        raise StrictConfigError(
+            "bad_fields",
+            [
+                f"red_laser_nm: {system.display_name} 的第四路红光固定为 {system.red_laser_nm} nm，"
+                f"但此配置记录为 {config.red_laser_nm} nm。"
+                "请使用与本机光路和 DAQ 接线一致的配置。"
+            ],
+            os.fspath(path),
         )
-    return StartupPlan(
-        system=system, config_path=config_path, config=config, confirmations=tuple(confirmations)
-    )
 
 
 def apply_startup_plan(
@@ -134,11 +141,14 @@ def apply_startup_plan(
         )
     else:
         new_config = AppConfig(system=system.key, red_laser_nm=system.red_laser_nm)
+    _check_red_laser(system, new_config, plan.create_from_template or target)
     save_app_config(new_config, target)
     # 刚写出的是普通文件，读回时是链接（或被换成了别的文件）一定不对：固定路径读取，不跟随链接。
-    return load_app_config_strict(
+    loaded = load_app_config_strict(
         target, system=system.key, check_system_settings=check_system_settings, pinned=True
     )
+    _check_red_laser(system, loaded, target)
+    return loaded
 
 
 def _show_registered_path(exc: StrictConfigError, config_path: Path, registered_path: Path) -> None:
