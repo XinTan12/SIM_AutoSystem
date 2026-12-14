@@ -127,4 +127,11 @@ class LedMixin:
 
     def _on_led_power_shutdown_finished(self):
         if getattr(self, "_led_close_pending", False):
+            # SLM 关光期间由它自己的完成回调推进关窗。LED 的迟到通知不能替用户重试失败的关光。
+            if (getattr(self, "_sim_alignment_owned", False)
+                    or getattr(self, "_sim_preview_pattern_stop_failed", False)
+                    or getattr(self, "_sim_preview_activation_cancel", None) is not None
+                    or getattr(getattr(self, "sim_acquisition_controller", None),
+                               "is_immediate_live_engaged", False) is True):
+                return
             QTimer.singleShot(0, self.close)

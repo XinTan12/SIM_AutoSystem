@@ -39,7 +39,7 @@
 | 主界面 | 共用的 `SimMainWindow` 加微流控一列（`control_wangbo/main.py`） | 共用的 `SimMainWindow`，不含任何微流控代码和部件 |
 
 - 两套系统放在同一个仓库、同一组分支（`main`/`dev`）里，按目录区分：两套共用的核心放 `sim_control/`（`reconstruction/`、`patterns/`、`z-scan/`、`tools/` 和 `config/repzpro_*.ini` 也是共用的），只属于某套系统的入口、配置和代码放 `systems/<key>/`。不为某套系统单独开长期分支。
-- `system` 和 `red_laser_nm` 各管一件事：`system` 表示这份配置属于哪套系统，决定用哪个入口、哪份配置、以后加载哪套专用代码；`red_laser_nm` 仍只表示第四路红光波长。两者的对应关系固定为 638 = 微流控、647 = FLM。正式配置（v25）必须写明 `system`；只有迁移命令读旧版备份时，没有 `system` 字段才按红光推断（647 → `flm`，其余 → `microfluidics`）。
+- `system` 和 `red_laser_nm` 各管一件事：`system` 表示这份配置属于哪套系统，决定用哪个入口、哪份配置、以后加载哪套专用代码；`red_laser_nm` 仍只表示第四路红光波长。两者的对应关系固定为 638 = 微流控、647 = FLM。正式配置（v25 / v26）必须写明 `system`；只有迁移命令读旧版备份时，没有 `system` 字段才按红光推断（647 → `flm`，其余 → `microfluidics`）。
 - 两套系统的主界面都以 `sim_control/main_window/` 的 `SimMainWindow` 为基础：微流控入口在它之上加微流控那一列，FLM 入口直接用它；FLM 专用代码以后放 `systems/flm/`。按系统选择硬件（`adapter_factory`）是后续的工作。
 - 每套系统只读写自己的那一份本机配置，两份互不影响；同一份配置同一时间只允许一个程序打开（见“配置说明”）。
 
@@ -327,7 +327,9 @@ stable worktree（`E:\Intelligent_SR\SIM_AutoSystem-stable`）等 `main` 更新�
 - `sim_control_config.default.json`：微流控的默认模板。本机没有配置、启动时确认新建，会用它复制出本机配置。FLM 没有模板，新建时用代码默认值。
 - `sim_control_config.production.example.json`：现场生产档示例，**只作字段参考**。两套系统都不要把它整份复制成本机配置：它是 v23，会被启动前检查拒绝，而且没有 `save` 和 `system_settings` 两段。
 
-配置 schema 当前为 v25。顶层字段 `system`（`microfluidics` / `flm`）表示这份配置属于哪套系统，`red_laser_nm` 表示第四路红光波长，两者的关系见“两套系统”。v25 起，原来放在 `lastConfiguration.json` 里的设置都并入这一份文件，新增两段：
+**SIM‑微流控接 MPDS 前请先阅读 [AOTF 锁光部署与现场验收](docs/aotf.md)。** v25 仍是直连 DIO，不能直接用于已改接 MPDS 的机器。用 `systems.microfluidics.import_aotf --init-locked` 预览显式切换到本机 v26，确认后才加 `--write`；初始四路锁光。真机须确认接线、门控极性、BLK 关光电压并导入实测一级光曲线。实验 Load 不会改变本机的 AOTF 接线与标定。
+
+配置 schema 默认为 v25，微流控显式启用 AOTF 时为 v26。顶层字段 `system`（`microfluidics` / `flm`）表示这份配置属于哪套系统，`red_laser_nm` 表示第四路红光波长，两者的关系见“两套系统”。v25 起，原来放在 `lastConfiguration.json` 里的设置都并入这一份文件，新增两段：
 
 - `save`
   保存文件夹、文件名后缀、起始号和下一个号。存图编号在启动、Load、换保存文件夹时，会按文件夹里实际文件的最大号往后调，不会倒退，也不会覆盖已有文件。

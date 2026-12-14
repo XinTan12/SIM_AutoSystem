@@ -583,6 +583,9 @@ class SimulatedDaqAdapter:
         self.set_line_calls: list[tuple[str, int, bool]] = []
         # 记录 set_all_low 调用次数，供清理路径断言。
         self.set_all_low_calls = 0
+        self.aotf_calls: list[tuple] = []
+        self._aotf_static_mask: int | None = None
+        self._aotf_static_voltage: float | None = None
         # realtime=True 时按真实 duration 模拟播放；默认 False 截断到 100ms 保测试速度。
         self._realtime = bool(realtime)
 
@@ -613,6 +616,41 @@ class SimulatedDaqAdapter:
             if stop_event is not None and stop_event.is_set():
                 return
             time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+
+    def write_aotf_static(
+        self, device_name: str, *, off_mask: int, mask: int, off_voltage: float, voltage: float,
+        cancel_event: Any | None = None,
+    ) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        if self._aotf_static_mask != mask or mask == off_mask:
+            self.aotf_calls.append(("gate", device_name, off_mask))
+        if self._aotf_static_voltage != voltage or mask == off_mask:
+            self.aotf_calls.append(("ao0", device_name, voltage))
+        if mask != off_mask and self._aotf_static_mask != mask:
+            self.aotf_calls.append(("gate", device_name, mask))
+        self._aotf_static_mask, self._aotf_static_voltage = mask, voltage
+        return True
+
+    def close_aotf_static(self) -> None:
+        self.aotf_calls.append(("close",))
+        self._aotf_static_mask = self._aotf_static_voltage = None
+
+    def play_aotf_waveform(
+        self, device_name: str, plan: WaveformPlan, *, off_mask: int, off_voltage: float,
+        voltage: float, stop_event: Any | None = None,
+    ) -> None:
+        if stop_event is not None and stop_event.is_set():
+            return
+        self.aotf_calls.extend((("gate", device_name, off_mask), ("ao0", device_name, voltage)))
+        try:
+            self.aotf_calls.append(("waveform", device_name, plan))
+            self.play_waveform(device_name, plan, stop_event=stop_event)
+        finally:
+            self.aotf_calls.extend((("gate", device_name, off_mask), ("ao0", device_name, off_voltage)))
+
+    def write_aotf_gate_only(self, device_name: str, mask: int) -> None:
+        self.aotf_calls.append(("gate", device_name, mask))
 
     def set_all_low(self, device_name: str) -> None:
         # 仿真路径无硬件副作用；记录调用次数供清理路径断言。

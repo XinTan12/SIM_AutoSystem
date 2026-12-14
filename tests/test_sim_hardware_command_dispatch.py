@@ -6,6 +6,7 @@
 - 线程没能启动分三种：登记引用之后、``thread.start()`` 之前抛错；``start()`` 返回后线程不在运行；
   标为运行却一直没开始执行。三种都当作“命令立即出错”：先投递出错回调，再投递线程结束处理。
 - 第三种线程标为运行，不能析构（Qt 会中止进程），移进保留列表，日后真跑起来 worker 不执行操作。
+- 操作已经返回且 GUI 已处理完结果即可让出命令槽。信号遗漏、模态重入、线程退得慢均不能破坏此顺序。
 
 线程替身：``NoRunThread`` 的 ``start()`` 什么都不做；``StuckThread`` 标为运行却不执行，``release()`` 才真启动。
 """
@@ -285,6 +286,151 @@ class NormalDispatchTests(DispatchTestBase):
             )
             self.assertTrue(pump(self.slot_empty))
         self.assertTrue(any("handler bug" in str(call) for call in printed.call_args_list))
+        self.assertEqual(self.host.finished_count, 1)
+
+    def test_lost_worker_signals_recover_only_after_real_operation_returns(self):
+        class SilentWorker(runtime._ConnectWorker):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                # 全部丢失，包括原本直连 QThread.quit 的 finished。
+                self.blockSignals(True)
+
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                gate = threading.Event()
+                entered = threading.Event()
+
+                def operation():
+                    entered.set()
+                    gate.wait(5)
+                    if fail:
+                        raise RuntimeError("delayed failure")
+                    return None
+
+                thread_ids = []
+
+                def collect(values):
+                    def callback(result):
+                        thread_ids.append(threading.get_ident())
+                        values.append(result)
+                    return callback
+
+                self.factories.append(TrackedThread)
+                with (
+                    mock.patch.object(runtime, "_ConnectWorker", SilentWorker),
+                    mock.patch.object(runtime, "_SIM_HARDWARE_COMMAND_RESULT_POLL_MS", 5),
+                ):
+                    self.assertTrue(SimMainWindow._start_sim_hardware_command(
+                        self.host, operation, collect(self.ok), collect(self.err), "silent"
+                    ))
+                    thread = self.host._sim_hardware_command_thread
+                    try:
+                        self.assertTrue(pump(entered.is_set))
+                        # 即使误收到完成通知，操作也没有返回。
+                        self.host._sim_hardware_command_bridge.slot_finished()
+                        self.host._on_sim_hardware_command_thread_finished(thread)
+                        pump()
+                        self.assertFalse(self.slot_empty())
+                        self.assertEqual(thread_ids, [])
+                        self.assertFalse(self.dispatch())
+                    finally:
+                        gate.set()
+                    self.assertTrue(pump(self.slot_empty))
+                    self.assertTrue(pump(lambda: sip.isdeleted(thread)))
+                self.assertEqual(thread_ids, [threading.get_ident()])
+        self.assertEqual(self.ok, [None])
+        self.assertEqual(self.err, ["delayed failure"])
+        self.assertEqual(self.host.finished_count, 2)
+
+    def test_delayed_native_exit_does_not_block_next_command_or_release_it_late(self):
+        exit_gate = threading.Event()
+
+        class DelayedExitThread(TrackedThread):
+            def run(self):
+                # started 已在本线程执行了 worker，原生线程暂不退出。
+                exit_gate.wait(5)
+
+        self.factories.append(DelayedExitThread)
+        next_gate = threading.Event()
+        try:
+            self.assertTrue(self.dispatch(self.operation(8)))
+            thread = self.host._sim_hardware_command_thread
+            bridge = self.host._sim_hardware_command_bridge
+            late_signals = bridge._on_success, bridge._on_error, bridge._on_finished
+            self.assertTrue(pump(self.slot_empty, timeout=1))
+            self.assertEqual(self.ok, [8])
+            self.assertTrue(thread.isRunning())
+            self.assertIsNone(thread.parent())
+            self.assertFalse(SimMainWindow._sim_runtime_busy(self.host))
+            self.assertTrue(self.dispatch(lambda: next_gate.wait(5)))
+            current = self.host._sim_hardware_command_thread
+            exit_gate.set()
+            self.assertTrue(pump(lambda: sip.isdeleted(thread)))
+            late_signals[0](9)
+            late_signals[1]("late error")
+            late_signals[2]()
+            self.assertIs(self.host._sim_hardware_command_thread, current)
+            self.assertEqual(self.host.finished_count, 1)
+        finally:
+            exit_gate.set()
+            next_gate.set()
+        self.assertTrue(pump(self.slot_empty))
+        self.assertEqual(self.ok, [8, True])
+        self.assertEqual(self.err, [])
+        self.assertEqual(self.host.finished_count, 2)
+        self.assertTrue(pump(lambda: {"thread", "worker", "bridge"} <= self.registry.destroyed))
+
+    def test_returned_command_waits_for_native_exit_only_when_reclaiming_thread(self):
+        waits = []
+
+        class FinishingThread(TrackedThread):
+            finishing = True
+
+            def wait(self, *args):
+                waits.append(args)
+                if self.finishing and args == (0,):
+                    return False
+                return super().wait(*args)
+
+        self.factories.append(FinishingThread)
+        self.assertTrue(self.dispatch())
+        thread = self.host._sim_hardware_command_thread
+        try:
+            self.assertTrue(pump(lambda: self.slot_empty() and bool(waits)))
+            self.assertEqual(self.ok, [1])
+            self.assertFalse(thread.isRunning())
+            self.assertIsNone(thread.parent())
+            self.assertEqual(self.host.finished_count, 1)
+        finally:
+            thread.finishing = False
+        self.assertTrue(pump(lambda: sip.isdeleted(thread)))
+        self.assertTrue(all(args == (0,) for args in waits), waits)
+        self.assertEqual(self.host.finished_count, 1)
+
+    def test_nested_gui_loop_in_error_callback_keeps_slot_until_callback_returns(self):
+        state = []
+
+        def fail():
+            raise RuntimeError("device error")
+
+        def on_error(message):
+            self.err.append(message)
+            pump()  # 模拟模态框继续派发 finished 和定时器事件。
+            self.host._on_sim_hardware_command_thread_finished(self.host._sim_hardware_command_thread)
+            state.append((self.slot_empty(), self.host.finished_count, self.dispatch()))
+            raise RuntimeError("handler bug")
+
+        with (
+            mock.patch.object(runtime, "_SIM_HARDWARE_COMMAND_RESULT_POLL_MS", 5),
+            mock.patch("builtins.print") as printed,
+        ):
+            self.assertTrue(SimMainWindow._start_sim_hardware_command(
+                self.host, fail, self.ok.append, on_error, "nested"
+            ))
+            self.assertTrue(pump(self.slot_empty))
+        self.assertTrue(any("handler bug" in str(call) for call in printed.call_args_list))
+        self.assertEqual(state, [(False, 0, False)])
+        self.assertEqual(self.err, ["device error"])
         self.assertEqual(self.host.finished_count, 1)
 
 

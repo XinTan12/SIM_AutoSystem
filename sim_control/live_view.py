@@ -29,6 +29,10 @@ class SimLiveViewWindow(QtWidgets.QDialog):
     """显示主界面送入的最新原始帧，缩放和灰度映射仅作用于显示。"""
 
     close_requested = QtCore.pyqtSignal()
+    live_power_changed = QtCore.pyqtSignal(int)
+    record_power_changed = QtCore.pyqtSignal(int)
+    live_laser_requested = QtCore.pyqtSignal(bool)
+    laser_panel_visible = QtCore.pyqtSignal(bool)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -70,6 +74,50 @@ class SimLiveViewWindow(QtWidgets.QDialog):
         ui.check_auto.toggled.connect(self._toggle_auto)
         ui.check_histogram_full_range.toggled.connect(self._update_histogram_plot)
         ui.check_histogram_log.toggled.connect(ui.histogram_view.update)
+
+        self._aotf_controls_visible = False
+        ui.group_aotf_power.hide()
+        ui.sidebar_layout.setStretch(3, 20)
+        ui.button_live_laser.setEnabled(False)
+        ui.button_live_laser.clicked.connect(self.live_laser_requested.emit)
+        for slider, spin, changed in (
+            (ui.slider_live_power, ui.spin_live_power, self.live_power_changed),
+            (ui.slider_record_power, ui.spin_record_power, self.record_power_changed),
+        ):
+            slider.valueChanged.connect(spin.setValue)
+            spin.valueChanged.connect(slider.setValue)
+            spin.valueChanged.connect(changed.emit)
+
+    def set_aotf_controls(
+        self, *, visible: bool, live: int = 0, record: int = 0,
+        armed: bool = False, toggle_enabled: bool = False, editable: bool = False,
+        fault: bool = False, pending: bool = False, reason: str = "",
+    ) -> None:
+        ui = self.ui
+        if visible != self._aotf_controls_visible:
+            self._aotf_controls_visible = visible
+            ui.group_aotf_power.setVisible(visible)
+            ui.sidebar_layout.setStretch(3, 15 if visible else 20)
+        if not visible:
+            return
+        values = (
+            (ui.slider_live_power, live), (ui.spin_live_power, live),
+            (ui.slider_record_power, record), (ui.spin_record_power, record),
+        )
+        for widget, value in values:
+            with QtCore.QSignalBlocker(widget):
+                widget.setValue(value)
+            widget.setEnabled(editable)
+        with QtCore.QSignalBlocker(ui.button_live_laser):
+            ui.button_live_laser.setChecked(armed and not fault)
+        ui.button_live_laser.setEnabled(toggle_enabled)
+        ui.button_live_laser.setText(
+            "Retry Laser Off" if fault else
+            "Live Laser: Applying…" if pending else
+            "Live Laser: On (0%)" if armed and live == 0 else
+            "Live Laser: On" if armed else "Live Laser: Off"
+        )
+        ui.button_live_laser.setToolTip(reason)
 
     def set_frame(self, frame: np.ndarray, fps: int) -> None:
         """接收调用方已拥有的 uint16 快照，保留引用供本窗口只读使用。"""
@@ -120,6 +168,7 @@ class SimLiveViewWindow(QtWidgets.QDialog):
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
+        self.laser_panel_visible.emit(not self.isMinimized())
         if not self._initial_size_applied:
             self._initial_size_applied = True
             screen = self.screen()
@@ -159,6 +208,7 @@ class SimLiveViewWindow(QtWidgets.QDialog):
         self._zoom = 1.0 if (height, width) == default_roi and physical_edge >= width else None
 
     def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        self.laser_panel_visible.emit(False)
         self._histogram_timer.stop()
         self._reset_interaction()
         super().hideEvent(event)
@@ -166,6 +216,7 @@ class SimLiveViewWindow(QtWidgets.QDialog):
     def changeEvent(self, event: QtCore.QEvent) -> None:
         super().changeEvent(event)
         if event.type() == QtCore.QEvent.WindowStateChange:
+            self.laser_panel_visible.emit(not self.isMinimized())
             if self.isMinimized():
                 self._histogram_timer.stop()
             else:

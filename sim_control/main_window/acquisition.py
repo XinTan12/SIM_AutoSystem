@@ -275,7 +275,9 @@ class AcquisitionMixin:
             and not getattr(self, "_sim_stage_position_closing", False)
             and not getattr(self, "_sim_runtime_rebuild_pending", False)
             and not getattr(self, "_sim_preview_pattern_stop_failed", False)
+            and getattr(controller, "aotf_shutdown_pending", False) is not True
             and not SimMainWindow._sim_alignment_engaged(self)
+            and not getattr(self, "_sim_live_stop_pending", False)
             and (pending is None or pending["mode"] == "reconfirm")
             and not getattr(controller, "is_busy", False)
             and getattr(self, "_single_capture_job", None) is None
@@ -302,6 +304,10 @@ class AcquisitionMixin:
         （关光、停预览）和界面状态之前，返回 True 就直接返回（方案第二步第 6 项“DAQ 未同步”）。
         """
         reason = SimMainWindow._daq_output_block_reason(self)
+        if not reason and SimMainWindow._aotf_config(self) is not None:
+            controller = getattr(self, "sim_acquisition_controller", None)
+            if getattr(controller, "aotf_shutdown_pending", False) is True:
+                reason = "AOTF 关光未确认，请先重试关光。"
         if not reason:
             return False
         print(f"{what}：{reason}")
@@ -490,6 +496,10 @@ class AcquisitionMixin:
             button.setEnabled(not getattr(controller, "is_busy", False))
             return
         button.setText("宽场采集中" if active else "宽场采集")
+        if getattr(self, "sim_slm_connected", False) and getattr(self, "_sim_slm_needs_daq_reset", False):
+            button.setToolTip("请先在 SLM 页点击 Refresh 确认 DAQ 低电平。")
+            button.setEnabled(False)
+            return
         button.setToolTip("使用全白 Test Pattern 和 SIM Camera Settings 曝光。开启 Z-Scan 时每层拍摄并保存一张。")
         button.setEnabled(bool(
             getattr(self, "sim_camera_connected", False) and getattr(self, "sim_slm_connected", False)
@@ -502,6 +512,8 @@ class AcquisitionMixin:
             return SimMainWindow._retry_widefield_cleanup(self)
         # 关窗开始后不再开始新任务；“重试关光”是停止类，上面照常可用。
         if getattr(self, "_sim_stage_position_closing", False):
+            return False
+        if getattr(self, "_sim_slm_needs_daq_reset", False):
             return False
         # DAQ 线位还没同步到 controller：宽场按 controller 的线位出光，拒绝，且不能先发关光请求。
         if SimMainWindow._reject_when_daq_unsynced(self, manual=True, what="宽场采集已拒绝"):
@@ -530,6 +542,7 @@ class AcquisitionMixin:
         save_spec = self._reserve_next_sim_save_spec(z_scan_config=z_config, objective_id=objective_id)
         self._widefield_config_snapshot = (
             SimTaskConfig(laser_wavelength_nm=config.selected_laser_nm,
+                          record_percent=SimMainWindow._snapshot_record_percent(self),
                           camera=copy.copy(config.camera), timing=copy.copy(config.timing)),
             z_config,
             objective_id,
@@ -655,7 +668,11 @@ class AcquisitionMixin:
         )
 
     # 正式 SIM 采集会先停止 live preview，再把当前 UI/config 快照交给后台 controller。
-    def trigger_sim_formal_acquisition(self, trigger_source="manual", raw_only=False):
+    def _snapshot_record_percent(self):
+        aotf = SimMainWindow._aotf_config(self)
+        return None if aotf is None else aotf.record_percent.get(self.sim_app_config.selected_laser_nm, 0)
+
+    def trigger_sim_formal_acquisition(self, trigger_source="manual", raw_only=False, *, _record_percent=None):
         # 关窗开始后不再开始新任务（手动和单片机触发都一样）；放在最前面，先于任何硬件和界面状态的改动。
         if getattr(self, "_sim_stage_position_closing", False):
             return False
@@ -709,11 +726,25 @@ class AcquisitionMixin:
         ):
             return False
         save_location = SimMainWindow._sim_save_location_token(self)
+        if _record_percent is None:
+            _record_percent = SimMainWindow._snapshot_record_percent(self)
+        record_nm = self.sim_app_config.selected_laser_nm if _record_percent is not None else None
+
+        def resume_request():
+            # Never apply a percentage captured for one laser to a different
+            # laser if rebuilding the backend temporarily parked this trigger.
+            if record_nm is None or record_nm == self.sim_app_config.selected_laser_nm:
+                return SimMainWindow.trigger_sim_formal_acquisition(
+                    self, trigger_source=trigger_source, raw_only=raw_only, _record_percent=_record_percent,
+                )
+
         # 正式采集前必须先关找样品激光：SIM9 波形自己驱动激光线，且 set_line 整 port 写
         # 绝不能与波形并存。此处只关光不清空 immediate RO 列表，采集后仍可继续找样品。
         stop_immediate = getattr(self, "stop_immediate_live_mode", None)
         if callable(stop_immediate):
             stop_immediate(reset_dropdown=False)
+        if SimMainWindow._defer_aotf_record(self, resume_request):
+            return True
         # 硬互锁：若找样品激光未能关闭（DAQ 拉低失败、状态仍 active/pending），绝不能启动
         # SIM9 波形（set_line 整 port 与波形并存会破坏 TTL/时序）。中止采集并提示检查 DAQ。
         active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
@@ -728,9 +759,9 @@ class AcquisitionMixin:
         if callable(select_none):
             select_none()
         self.sync_sim_camera_config_from_ui(save_to_disk=False)
-        if not SimMainWindow._sim_runtime_ready(
-            self, lambda: SimMainWindow.trigger_sim_formal_acquisition(self, trigger_source=trigger_source, raw_only=raw_only)
-        ):
+        if record_nm is not None and record_nm != self.sim_app_config.selected_laser_nm:
+            return False
+        if not SimMainWindow._sim_runtime_ready(self, resume_request):
             return
         if not getattr(self, "sim_slm_connected", False):
             qw.QMessageBox.information(
@@ -802,6 +833,7 @@ class AcquisitionMixin:
             app_config_snapshot = app_config_from_dict(app_config_to_dict(self.sim_app_config))
             task = SimTaskConfig(
                 laser_wavelength_nm=app_config_snapshot.selected_laser_nm,
+                record_percent=_record_percent,
                 mask_radius_mm=float(repertoire_profile.mask_radius_mm),
                 pattern_files=list(app_config_snapshot.pattern_files),
                 running_order_name=self.sim_app_config.selected_running_order,

@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BEFORE_MERGE = REPO_ROOT / "patterns" / "2d_1.75_BEFORE_MERGE.repz11"
+BEFORE_MERGE = REPO_ROOT / "patterns" / "patterns_mf_f180" / "2d_1.75_BEFORE_MERGE.repz11"
 NINE_PATTERN_GROUP = "<" + " ".join(
     f"(A{polarity},{index})" for polarity in "+-" for index in range(18, 27)
 ) + " >"

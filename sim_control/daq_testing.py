@@ -128,16 +128,18 @@ def _clone_app_config(config: AppConfig) -> AppConfig:
     return app_config_from_dict(app_config_to_dict(config))
 
 
-def build_daq_test_target_items(daq_config: DaqLineConfig) -> list[tuple[str, str]]:
+def build_daq_test_target_items(
+    daq_config: DaqLineConfig, *, aotf_enabled: bool = False,
+) -> list[tuple[str, str]]:
     """根据当前 DAQ 配置生成"测试目标"下拉项目列表。
 
     返回：
-        ``[(target_id, display_text), ...]``：4 路激光单线脉冲 + 1 路 SIM9 完整测试 + 1 路 SLM 激活时序。
+        ``[(target_id, display_text), ...]``：SIM9、SLM 激活时序；仅直连模式提供单线激光脉冲。
     """
     # 1) 4 路激光角色：显示"Laser xxx -> 线名"。
     items = [
         (role, f"{ROLE_LABELS[role]} -> {getattr(daq_config, role)}")
-        for role in DAQ_PULSE_TEST_ROLES
+        for role in (() if aotf_enabled else DAQ_PULSE_TEST_ROLES)
     ]
     # 2) 末尾追加完整 SIM9 测试项；ID 用 ``SIM_ACQUISITION_TEST_ID`` 常量。
     items.append((SIM_ACQUISITION_TEST_ID, "SIM采集"))
@@ -217,6 +219,8 @@ class DaqTestRunner:
         self.immediate_ro_indices = {int(i) for i in immediate_ro_indices} if immediate_ro_indices else set()
         self._camera_externally_owned = bool(camera_externally_owned)
         self._selected_laser_nm_snapshot = selected_laser_nm
+        aotf = getattr(config, "aotf", None)
+        self._record_power_snapshot = dict(aotf.record_percent) if aotf is not None else None
         self._loaded_pattern_result = None
         self.slm_repertoire_profile = slm_repertoire_profile
         self._on_slm_repertoire_invalid = on_slm_repertoire_invalid
@@ -288,6 +292,8 @@ class DaqTestRunner:
         plan,
         frame_count: int = 9,
         stop_event: threading.Event | None = None,
+        *,
+        selected_laser_nm: int | None = None,
     ) -> tuple[np.ndarray, list[float]]:
         """arm → activate SLM RO → play DAQ waveform → read frames.
 
@@ -300,7 +306,7 @@ class DaqTestRunner:
         return self.camera_adapter.read_frame_sequence(
             frame_count=frame_count,
             pattern_files=list(self._loaded_pattern_result.pattern_files),
-            laser_wavelength_nm=self.config.selected_laser_nm,
+            laser_wavelength_nm=(self._selected_laser_nm() if selected_laser_nm is None else selected_laser_nm),
             stop_event=stop_event,
         )
 
@@ -312,6 +318,8 @@ class DaqTestRunner:
         stop_event: threading.Event | None = None,
     ) -> None:
         """对选中的激光 TTL 线输出 1 秒短脉冲，用于接线确认。"""
+        if self._record_power_snapshot is not None:
+            raise HardwareError("AOTF 模式下禁止独立激光脉冲测试；请用 SIM 采集测试。")
         line_name = getattr(daq_config, target_role)
         device_name, _, line_index = parse_line_name(line_name)
         # 已请求取消则直接跳过脉冲；脉冲期间的取消由 pulse_line 分片 sleep 响应（提前拉低）。
@@ -344,6 +352,11 @@ class DaqTestRunner:
         profile = self._validate_slm_repertoire()
         # 3) 使用调用方快照的波长（worker 场景），或从 runner 快照读取。
         laser_nm = selected_laser_nm if selected_laser_nm is not None else self._selected_laser_nm()
+        record_percent = None
+        if self._record_power_snapshot is not None:
+            if not self.config.aotf.available(laser_nm, simulation=self.config.backend.simulation_mode):
+                raise HardwareError(f"{laser_nm} nm 的 AOTF 接线或功率曲线尚未验证。")
+            record_percent = self._record_power_snapshot[laser_nm]
         camera_config = _clone_app_config(self.config).camera
         # 4) 测试曝光固定为 500 ms；帧间隔稍后按相机 apply_config 返回值计算。
         camera_config.exposure_us = SIM_ACQUISITION_TEST_EXPOSURE_US
@@ -370,7 +383,13 @@ class DaqTestRunner:
             f"sim_acquisition_{laser_nm}nm_{exposure_ms}ms",
         )
         was_camera_connected = self._camera_connected_for_test_cleanup()
+        record_started = False
         try:
+            if record_percent is not None:
+                if stop_event is not None and stop_event.is_set():
+                    raise HardwareError("SIM 采集测试已取消。")
+                self.daq_adapter.begin_record(laser_nm, record_percent)
+                record_started = True
             # 7) 先把 ROI / 曝光下发给相机并读取其 timing 推荐值；旧 adapter 或 mock
             #    未返回 dict 时按“缺失推荐值”处理，回退 50 ms。
             camera_result = self.camera_adapter.apply_config(camera_config)
@@ -395,7 +414,11 @@ class DaqTestRunner:
                 plan=plan,
                 frame_count=9,
                 stop_event=stop_event,
+                selected_laser_nm=laser_nm,
             )
+            if record_started:
+                record_started = False  # 关断失败保持锁定，由明确重试处理。
+                self.daq_adapter.end_record()
             # 9) 计算实际采集耗时 + 写 TIFF；写盘**不**计入 actual_duration。
             actual_duration_s = max(0.0, time.perf_counter() - float(acquisition_started_at_s))
             self._write_uint16_tiff(output_path, stack)
@@ -405,12 +428,17 @@ class DaqTestRunner:
                 daq_waveform_duration_s=float(plan.duration_s),
             )
         finally:
-            # 10) 相机 cleanup + DAQ 全 0（与其它测试 finally 收尾一致）。
-            self._cleanup_test_camera(was_camera_connected)
+            # AOTF 关断必须确认；故障不作为成功返回，也不在此自动重试。
             try:
-                self.daq_adapter.set_all_low(daq_config.device_name)
-            except Exception:
-                logger.warning("SIM teardown step failed; continuing cleanup.", exc_info=True)
+                if record_started:
+                    self.daq_adapter.end_record()
+            finally:
+                self._cleanup_test_camera(was_camera_connected)
+                if record_percent is None:
+                    try:
+                        self.daq_adapter.set_all_low(daq_config.device_name)
+                    except Exception:
+                        logger.warning("SIM teardown step failed; continuing cleanup.", exc_info=True)
 
     def _run_slm_activation_timing_test(
         self,

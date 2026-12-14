@@ -353,13 +353,13 @@ class SimAcquisitionAppCliTests(unittest.TestCase):
     def test_configs_failing_strict_read_are_refused_before_qt_without_changes(self):
         v24 = valid_payload()
         v24["config_version"] = 24
-        v26 = valid_payload()
-        v26["config_version"] = 26
+        v27 = valid_payload()
+        v27["config_version"] = 27
         no_system = valid_payload()
         no_system.pop("system")
         cases = (
             ("v24", v24, "utf-8", ("配置版本过旧", "systems.migrate_settings", "--write")),
-            ("v26", v26, "utf-8", ("配置版本比程序新", "更新代码")),
+            ("v27", v27, "utf-8", ("配置版本比程序新", "更新代码")),
             ("空对象", {}, "utf-8", ("config_version",)),
             ('"daq": {}', dict(valid_payload(), daq={}), "utf-8", ("daq.",)),
             ("缺 system", no_system, "utf-8", ("缺少 system",)),

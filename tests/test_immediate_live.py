@@ -476,7 +476,7 @@ class ImmediateLaserDriveTests(unittest.TestCase):
         self.assertFalse(self.controller.is_immediate_live_active)
         self.assertNotIn(self.ro_488, self.controller._immediate_live_ro_indices)
 
-    def test_activation_failure_pulls_low_and_clears(self):
+    def test_activation_failure_after_low_preflight_never_attempts_high(self):
         before_low = self.daq.set_all_low_calls
         with mock.patch.object(
             self.controller.slm_adapter, "activate_prepared_patterns", side_effect=HardwareError("boom")
@@ -484,7 +484,9 @@ class ImmediateLaserDriveTests(unittest.TestCase):
             with self.assertRaises(HardwareError):
                 self.controller.activate_immediate_running_order(self.ro_488, 488)
         self.assertFalse(self.controller.is_immediate_live_active)
-        # 失败路径 best-effort 拉低。
+        self.assertFalse(self.controller.is_immediate_live_engaged)
+        self.assertEqual(self.daq.set_line_calls, [])
+        # 只做过预检，未写高就没有待清理的端口。
         self.assertEqual(self.daq.set_all_low_calls, before_low + 1)
 
     def test_stop_raises_and_keeps_state_when_low_fails(self):
@@ -508,12 +510,12 @@ class ImmediateLaserDriveTests(unittest.TestCase):
     def test_activate_cleanup_keeps_arming_line_when_low_fails(self):
         # 硬件安全回归（codex blocking B1）：激活中途失败且清理拉低也失败时，保留 arming line，
         # 使后续 stop 能据此重试拉低（不能丢失"激光线可能已写高"的信息）。
-        with mock.patch.object(
-            self.controller.slm_adapter, "activate_prepared_patterns", side_effect=HardwareError("boom")
+        with (
+            mock.patch.object(self.daq, "set_line", side_effect=HardwareError("high failed")),
+            mock.patch.object(self.daq, "set_all_low", side_effect=[None, RuntimeError("daq down")]),
         ):
-            with mock.patch.object(self.daq, "set_all_low", side_effect=RuntimeError("daq down")):
-                with self.assertRaises(HardwareError):
-                    self.controller.activate_immediate_running_order(self.ro_488, 488)
+            with self.assertRaisesRegex(HardwareError, "high failed"):
+                self.controller.activate_immediate_running_order(self.ro_488, 488)
         self.assertFalse(self.controller.is_immediate_live_active)
         self.assertIsNotNone(self.controller._immediate_live_line)
         # DAQ 恢复后 stop 据保留的 line 重试拉低并清状态。
@@ -523,12 +525,12 @@ class ImmediateLaserDriveTests(unittest.TestCase):
     def test_engaged_reflects_residual_arming_line_after_failed_cleanup(self):
         # codex round-2 blocking 回归：激活失败 + 清理拉低也失败 → active 仍 False，但 engaged
         # 必须为 True（保留 arming line、激光可能仍高），供正式采集互锁 fail-safe 拦截。
-        with mock.patch.object(
-            self.controller.slm_adapter, "activate_prepared_patterns", side_effect=HardwareError("boom")
+        with (
+            mock.patch.object(self.daq, "set_line", side_effect=HardwareError("high failed")),
+            mock.patch.object(self.daq, "set_all_low", side_effect=[None, RuntimeError("daq down")]),
         ):
-            with mock.patch.object(self.daq, "set_all_low", side_effect=RuntimeError("daq down")):
-                with self.assertRaises(HardwareError):
-                    self.controller.activate_immediate_running_order(self.ro_488, 488)
+            with self.assertRaisesRegex(HardwareError, "high failed"):
+                self.controller.activate_immediate_running_order(self.ro_488, 488)
         self.assertFalse(self.controller.is_immediate_live_active)
         self.assertTrue(self.controller.is_immediate_live_engaged)
         # DAQ 恢复后 stop → 清状态 → engaged 归 False。
@@ -909,7 +911,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
             complete_job()
         self.assertFalse(controller.is_immediate_live_engaged)
         self.assertFalse(window._sim_alignment_engaged())
-        self.assertEqual(daq.set_all_low_calls, before_low + 1)
+        self.assertEqual(daq.set_all_low_calls, before_low + 2)  # 预检、关窗关光
 
     def test_alignment_close_after_native_return_still_turns_laser_off_after_close_timeout(self):
         window, combo, controller = self._alignment_window()
@@ -970,7 +972,7 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
                     commands.attach_mock(laser_off, "laser_off")
                     commands.attach_mock(disconnect, "disconnect")
                     if off_fails:
-                        laser_off.side_effect = RuntimeError("DAQ down")
+                        laser_off.side_effect = [None, RuntimeError("DAQ down")]
                     self._pick_alignment_ro(combo, "488_1.75_2d_imm_f1")
                     complete_job()
                     if not off_fails:
@@ -981,7 +983,9 @@ class ImmediateLiveGuiGuardTests(unittest.TestCase):
                 self.assertEqual(window.sim_slm_connected, off_fails)
                 self.assertEqual(controller.slm_adapter.is_connected(), off_fails)
                 self.assertEqual(controller.is_immediate_live_engaged, off_fails)
-                expected = ["laser_off"] if off_fails else ["laser_off", "disconnect"]
+                expected = ["laser_off", "laser_off"]  # 预检、断开前关光
+                if not off_fails:
+                    expected.append("disconnect")
                 self.assertEqual([call[0] for call in commands.mock_calls], expected)
 
     def test_alignment_blocks_other_hardware_entries_without_turning_laser_off(self):

@@ -492,7 +492,7 @@ class ZScanMixin:
             "btn_main_daq_test", "btn_main_daq_refresh", "cmb_main_daq_test_target",
             "cmb_main_daq_device", "btn_sCMOS_connection", "btn_sCMOS_live",
             "btn_sCMOS_refresh", "cmb_sCMOS_camera", "btn_SLM_connection",
-            "btn_SLM_refresh", "cmb_SLM_device", "cmb_SLM_immediateRO",
+            "btn_SLM_refresh", "cmb_SLM_device", "cmb_SLM_immediateRO", "cmb_SLM_laser",
         )
         if running:
             self._zscan_previous_control_states = {}

@@ -31,7 +31,7 @@ test_captures/
 crash_frames/
 **/crash_frames/
 data/z_scan_timing_history.jsonl
-patterns/*.repz11.bak
+patterns/**/*.repz11.bak
 wiener_reconstruction_fast/
 
 SDK/*

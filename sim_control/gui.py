@@ -411,6 +411,7 @@ class SimControlWindow(QMainWindow):
             self.config.backend,
             self,
             red_laser_nm=int(self.config.red_laser_nm),
+            **({"app_config": self.config} if self.config.aotf is not None else {}),
         )
         self.controller.z_scan_config = self.config.z_scan
         self.controller.reconstruction_config = self.config.reconstruction
@@ -517,6 +518,7 @@ class SimControlWindow(QMainWindow):
         for role in DAQ_ROLE_ORDER:
             combo = QComboBox()
             combo.setEditable(False)
+            combo.setEnabled(self.config.aotf is None)
             self.line_combos[role] = combo
             form.addRow(ROLE_LABELS[role], combo)
         layout.addLayout(form)
@@ -821,7 +823,8 @@ class SimControlWindow(QMainWindow):
 
     def _sync_config_from_widgets(self) -> None:
         """把所有控件值一次性写回 ``self.config``，让后续保存/启动 worker 拿到一致状态。"""
-        self.config.daq = self._current_daq_config()
+        if self.config.aotf is None:
+            self.config.daq = self._current_daq_config()
         self.config.camera = self._current_camera_config()
         self.config.timing = self._current_timing_config()
         self.config.pattern_files = self._current_pattern_files()
@@ -899,6 +902,10 @@ class SimControlWindow(QMainWindow):
         # 窗口绑定的是拿锁时固定下来的路径：读它不跟随末级链接（``pinned=True``），变成链接就报错，免得在只持 A 锁时
         # 加载并应用别处的配置。
         config = load_app_config_strict(self.config.config_path or default_config_path(), pinned=True)
+        if self.config.aotf is not None or config.aotf is not None:
+            if (config.aotf != self.config.aotf or config.backend != self.config.backend
+                    or config.daq != self.config.daq or config.red_laser_nm != self.config.red_laser_nm):
+                raise HardwareError("本机 AOTF 配置已改变，须关闭窗口并重新启动。")
         self.config = config
         self.config.selected_running_order = ""
         self.controller.red_laser_nm = int(self.config.red_laser_nm)
@@ -1167,6 +1174,8 @@ class SimControlWindow(QMainWindow):
         profile = self.controller.require_slm_repertoire()
         return SimTaskConfig(
             laser_wavelength_nm=self.config.selected_laser_nm,
+            record_percent=(None if self.config.aotf is None else
+                            self.config.aotf.record_percent.get(self.config.selected_laser_nm, 0)),
             mask_radius_mm=profile.mask_radius_mm,
             pattern_files=list(self.config.pattern_files),
             running_order_name="",
@@ -1236,6 +1245,9 @@ class SimControlWindow(QMainWindow):
     @_catch_to_error
     def _stop_acquisition(self) -> None:
         """Stop 按钮：让 controller 置位 stop_event；worker 会尽快取消。"""
+        if not self.controller.is_busy and getattr(self.controller, "aotf_shutdown_pending", False) is True:
+            self._start_camera_command(self.controller.stop_immediate_live, "已确认 AOTF 关光。")
+            return
         self.controller.stop()
         self._log("Stop requested.")
 
@@ -1406,6 +1418,10 @@ class SimControlWindow(QMainWindow):
             event.ignore()
             return
         self._acquisition_close_pending = False
+        if getattr(self.controller, "aotf_shutdown_pending", False) is True:
+            self._set_error("AOTF 关光未确认。请点击 Stop 重试关光后退出。")
+            event.ignore()
+            return
         if self._closing:
             if self._close_ready:
                 self.runtime_heartbeat_timer.stop()

@@ -1,11 +1,8 @@
-"""轻量 GUI 卡顿诊断。
-
-诊断线程只读取心跳时间和少量状态；只有发现心跳超时才在后台写轮转日志并
-抓取 Python 线程栈，因此不会把文件 I/O 放进相机/采集实时路径。
-"""
+"""GUI 心跳与独立硬件命令诊断。仅监测线程写日志、抓取 Python 线程栈。"""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import faulthandler
 import json
 import logging
@@ -15,6 +12,92 @@ import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
+_local = threading.local()
+
+
+class HardwareCommandTrace:
+    """只存标量和事件，不持有窗口或 Qt 线程。每条命令只有一个执行者。"""
+
+    def __init__(self, title, pattern, wavelength):
+        self.started = time.monotonic()
+        self._lock = threading.Lock()
+        self._state = dict(command=title, pattern=pattern, wavelength_nm=wavelength,
+                           stage="等待硬件线程启动", worker="starting",
+                           command_id=time.monotonic_ns())
+        self._events = []
+        self._reported = False
+        self._finished = False
+        self.update("submitted")
+
+    def _append(self, event, **details):
+        self._events.append(dict(self._state, event=event, timestamp=time.time(),
+                                 elapsed_s=round(time.monotonic() - self.started, 4), **details))
+
+    def update(self, event, **fields):
+        with self._lock:
+            if fields and all(self._state.get(k) == v for k, v in fields.items()):
+                return
+            self._state.update(fields)
+            self._append(event)
+
+    def status(self):
+        with self._lock:
+            return self._state["stage"], time.monotonic() - self.started
+
+    @contextmanager
+    def stage(self, name):
+        start = time.monotonic()
+        with self._lock:
+            previous = self._state["stage"]
+            self._state["stage"] = name
+            self._append("stage_start")
+        error = None
+        try:
+            yield
+        except BaseException as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            with self._lock:
+                self._append("stage_end", duration_s=round(time.monotonic() - start, 4), error=error)
+                self._state["stage"] = previous
+
+    def finish(self, **details):
+        with self._lock:
+            self._append("released", **details)
+            self._finished = True
+
+    def drain(self):
+        with self._lock:
+            if not self._finished and not self._reported and time.monotonic() - self.started >= 5:
+                self._reported = True
+                self._append("command_stall")
+            events, self._events = self._events, []
+            return events, self._finished
+
+
+@contextmanager
+def command_trace_scope(trace):
+    previous = getattr(_local, "trace", None)
+    _local.trace = trace
+    try:
+        if trace is not None:
+            trace.update("started", worker="running", thread=hex(threading.get_ident()), stage="执行硬件命令")
+        yield
+    finally:
+        _local.trace = previous
+        if trace is not None:
+            trace.update("returned", worker="returned", stage="等待界面处理结果")
+
+
+@contextmanager
+def command_stage(name):
+    trace = getattr(_local, "trace", None)
+    if trace is None:
+        yield
+    else:
+        with trace.stage(name):
+            yield
 
 
 class RuntimeDiagnostics:
@@ -39,6 +122,11 @@ class RuntimeDiagnostics:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._stall_reported_at = 0.0
+        self._commands = set()
+
+    def track_command(self, trace):
+        with self._lock:
+            self._commands.add(trace)
 
     def start(self) -> None:
         with self._lock:
@@ -82,6 +170,7 @@ class RuntimeDiagnostics:
 
     def _monitor(self) -> None:
         while not self._stop_event.wait(self.check_interval_s):
+            self._flush_commands()
             now = time.monotonic()
             with self._lock:
                 age = now - self._heartbeat_at
@@ -99,11 +188,35 @@ class RuntimeDiagnostics:
                 self._write_stall_report(age, operation, queues)
             except Exception:
                 logger.warning("Unable to write runtime stall diagnostics", exc_info=True)
+        self._flush_commands()
 
-    def _write_stall_report(self, age: float, operation: str, queues: dict[str, Any]) -> None:
+    def _flush_commands(self):
+        with self._lock:
+            commands = tuple(self._commands)
+        events = []
+        for command in commands:
+            batch, finished = command.drain()
+            events.extend(batch)
+            if finished:
+                with self._lock:
+                    self._commands.discard(command)
+        if not events:
+            return
+        try:
+            path = self._log_path("commands")
+            with path.open("a", encoding="utf-8") as stream:
+                for entry in sorted(events, key=lambda item: item["timestamp"]):
+                    stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    if entry["event"] == "command_stall":
+                        stream.flush()
+                        faulthandler.dump_traceback(file=stream, all_threads=True)
+        except Exception:
+            logger.warning("Unable to write hardware diagnostics", exc_info=True)
+
+    def _log_path(self, kind: str) -> Path:
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        path = self.log_dir / f"{self.name}_stall.log"
-        rotated = self.log_dir / f"{self.name}_stall.log.1"
+        path = self.log_dir / f"{self.name}_{kind}.log"
+        rotated = path.with_suffix(".log.1")
         try:
             if path.exists() and path.stat().st_size > 2 * 1024 * 1024:
                 if rotated.exists():
@@ -111,6 +224,10 @@ class RuntimeDiagnostics:
                 path.replace(rotated)
         except OSError:
             pass
+        return path
+
+    def _write_stall_report(self, age: float, operation: str, queues: dict[str, Any]) -> None:
+        path = self._log_path("stall")
         with path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),

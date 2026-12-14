@@ -14,7 +14,7 @@ import pytest
 from tools import build_radius_repertoires as builder
 
 
-TEMPLATE = Path(__file__).resolve().parents[1] / "patterns/2d_1.75.repz11"
+TEMPLATE = Path(__file__).resolve().parents[1] / "patterns/patterns_mf_f180/2d_1.75.repz11"
 PREVIEW_HEADER = b'\n "561_1.75_2d_imm_3dir"\n[HWA \n\n <'
 PREVIEW_TRAILER = b" >\n]\n"
 THREE_DIRECTIONS_ONE_PHASE = b"(A+,18) (A-,18) (A+,21) (A-,21) (A+,24) (A-,24)"

@@ -59,8 +59,9 @@ class WhiteTestPatternControllerTests(unittest.TestCase):
             controller.activate_white_test_pattern(488)
             controller.activate_immediate_running_order(ro["index"], 488)
         self.assertEqual(operations.mock_calls, [
-            call.low("Dev1"), call.low("Dev1"), call.white(True), call.laser("Dev1", 10, high=True),
-            call.low("Dev1"), call.white(False), call.select(ro["index"]), call.laser("Dev1", 10, high=True),
+            call.low("Dev1"), call.white(True), call.laser("Dev1", 10, high=True),
+            call.low("Dev1"), call.white(False), call.select(ro["index"]),
+            call.laser("Dev1", 10, high=True),
         ])
 
     def test_cancellation_during_slm_write_disables_override_before_returning(self):
@@ -140,13 +141,15 @@ class WhiteTestPatternControllerTests(unittest.TestCase):
     def test_shutdown_retains_slm_when_test_pattern_cannot_be_disabled(self):
         self.controller.activate_white_test_pattern(488)
         with patch.object(self.slm, "set_white_test_pattern", side_effect=HardwareError("USB failed")):
-            self.assertTrue(self.controller.shutdown())
+            self.assertFalse(self.controller.shutdown(timeout_ms=100))
+            self.controller._shutdown_reaper.join(timeout=1)
+            self.assertFalse(self.controller._shutdown_reaper.is_alive())
             self.assertTrue(self.slm.is_connected())
             self.assertTrue(self.controller.is_immediate_live_engaged)
-        self.controller.disconnect_slm()
+        self.assertTrue(self.controller.shutdown())
         self.assertFalse(self.slm.is_connected())
 
-    def test_initial_low_failure_prevents_touching_slm_and_leaves_retry(self):
+    def test_initial_low_failure_prevents_touching_slm_without_claiming_port(self):
         with (
             patch.object(self.daq, "set_all_low", side_effect=HardwareError("DAQ failed")),
             patch.object(self.slm, "set_white_test_pattern") as white,
@@ -156,6 +159,6 @@ class WhiteTestPatternControllerTests(unittest.TestCase):
                 self.controller.activate_white_test_pattern(488)
             white.assert_not_called()
             laser.assert_not_called()
-            self.assertTrue(self.controller.is_immediate_live_engaged)
-        self.controller.stop_immediate_live()
-        self.assertFalse(self.controller.is_immediate_live_engaged)
+            self.assertFalse(self.controller.is_immediate_live_engaged)
+            self.controller.disconnect_slm()
+            self.assertFalse(self.slm.is_connected())

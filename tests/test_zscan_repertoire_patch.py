@@ -84,7 +84,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
     def test_missing_sequence_file_entry_fails_closed_without_changing_archive(self):
         from tools import add_zscan_ro
 
-        source_repz = Path("patterns/2d_1.75.repz11")
+        source_repz = Path("patterns/patterns_mf_f180/2d_1.75.repz11")
         missing_filename = next(iter(add_zscan_ro.SEQUENCE_ALIASES.values()))
         with tempfile.TemporaryDirectory() as temp_dir:
             target = Path(temp_dir) / "missing-sequence.repz11"
@@ -106,7 +106,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
     def test_atomic_replace_failure_keeps_original_and_cleans_temp_file(self):
         from tools import add_zscan_ro
 
-        source_repz = Path("patterns/2d_1.75.repz11")
+        source_repz = Path("patterns/patterns_mf_f180/2d_1.75.repz11")
         with tempfile.TemporaryDirectory() as temp_dir:
             target = Path(temp_dir) / "atomic.repz11"
             with zipfile.ZipFile(source_repz, "r") as src:
@@ -166,7 +166,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
     def test_patch_repertoire_rejects_archive_missing_required_alias(self):
         from tools import add_zscan_ro
 
-        source_repz = Path("patterns/2d_1.75.repz11")
+        source_repz = Path("patterns/patterns_mf_f180/2d_1.75.repz11")
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_repz = Path(temp_dir) / "bad.repz11"
             shutil.copy2(source_repz, temp_repz)
@@ -187,7 +187,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
     def test_patch_repertoire_is_idempotent_preserves_entries_and_adds_twelve_ros(self):
         from tools import add_zscan_ro
 
-        source_repz = Path("patterns/2d_1.75.repz11")
+        source_repz = Path("patterns/patterns_mf_f180/2d_1.75.repz11")
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_repz = Path(temp_dir) / "copy.repz11"
             shutil.copy2(source_repz, temp_repz)
@@ -231,7 +231,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
             self.assertEqual(after_comment, b"zscan-archive-comment")
 
     def test_current_archive_uses_d_aliases_for_zscan_20ms(self):
-        repz_path = Path("patterns/2d_1.75.repz11")
+        repz_path = Path("patterns/patterns_mf_f180/2d_1.75.repz11")
         with zipfile.ZipFile(repz_path, "r") as repz:
             rep_name = next(name for name in repz.namelist() if name.endswith(".rep"))
             rep_text = repz.read(rep_name).decode("utf-8")
@@ -250,7 +250,7 @@ class ZScanRepertoirePatchTests(unittest.TestCase):
     def test_current_archive_contains_all_80_running_orders_and_16_zscan_blocks(self):
         from tools import add_zscan_ro
 
-        repz_path = Path("patterns/2d_1.75.repz11")
+        repz_path = Path("patterns/patterns_mf_f180/2d_1.75.repz11")
         with zipfile.ZipFile(repz_path, "r") as repz:
             rep_name = next(name for name in repz.namelist() if name.endswith(".rep"))
             rep_text = repz.read(rep_name).decode("utf-8")

@@ -4,7 +4,7 @@
     本文件是 ``AppConfig`` 数据类与磁盘上 JSON 配置文件之间的唯一桥梁：
         - ``load_app_config(path)``：从 JSON 读取并升级到当前 schema 版本（宽松读取：补缺失字段、
           做兼容转换；读旧文件、迁移命令读旧配置时用）。
-        - ``load_app_config_strict(path, system=...)``：严格读取本系统的正式配置（v25），在补任何
+        - ``load_app_config_strict(path, system=...)``：严格读取本系统的正式配置（v25/v26），在补任何
           默认值之前逐条检查，不合格抛 ``StrictConfigError``，不新建、不改写文件；相关的
           ``read_config_json`` / ``parse_v25_payload`` / ``check_raw_app_config`` /
           ``normalize_integral_floats`` 也给旧格式识别和迁移命令用。
@@ -26,8 +26,8 @@
           覆盖本文件全部分支。
 
 关键概念：
-    - ``CURRENT_CONFIG_VERSION``：当前 schema 版本号。新增字段或重命名时
-      要让此值 +1，并在 ``_MIGRATIONS`` 末尾追加迁移函数。
+    - ``CURRENT_CONFIG_VERSION``：直连 DIO 默认版本与旧配置的迁移目标。
+      ``AOTF_CONFIG_VERSION`` 是仅由显式离线导入启用的微流控本机配置版本。
     - ``default_config_path()`` / ``set_default_config_path()``：进程级默认配置路径。
       各系统入口在 import 主窗口前把它设成本系统的配置路径；没设时就是
       ``DEFAULT_CONFIG_PATH``（微流控配置）。设了覆盖后，无参 ``load_app_config()``
@@ -44,8 +44,7 @@
       （``^[a-z][a-z0-9_]*$``），不认识具体有哪些系统（登记表在 ``systems/``）。
 
 维护要点：
-    - 任何对 ``models.AppConfig`` 字段的添加/重命名/默认值变更都必须同步加
-      一个迁移函数到 ``_MIGRATIONS``，并把 ``CURRENT_CONFIG_VERSION`` 升一。
+    - 直连 DIO 配置结构变更须同步处理旧版本迁移，不能由迁移隐式启用 AOTF。
     - ``save_app_config`` 会把 ``config_path`` 写回 ``config`` 对象，确保
       下次保存默认沿用相同路径。
     - 不要在本文件做硬件 SDK 调用或 GUI 弹窗；它只处理纯文本配置 IO。
@@ -71,6 +70,7 @@ import time
 import types
 import typing
 
+from .aotf import AotfConfig
 from .models import (
     AppConfig,
     DEFAULT_MASK_RADIUS_MM,
@@ -97,7 +97,7 @@ from .models import (
     supported_lasers_for,
 )
 from .sim_camera_presets import DEFAULT_SIM_CAMERA_SIZE
-from .waveform import validate_daq_line_config
+from .waveform import parse_line_name, validate_daq_line_config
 from .z_stability import (
     ZAcquisitionPositionSettings,
     ZStabilitySettings,
@@ -116,9 +116,9 @@ DEFAULT_CONFIG_PATH = APP_ROOT / "systems" / "microfluidics" / "config" / "sim_c
 # 旧版本的根目录配置路径。新代码不再使用，但加载逻辑会回落兼容，免得用户的旧 JSON 丢失。
 LEGACY_CONFIG_PATH = APP_ROOT / "sim_control_config.json"
 
-# 当前 schema 版本号；新增字段时此值递增并配合 ``_MIGRATIONS`` 增加迁移。
-# 必须与 ``models.AppConfig.config_version`` 默认值保持一致。
+# 默认与旧配置的迁移目标仍为直连 DIO v25；AOTF v26 只能显式启用。
 CURRENT_CONFIG_VERSION = 25
+AOTF_CONFIG_VERSION = 26
 DEFAULT_RECONSTRUCTION_OUTPUT_DIR = "data/reconstruction"
 RECONSTRUCTION_SAVED_PARAMS_FALLBACKS = {"fail", "estimate"}
 
@@ -876,7 +876,15 @@ def app_config_to_dict(config: AppConfig) -> dict:
     payload["system_settings"] = copy.deepcopy(config.system_settings)
     # 5) 写盘前强制标当前 schema 版本：防止 ``AppConfig`` 默认值漂移时写出
     #    过期版本号、导致下次加载重跑迁移（迁移非幂等时会出错）。
-    payload["config_version"] = CURRENT_CONFIG_VERSION
+    if config.aotf is None:
+        if config.config_version == AOTF_CONFIG_VERSION:
+            raise ValueError("AOTF v26 cannot be serialized without its AOTF settings")
+        payload.pop("aotf", None)
+        payload["config_version"] = CURRENT_CONFIG_VERSION
+    else:
+        validate_aotf_installation(config)
+        payload["aotf"] = config.aotf.to_payload()
+        payload["config_version"] = AOTF_CONFIG_VERSION
     return payload
 
 
@@ -898,6 +906,21 @@ def app_config_from_dict(payload: dict) -> AppConfig:
     #    注意：绝不在迁移链外再调用 ``_migrate_red_laser_aliases``——历史上那条二次调用会把
     #    每次加载的 647 机器配置重新压回 638（命门）。红光身份归一只在迁移链内（v13）处理。
     payload = _run_migrations(dict(payload))
+    version = int(payload.get("config_version", CURRENT_CONFIG_VERSION))
+    if version > AOTF_CONFIG_VERSION:
+        raise ValueError(f"Unsupported SIM configuration version: {version}")
+    if version != AOTF_CONFIG_VERSION and "aotf" in payload:
+        raise ValueError("AOTF settings require config_version 26")
+    if version == AOTF_CONFIG_VERSION:
+        daq_raw = payload.get("daq")
+        keys = {item.name for item in dataclass_fields(DaqLineConfig)}
+        if not isinstance(daq_raw, dict) or not keys.issubset(daq_raw):
+            raise ValueError("AOTF v26 requires explicit DAQ device and wiring")
+        system_raw = payload.get("system")
+        if not isinstance(system_raw, str) or system_raw.strip() != "microfluidics":
+            raise ValueError("AOTF v26 requires explicit microfluidics system identity")
+        if "red_laser_nm" not in payload:
+            raise ValueError("AOTF v26 requires an explicit red wavelength")
     # 2) 各子配置直接用 ``**`` 解包：缺失字段由 dataclass 默认值兜底。
     daq = DaqLineConfig(**(payload.get("daq") or {}))
     camera = CameraConfig(**(payload.get("camera") or {}))
@@ -995,7 +1018,8 @@ def app_config_from_dict(payload: dict) -> AppConfig:
     # 7) ``config_path`` 在 JSON 中通常为空，回落到当前默认配置路径（``default_config_path()``，
     #    系统入口设过覆盖时就是本系统的配置）的字符串。
     config_path = str(payload.get("config_path", default_config_path()))
-    return AppConfig(
+    aotf = AotfConfig.from_payload(payload.get("aotf")) if version == AOTF_CONFIG_VERSION else None
+    config = AppConfig(
         daq=daq,
         camera=camera,
         timing=timing,
@@ -1010,9 +1034,30 @@ def app_config_from_dict(payload: dict) -> AppConfig:
         system=system,
         save=save,
         system_settings=system_settings,
-        config_version=CURRENT_CONFIG_VERSION,
+        config_version=version,
         config_path=config_path,
+        aotf=aotf,
     )
+    validate_aotf_installation(config)
+    return config
+
+
+def validate_aotf_installation(config: AppConfig) -> None:
+    """Prevent a v26 calibration from being used with another system or DIO wiring."""
+    if config.aotf is None:
+        if config.config_version == AOTF_CONFIG_VERSION:
+            raise ValueError("Missing AOTF settings for config_version 26")
+        return
+    if config.system != "microfluidics" or config.red_laser_nm != 638:
+        raise ValueError("AOTF v26 is only supported on microfluidics with the 638 nm red channel")
+    config.aotf.validate()
+    validate_daq_line_config(config.daq)
+    for role, expected in (
+        ("laser_405_line", 9), ("laser_488_line", 10), ("laser_561_line", 11), ("laser_red_line", 12),
+    ):
+        device, port, line = parse_line_name(getattr(config.daq, role))
+        if (device, port, line) != (config.daq.device_name, 0, expected):
+            raise ValueError(f"AOTF {role} must use {config.daq.device_name}/port0/line{expected}")
 
 
 def validate_app_config(config: AppConfig) -> list[str]:
@@ -1026,6 +1071,10 @@ def validate_app_config(config: AppConfig) -> list[str]:
         - 校验维度覆盖相机 ROI、曝光、超时；时序采样率与脉冲宽度；激光波长与 pattern 数量。
     """
     errors: list[str] = []
+    try:
+        validate_aotf_installation(config)
+    except (ValueError, TypeError) as exc:
+        errors.append(str(exc))
     camera = config.camera
     timing = config.timing
 
@@ -1406,7 +1455,8 @@ class StrictConfigError(ValueError):
 
 
 # ``AppConfig`` 里不写进 JSON 的字段：``config_path`` 由实际读取路径赋值。
-_NON_PERSISTED_APP_CONFIG_FIELDS = frozenset({"config_path"})
+# AOTF has its own fail-closed v26 parser, not the generic v25 walker.
+_NON_PERSISTED_APP_CONFIG_FIELDS = frozenset({"config_path", "aotf"})
 
 # ``app_config_to_dict`` 写出的顶层键（v25 共 15 个），按 ``AppConfig`` 字段顺序。
 STRICT_TOP_LEVEL_KEYS: tuple[str, ...] = tuple(
@@ -1616,7 +1666,7 @@ def _log_extra_keys(cls: type, data: dict, path: str) -> None:
     """多出来的键不拒绝，只记日志。"""
     known = {name for name, _ in _persisted_field_hints(cls)}
     for key in data:
-        if key not in known:
+        if key not in known and not (cls is AppConfig and key == "aotf"):
             logger.info("配置里有多出来的键，不影响读取，已忽略：%s", _join_path(path, str(key)))
 
 
@@ -1635,6 +1685,13 @@ def _raw_field_problems(raw: object) -> list[tuple[str, str]]:
         section_problems: list[str] = []
         _check_raw_field(hint, raw, name, name, section_problems)
         problems.extend((name, text) for text in section_problems)
+    if raw.get("config_version") == AOTF_CONFIG_VERSION:
+        try:
+            AotfConfig.from_payload(raw.get("aotf"))
+        except ValueError as exc:
+            problems.append(("aotf", str(exc)))
+    elif "aotf" in raw:
+        problems.append(("aotf", "AOTF settings require config_version 26"))
     _log_extra_keys(AppConfig, raw, "")
     return problems
 
@@ -1707,7 +1764,7 @@ def _drop_unknown_raw_keys(hint: object, value: object) -> None:
         for key in list(value):
             if key in field_hints:
                 _drop_unknown_raw_keys(field_hints[key], value[key])
-            else:
+            elif not (hint is AppConfig and key == "aotf"):
                 del value[key]
         return
     if typing.get_origin(hint) in _UNION_ORIGINS:
@@ -1800,11 +1857,11 @@ def _check_strict_version(raw: dict) -> None:
                 f"请先运行迁移命令 {_MIGRATION_COMMAND}"
             ],
         )
-    if version > CURRENT_CONFIG_VERSION:
+    if version > AOTF_CONFIG_VERSION:
         raise StrictConfigError(
             "too_new",
             [
-                f"这份配置是 v{version}，比当前程序支持的 v{CURRENT_CONFIG_VERSION} 新，"
+                f"这份配置是 v{version}，比当前程序支持的 v{AOTF_CONFIG_VERSION} 新，"
                 "是更新版本的程序写的；请先更新代码再打开，免得旧程序丢掉新字段后再写回"
             ],
         )
@@ -1839,7 +1896,7 @@ def parse_v25_payload(
     system: str | None = None,
     check_system_settings: Callable[[dict], list[str]] | None = None,
 ) -> AppConfig:
-    """严格读取第 3–8 条：检查一份 v25 原始配置字典并解析成 ``AppConfig``；不合格抛 ``StrictConfigError``。
+    """严格读取第 3–8 条：检查一份 v25/v26 原始配置字典并解析成 ``AppConfig``；不合格抛 ``StrictConfigError``。
 
     参数：
         raw: 从文件读出的原始字典（不会被修改）。
@@ -1861,7 +1918,8 @@ def parse_v25_payload(
         )
     _check_strict_version(raw)
     _check_strict_system(raw, system)
-    missing_keys = [key for key in STRICT_TOP_LEVEL_KEYS if key not in raw]
+    keys = STRICT_TOP_LEVEL_KEYS + (("aotf",) if raw["config_version"] == AOTF_CONFIG_VERSION else ())
+    missing_keys = [key for key in keys if key not in raw]
     if missing_keys:
         raise StrictConfigError("missing_keys", [f"缺少顶层字段 {key}" for key in missing_keys])
     problems = _raw_field_problems(raw)

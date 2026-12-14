@@ -60,6 +60,7 @@ import functools
 from pathlib import Path
 
 from sim_control.config_store import (
+    AOTF_CONFIG_VERSION,
     CURRENT_CONFIG_VERSION,
     StrictConfigError,
     _actual_text,
@@ -233,10 +234,15 @@ def merge_sim_candidate(base_config: AppConfig, candidate: AppConfig) -> AppConf
     从 ``clone_sim_app_config(base_config)`` 出发，换上候选的 daq、camera、timing、z_scan、reconstruction、
     pattern_files、selected_laser_nm、red_laser_nm；``selected_running_order`` 置空（连上 SLM 后按新波长重选）；
     ``config_path`` 保持当前配置的。backend（SDK 路径、仿真开关）、led_power、``system``（配置归属）、
-    ``save``、``system_settings`` 都不动。
+    ``save``、``system_settings`` 都不动。若源或目标是 AOTF v26，本机的 DAQ、红光及整个 AOTF
+    段都不由实验文件覆盖，实验的红光选择映射到本机固定红光波长。
     """
     merged = clone_sim_app_config(base_config)
-    merged.daq = copy.deepcopy(candidate.daq)
+    # AOTF wiring and its commissioning are tied to the machine, never to an experiment.
+    # Preserve them even when the current machine is still v25 and the source is v26.
+    keep_local_wiring = base_config.aotf is not None or candidate.aotf is not None
+    if not keep_local_wiring:
+        merged.daq = copy.deepcopy(candidate.daq)
     merged.camera = copy.deepcopy(candidate.camera)
     merged.timing = copy.deepcopy(candidate.timing)
     merged.z_scan = copy.deepcopy(candidate.z_scan)
@@ -244,7 +250,11 @@ def merge_sim_candidate(base_config: AppConfig, candidate: AppConfig) -> AppConf
     merged.pattern_files = list(candidate.pattern_files)
     merged.selected_laser_nm = candidate.selected_laser_nm
     # 机器红光身份必须随配置一起合并，否则加载 647 机器配置会回落默认 638。
-    merged.red_laser_nm = candidate.red_laser_nm
+    if not keep_local_wiring:
+        merged.red_laser_nm = candidate.red_laser_nm
+    elif candidate.selected_laser_nm in (638, 647):
+        # A stored "red" selection refers to this machine's fixed red channel.
+        merged.selected_laser_nm = base_config.red_laser_nm
     merged.selected_running_order = ""
     # LED 的本机连接参数和工作预设由当前机器管理，旧实验配置不覆盖它。
     merged.config_path = base_config.config_path
@@ -280,11 +290,11 @@ def _declared_version(payload: dict, owner: str) -> int | None:
         raise SettingsFileError(
             "bad_version", [f"{owner}的 config_version 必须是整数，{_actual_text(version)}"]
         )
-    if version > CURRENT_CONFIG_VERSION:
+    if version > AOTF_CONFIG_VERSION:
         raise SettingsFileError(
             "too_new",
             [
-                f"{owner}是 v{version}，比当前程序支持的 v{CURRENT_CONFIG_VERSION} 新，是更新版本的程序写的；"
+                f"{owner}是 v{version}，比当前程序支持的 v{AOTF_CONFIG_VERSION} 新，是更新版本的程序写的；"
                 "请先更新代码再打开，免得旧程序丢掉新字段后再写回"
             ],
         )
@@ -305,6 +315,9 @@ def classify_settings_payload(raw: object, *, system_param_keys: Collection[str]
     if not isinstance(raw, dict):
         raise SettingsFileError("not_object", [f"顶层必须是 JSON 对象，{_actual_text(raw)}"])
     version = _declared_version(raw, "这份文件")
+    if version == AOTF_CONFIG_VERSION:
+        # A declared v26 file must go through its strict parser even if sections are missing.
+        return KIND_V25_CONFIG
     present = [name for name in _CONFIG_SECTIONS if name in raw]
     if len(present) == len(_CONFIG_SECTIONS):
         return KIND_V25_CONFIG if version == CURRENT_CONFIG_VERSION else KIND_LEGACY_CONFIG
@@ -364,7 +377,7 @@ def _parse_sim_section(section: object) -> tuple[AppConfig, bool]:
     if not isinstance(section, dict):
         raise SettingsFileError("bad_fields", [f"{owner}必须是 JSON 对象，{_actual_text(section)}"])
     where = f"{owner}："
-    if _declared_version(section, owner) == CURRENT_CONFIG_VERSION:
+    if _declared_version(section, owner) in (CURRENT_CONFIG_VERSION, AOTF_CONFIG_VERSION):
         return _parse_v25_object(section, check_system_settings=None, where=where), False
     return _parse_old_sim_object(section, where=where)
 

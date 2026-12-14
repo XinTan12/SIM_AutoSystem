@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 
-PATTERNS = Path(__file__).resolve().parents[1] / "patterns"
+PATTERNS = Path(__file__).resolve().parents[1] / "patterns" / "patterns_mf_f180"
 # Sequence bytes retain the original R11 timing when regenerating image pixels.
 SEQUENCES_SHA256 = "deb3e5abc9517db7bc5da21cb60edc410e2bd8319c2c328d229cb3a08579ee9f"
 F180_IMAGES_SHA256 = "9a48f092948e53796846d5e81a59fd449b3949063951f67e899bb4472e547dcd"

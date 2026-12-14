@@ -1167,7 +1167,7 @@ def test_late_laser_off_after_close_timeout_still_closes_window(harness, phase):
     def gated_set_all_low(device_name):
         low_gate.pass_through()
         result = original_set_all_low(device_name)
-        laser_events.append("laser_off")
+        laser_events.append("laser_off" if laser_events else "preflight_low")
         return result
 
     def gated_set_line(device_name, line_index, high):
@@ -1193,15 +1193,15 @@ def test_late_laser_off_after_close_timeout_still_closes_window(harness, phase):
     if phase == "laser_on":
         assert wait_for_qt_condition(lambda: window._sim_hardware_command_thread is None, 5), "开光命令没有完成"
         assert controller.is_immediate_live_engaged
-        assert laser_events == ["laser_on"]
+        assert laser_events == ["preflight_low", "laser_on"]
         low_gate.arm()
     elif phase == "activation_in_flight":
         assert line_gate.entered.wait(5), "开光命令没有走到 DAQ"
-        assert laser_events == []
+        assert laser_events == ["preflight_low"]
     else:
         assert command_thread.wait(5000)
         assert controller.is_immediate_live_engaged
-        assert laser_events == ["laser_on"]
+        assert laser_events == ["preflight_low", "laser_on"]
         low_gate.arm()
 
     set_all_low_before = daq.set_all_low_calls
@@ -1228,7 +1228,7 @@ def test_late_laser_off_after_close_timeout_still_closes_window(harness, phase):
 
     (line_gate if phase == "activation_in_flight" else low_gate).release()
     assert wait_for_qt_condition(lambda: not window.isVisible(), 8), "迟到的关光完成后窗口没有关"
-    assert laser_events == ["laser_on", "laser_off"]
+    assert laser_events == ["preflight_low", "laser_on", "laser_off"]
     assert daq.set_all_low_calls > set_all_low_before
     assert not controller.is_immediate_live_engaged
     assert not window._sim_alignment_engaged()

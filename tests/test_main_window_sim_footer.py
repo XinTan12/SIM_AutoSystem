@@ -155,13 +155,15 @@ class SimFooterHarmonizationTests(unittest.TestCase):
             ui = host.ui
             grid = ui.gridLayout_SLMConnection
             pattern = ui.cmb_SLM_immediateRO
+            laser = ui.cmb_SLM_laser
             expected_positions = (
                 (ui.lbl_SLM_device, (0, 0, 1, 1)),
                 (ui.cmb_SLM_device, (0, 1, 1, 1)),
                 (ui.btn_SLM_connection, (0, 2, 1, 1)),
                 (ui.btn_SLM_refresh, (0, 3, 1, 1)),
                 (ui.lbl_SLM_pattern, (1, 0, 1, 1)),
-                (pattern, (1, 1, 1, 3)),
+                (pattern, (1, 1, 1, 2)),
+                (laser, (1, 3, 1, 1)),
             )
             self.assertEqual(grid.rowCount(), 2)
             self.assertEqual(grid.columnCount(), 4)
@@ -187,7 +189,15 @@ class SimFooterHarmonizationTests(unittest.TestCase):
             self.assertEqual([grid.columnStretch(col) for col in range(4)], stretch)
             self.assertFalse(hasattr(ui, "lbl_SLM_immediateRO"), "不应再创建 RO 文字标签")
             self.assertEqual(pattern.geometry().left(), ui.cmb_SLM_device.geometry().left())
-            self.assertEqual(pattern.geometry().right(), ui.btn_SLM_refresh.geometry().right())
+            self.assertTrue(laser.isVisible())
+            self.assertLess(pattern.geometry().right(), laser.geometry().left())
+            self.assertEqual(laser.geometry().right(), ui.btn_SLM_refresh.geometry().right())
+            option = QtWidgets.QStyleOptionComboBox()
+            laser.initStyleOption(option)
+            field = laser.style().subControlRect(
+                QtWidgets.QStyle.CC_ComboBox, option, QtWidgets.QStyle.SC_ComboBoxEditField, laser
+            )
+            self.assertGreaterEqual(field.width(), laser.fontMetrics().horizontalAdvance("488 nm"))
             self.assertLessEqual(
                 grid.minimumSize().width(),
                 ui.grp_hardvareConnection_SLM.contentsRect().width(),

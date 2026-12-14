@@ -362,7 +362,7 @@ def test_strict_rejects_older_version_and_points_to_migration_command(tmp_path):
 
 def test_strict_rejects_newer_version():
     raw = valid_raw()
-    raw["config_version"] = 26
+    raw["config_version"] = 27
 
     error = strict_error(raw)
 

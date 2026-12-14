@@ -4,7 +4,7 @@
     钉住 ``btn_loadConfigureSettings_function`` 的前半段：解析、校验、互锁、先关光，以及不涉及硬件命令的
     完整 Load（仿真后端、没有 controller）：
 
-    - 每种拒绝和中止（BOM、坏 JSON、无关 JSON、v26 配置或副本、身份不符、FLM 遇到身份未知的老参数文件、
+    - 每种拒绝和中止（BOM、坏 JSON、无关 JSON、v27 配置或副本、身份不符、FLM 遇到身份未知的老参数文件、
       ``camera.exposure_us`` 是 ``"abc"``、某个数值 ``NaN``、DAQ 线位不合法、互锁、关光没确认、硬件命令线程
       不空闲）都不改界面和配置、不暂停写盘、不弹“成功”；
     - v25 导出和旧版整份配置都先关光；
@@ -93,9 +93,9 @@ class LoadRejectionTests(LoadTestBase):
         files["无关 JSON"] = write_payload(self.root / "unrelated.json", {"随便": [1, 2, 3]})
         # 版本比程序新：整份配置和旧参数文件里的 sim_control 副本
         newer = copy.deepcopy(good)
-        newer["config_version"] = 26
-        files["v26 配置"] = write_payload(self.root / "v26.json", newer)
-        files["v26 副本"] = write_payload(self.root / "v26_copy.json", {"sim_control": newer})
+        newer["config_version"] = 27
+        files["v27 配置"] = write_payload(self.root / "v27.json", newer)
+        files["v27 副本"] = write_payload(self.root / "v27_copy.json", {"sim_control": newer})
         # 身份不符：另一套系统的配置
         other = candidate_config(system="flm", red_laser_nm=647)
         files["身份不符"] = write_payload(self.root / "flm.json", v25_payload(other))

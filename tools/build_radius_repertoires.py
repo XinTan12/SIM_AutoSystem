@@ -332,16 +332,22 @@ def build_repertoires(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--template", type=Path, default=ROOT / "patterns/2d_1.75.repz11")
+    parser.add_argument("--template", type=Path, default=ROOT / "patterns/patterns_mf_f180/2d_1.75.repz11")
     parser.add_argument("--source", type=Path, action="append", required=True, help="RepzPro source archive or folder; repeat for multiple sources")
     parser.add_argument("--baseline-source", type=Path, required=True, help="RepzPro D3.5 baseline matching the template focal length and pixels")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "patterns")
+    parser.add_argument("--output-dir", type=Path, help="Default: system-specific patterns directory for 180 or 200 mm")
     parser.add_argument("--radii", type=float, nargs="+", default=list(DEFAULT_RADII))
     parser.add_argument("--report", type=Path)
     parser.add_argument("--generator-version", default="1.22", help="Version shown by the RepzPro application used for these sources")
     parser.add_argument("--focal-length-mm", type=float, default=DEFAULT_FOCAL_LENGTH_MM, help="Target focal length encoded in the source images (default: 180)")
     args = parser.parse_args()
-    result = build_repertoires(args.template, args.source, args.baseline_source, args.output_dir, tuple(args.radii), args.report, args.generator_version, args.focal_length_mm)
+    output_dir = args.output_dir
+    if output_dir is None:
+        directory = {180.0: "patterns_mf_f180", 200.0: "patterns_flm_f200"}.get(args.focal_length_mm)
+        if directory is None:
+            parser.error("--output-dir is required for focal lengths other than 180 or 200 mm")
+        output_dir = ROOT / "patterns" / directory
+    result = build_repertoires(args.template, args.source, args.baseline_source, output_dir, tuple(args.radii), args.report, args.generator_version, args.focal_length_mm)
     print(f"Validated and published {len(result['radii'])} radius repertoires.")
 
 

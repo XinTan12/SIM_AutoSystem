@@ -596,7 +596,7 @@
                 <string>Refresh</string>
                </property>
                <property name="sizePolicy">
-                <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
+                <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
                  <horstretch>0</horstretch>
                  <verstretch>0</verstretch>
                 </sizepolicy>
@@ -616,7 +616,7 @@
                </property>
               </widget>
              </item>
-             <item row="1" column="1" colspan="3">
+             <item row="1" column="1" colspan="2">
               <widget class="QComboBox" name="cmb_SLM_immediateRO">
                <property name="sizePolicy">
                 <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
@@ -629,6 +629,25 @@
                </property>
                <property name="minimumContentsLength">
                 <number>16</number>
+               </property>
+              </widget>
+             </item>
+             <item row="1" column="3">
+              <widget class="QComboBox" name="cmb_SLM_laser">
+               <property name="minimumSize">
+                <size>
+                 <width>82</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>选择激光波长，与 Live 窗口同步。无需连接相机。</string>
+               </property>
+               <property name="accessibleName">
+                <string>激光波长</string>
+               </property>
+               <property name="sizeAdjustPolicy">
+                <enum>QComboBox::AdjustToContents</enum>
                </property>
               </widget>
              </item>

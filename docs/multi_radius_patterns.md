@@ -1,7 +1,10 @@
 # 多半径 SIM 图案
 
+- SIM-Microfluidics (180 mm): `patterns/patterns_mf_f180/`
+- SIM-FLM (200 mm): `patterns/patterns_flm_f200/`
+
 当前支持 1.75 mm 基准及 1.1、1.2、1.3、1.4、1.5、1.6、1.7、1.8、2.0、2.2、2.4、2.6、2.7 mm。
-每档交付 `patterns/2d_<半径>.repz11` 和同名解包目录。名称中的尺寸为 mask 上六个孔中心所在圆的半径，2.0 mm 使用 `2d_2.0`。
+每档交付 `patterns/patterns_mf_f180/2d_<半径>.repz11` 和同名解包目录。名称中的尺寸为 mask 上六个孔中心所在圆的半径，2.0 mm 使用 `2d_2.0`。
 
 ## RepzPro 生成参数
 

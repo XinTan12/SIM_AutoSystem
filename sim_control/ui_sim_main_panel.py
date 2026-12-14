@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-# Form implementation generated from reading ui file 'E:\SIM-Microfluidics\NanKai\SIM_AutoSystem\sim_control\sim_main_panel.ui'
+# Form implementation generated from reading ui file 'F:\SIM_AutoSystem\sim_control\sim_main_panel.ui'
 #
 # Created by: PyQt5 UI code generator 5.15.11
 #
@@ -280,7 +280,7 @@ class Ui_panel_sim(object):
         self.btn_SLM_connection.setObjectName("btn_SLM_connection")
         self.gridLayout_SLMConnection.addWidget(self.btn_SLM_connection, 0, 2, 1, 1)
         self.btn_SLM_refresh = QtWidgets.QPushButton(self.grp_hardvareConnection_SLM)
-        sizePolicy = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Preferred)
+        sizePolicy = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Preferred)
         sizePolicy.setHorizontalStretch(0)
         sizePolicy.setVerticalStretch(0)
         sizePolicy.setHeightForWidth(self.btn_SLM_refresh.sizePolicy().hasHeightForWidth())
@@ -300,7 +300,12 @@ class Ui_panel_sim(object):
         self.cmb_SLM_immediateRO.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_SLM_immediateRO.setMinimumContentsLength(16)
         self.cmb_SLM_immediateRO.setObjectName("cmb_SLM_immediateRO")
-        self.gridLayout_SLMConnection.addWidget(self.cmb_SLM_immediateRO, 1, 1, 1, 3)
+        self.gridLayout_SLMConnection.addWidget(self.cmb_SLM_immediateRO, 1, 1, 1, 2)
+        self.cmb_SLM_laser = QtWidgets.QComboBox(self.grp_hardvareConnection_SLM)
+        self.cmb_SLM_laser.setMinimumSize(QtCore.QSize(82, 0))
+        self.cmb_SLM_laser.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
+        self.cmb_SLM_laser.setObjectName("cmb_SLM_laser")
+        self.gridLayout_SLMConnection.addWidget(self.cmb_SLM_laser, 1, 3, 1, 1)
         self.gridLayout_SLMConnection.setColumnStretch(1, 1)
         self.lbl_SLM_status = QtWidgets.QLabel(self.grp_hardvareConnection_SLM)
         self.lbl_SLM_status.setMinimumSize(QtCore.QSize(90, 25))
@@ -797,6 +802,8 @@ class Ui_panel_sim(object):
         self.btn_SLM_connection.setText(_translate("panel_sim", "Connect SLM"))
         self.btn_SLM_refresh.setText(_translate("panel_sim", "Refresh"))
         self.lbl_SLM_pattern.setText(_translate("panel_sim", "Pattern"))
+        self.cmb_SLM_laser.setToolTip(_translate("panel_sim", "选择激光波长，与 Live 窗口同步。无需连接相机。"))
+        self.cmb_SLM_laser.setAccessibleName(_translate("panel_sim", "激光波长"))
         self.tabWidget_simConfiguration.setTabText(self.tabWidget_simConfiguration.indexOf(self.tab_sim_slm), _translate("panel_sim", "SLM"))
         self.tabWidget_simConfiguration.setTabToolTip(self.tabWidget_simConfiguration.indexOf(self.tab_sim_slm), _translate("panel_sim", "Hardvare Connection (SLM)"))
         self.grp_zscan.setTitle(_translate("panel_sim", "Z-Scan"))

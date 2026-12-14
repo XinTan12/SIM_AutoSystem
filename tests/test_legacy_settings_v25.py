@@ -408,16 +408,16 @@ def test_classify_rejects_non_integer_version(version):
 
 def test_classify_rejects_newer_config_and_asks_for_a_code_update():
     raw = v25_raw()
-    raw["config_version"] = 26
+    raw["config_version"] = 27
     error = classify_error(raw)
     assert error.kind == "too_new"
-    assert "v26" in reasons_text(error)
+    assert "v27" in reasons_text(error)
     assert "更新代码" in reasons_text(error)
 
 
 def test_classify_rejects_newer_version_before_looking_at_sections():
-    assert classify_error({"config_version": 26}).kind == "too_new"
-    assert classify_error({"config_version": 26, "sim_save_folder": "D:/x"}).kind == "too_new"
+    assert classify_error({"config_version": 27}).kind == "too_new"
+    assert classify_error({"config_version": 27, "sim_save_folder": "D:/x"}).kind == "too_new"
 
 
 @pytest.mark.parametrize(
@@ -684,11 +684,11 @@ def test_params_file_without_sim_section_has_unknown_identity_and_camera_values(
 
 def test_sim_section_declaring_a_newer_version_rejects_the_whole_file():
     params = legacy_params_272017c()
-    params["sim_control"]["config_version"] = 26
+    params["sim_control"]["config_version"] = 27
     error = candidate_error(params)
     assert error.kind == "too_new"
     assert "sim_control" in reasons_text(error)
-    assert "v26" in reasons_text(error)
+    assert "v27" in reasons_text(error)
 
 
 @pytest.mark.parametrize("version", ["24", 25.0, True, None])

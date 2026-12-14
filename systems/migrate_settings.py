@@ -55,6 +55,7 @@ from typing import TextIO
 
 from sim_control.config_lock import ConfigLockError, acquire_config_lock
 from sim_control.config_store import (
+    AOTF_CONFIG_VERSION,
     CURRENT_CONFIG_VERSION,
     StrictConfigError,
     app_config_to_dict,
@@ -594,6 +595,8 @@ def _migrate(
     config = _load_candidate(config_path, "--config", keys, check, console)
     last = _load_candidate(last_path, "--last", keys, check, console)
     _check_kinds(config, last)
+    if any(item.sim_config is not None and item.sim_config.aotf is not None for item in (config, last)):
+        raise _Refused("旧配置迁移不能导入 v26 本机 AOTF 设置；请使用微流控 AOTF 导入命令。")
     _check_identity(
         info, config_path, last_path, config, last,
         last_from_this_machine=args.last_from_this_machine, input_func=input_func, console=console,
@@ -627,6 +630,15 @@ def _migrate(
     if snapshot[0] == "error" and snapshot[1] == "路径是一个目录":
         raise _Refused(f"目标路径是一个目录，不是文件：{target}")
     target_exists = snapshot[0] != "absent"
+    if target_exists and snapshot[0] == "bytes":
+        try:
+            existing_payload = json.loads(snapshot[1])
+        except ValueError:
+            existing_payload = None
+        if isinstance(existing_payload, dict) and (
+            "aotf" in existing_payload or existing_payload.get("config_version") == AOTF_CONFIG_VERSION
+        ):
+            raise _Refused("不能用旧设置覆盖 v26 本机 AOTF 配置；请保留接线和标定。")
     if not target_exists:
         console.say("  目标还不存在，将新建。")
     else:

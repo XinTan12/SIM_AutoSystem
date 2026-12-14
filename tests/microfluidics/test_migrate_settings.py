@@ -4,7 +4,7 @@
     用临时目录里的“旧配置备份 + 旧 lastConfiguration 备份”跑 ``main``，核对：
     1. 旧版实际生效的 SIM 设置：照 ``merge_sim_candidate`` 合并，副本里没有的字段取默认值（``objective_id`` 的
        例子）；``--prefer config`` 改用配置文件里的值；差异表列出两边的值和采用哪一边；
-    2. 拒绝：BOM、坏 JSON、文件不存在、两个参数放反、``sim_control`` 副本是 v26、身份不符（含按红光推断）、
+    2. 拒绝：BOM、坏 JSON、文件不存在、两个参数放反、``sim_control`` 副本是 v27、身份不符（含按红光推断）、
        目标就是备份本身、目标已存在而没加 ``--overwrite``、结果过不了严格读取、锁被占用、预览之后目标被改动；
     3. 确认：lastConfiguration 没有 SIM 段时问一次，答 n 退出码 1、答 y 继续、``--last-from-this-machine`` 不问；
     4. FLM 只导入保存路径、列出被忽略的微流控键；微流控导入 ``system_settings`` 和保存路径；
@@ -322,15 +322,15 @@ def test_sim_copy_or_config_newer_than_v25_is_refused(repo, backups, which) -> N
     config, last = backups
     if which == "last":
         payload = json.loads(last.read_text(encoding="utf-8"))
-        payload["sim_control"]["config_version"] = 26
+        payload["sim_control"]["config_version"] = 27
         write_json(last, payload)
     else:
         payload = json.loads(config.read_text(encoding="utf-8"))
-        payload["config_version"] = 26
+        payload["config_version"] = 27
         write_json(config, payload)
     outcome = run(repo, config, last)
     assert outcome.code == 2
-    assert "v26" in outcome.err
+    assert "v27" in outcome.err
     assert not target_of(repo).exists()
 
 

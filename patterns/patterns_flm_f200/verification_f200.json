@@ -1,0 +1,2277 @@
+{
+  "system": "SIM-FLM",
+  "source_focal_length_mm": 180,
+  "focal_length_mm": 200,
+  "wavelengths_nm": [
+    405,
+    488,
+    561,
+    647
+  ],
+  "resolution_px": [
+    2048,
+    1536
+  ],
+  "method": "Original RepzPro F200 PNGs, byte-for-byte; current F180 .rep and .seq11 preserved apart from F200 PNG references.",
+  "validation": "3 carrier directions, 3 phase steps each; target frequency ratio 0.9; binary duty and reference integrity checked.",
+  "packages": {
+    "2d_1.1.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.9046820343385834,
+          "vector_error_cycles_per_pixel": 0.00059401977834943,
+          "direction_error_deg": 0.07144108456761347,
+          "phase_order_error_deg": 0.0005737358587794006
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.894371744997259,
+          "vector_error_cycles_per_pixel": 0.0007042092334890665,
+          "direction_error_deg": 0.04765381173505127,
+          "phase_order_error_deg": 0.005491471849381924
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.9037110371906479,
+          "vector_error_cycles_per_pixel": 0.0004979511243742956,
+          "direction_error_deg": 0.09865645514122422,
+          "phase_order_error_deg": 0.0007923019002191722
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.8957286316011732,
+          "vector_error_cycles_per_pixel": 0.0008400708268596316,
+          "direction_error_deg": 0.4447712878797224,
+          "phase_order_error_deg": 0.024629661813378334
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.8940859253245111,
+          "vector_error_cycles_per_pixel": 0.0006253051013118008,
+          "direction_error_deg": 0.08628009668528695,
+          "phase_order_error_deg": 0.0035038867499679327
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8971044421306238,
+          "vector_error_cycles_per_pixel": 0.0003088161777508161,
+          "direction_error_deg": 0.052018750510031526,
+          "phase_order_error_deg": 0.0006283773691393435
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.9015503726502889,
+          "vector_error_cycles_per_pixel": 0.0005940197783494343,
+          "direction_error_deg": 0.41263251573798077,
+          "phase_order_error_deg": 0.0023495848290622234
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.9019707186592018,
+          "vector_error_cycles_per_pixel": 0.00019531250000000278,
+          "direction_error_deg": 0.06105035463625849,
+          "phase_order_error_deg": 0.002814037725329399
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.8969860533726752,
+          "vector_error_cycles_per_pixel": 0.0004026470337517304,
+          "direction_error_deg": 0.21350471131395152,
+          "phase_order_error_deg": 0.0026023020036518574
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.8983726636131676,
+          "vector_error_cycles_per_pixel": 0.000402647033751727,
+          "direction_error_deg": 0.3149762852044702,
+          "phase_order_error_deg": 0.0013523773523047566
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.898361810134822,
+          "vector_error_cycles_per_pixel": 0.0004979511243742956,
+          "direction_error_deg": 0.3969620975970862,
+          "phase_order_error_deg": 0.0032375094015151262
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.8986286083333836,
+          "vector_error_cycles_per_pixel": 0.0005524271728019883,
+          "direction_error_deg": 0.4458725519312023,
+          "phase_order_error_deg": 0.0052933963015675545
+        }
+      ],
+      "png_sha256": {
+        "R1.1L405Ang94DT50F200M0_001.png": "25f00ab6f51a125d93ec44e34ba1ee4229183dc57683699c615cded1926abf6b",
+        "R1.1L405Ang94DT50F200M0_002.png": "e2f4e7c1d9ed782aa293f04e1d140950bc2a645dae0490f2b60c1a644026d369",
+        "R1.1L405Ang94DT50F200M0_003.png": "778f3d7535c84e962e7e16df8bf1f415b0d258e8925ca9cfa38b0da6a19e2266",
+        "R1.1L405Ang94DT50F200M0_004.png": "91570a044c68d73ac42a2b10ce40836dc78ac9d1f6e6283274b97f8d54a9b5bc",
+        "R1.1L405Ang94DT50F200M0_005.png": "79d3fed4f832e96d09cbdc2c0c4540259f5c94d686d7f5c3f8cf4a78b53fa217",
+        "R1.1L405Ang94DT50F200M0_006.png": "652f30df70af3efad8e0ea4c473a39073491e0f868017b5f2fb7c6ba93be54f1",
+        "R1.1L405Ang94DT50F200M0_007.png": "c21da933e1366cc8ec537775df220a6ee786e53da077f1aa1a4d2b3e0becd016",
+        "R1.1L405Ang94DT50F200M0_008.png": "f78a6bb59bfde1285d0210c049642af31da509f5554e4588fa8b9bc1b21490b0",
+        "R1.1L405Ang94DT50F200M0_009.png": "ef12eb021e459c9009d57717d2e5c25dc9e89a0bb98a6a02447d350941a23a18",
+        "R1.1L488Ang94DT50F200M0_001.png": "388b84f298b7975d439e99ef0848e6cc0b679d3300c2cf6462561a037ad787f4",
+        "R1.1L488Ang94DT50F200M0_002.png": "64fabe4b33c727c40f6c85f2bd30dfbe8a4b91f2743ccc72018dc2384a7f94fd",
+        "R1.1L488Ang94DT50F200M0_003.png": "939ab999c06b4d5a01b629c4767c0c328b93bfea0d043fc3e9b91a861c41535d",
+        "R1.1L488Ang94DT50F200M0_004.png": "bf45c5f7477b52e1671b13340ccf402011871fc0f824286960bfd52a51e0f7fe",
+        "R1.1L488Ang94DT50F200M0_005.png": "c1757388f5531ff93f28b23db30b3e56ddb7bbc3ac08a50e611b9e260bcdf246",
+        "R1.1L488Ang94DT50F200M0_006.png": "25b9c31757dc31eb1701044ec1bd42e1c2f8945b178a82fc4df5c251ba60a4ba",
+        "R1.1L488Ang94DT50F200M0_007.png": "96aeb85fd4c06e608876e70bc45e7f9a3309215b9ff5201dfc947ffd6e6f1b6f",
+        "R1.1L488Ang94DT50F200M0_008.png": "e5e727cf630d682033779223fee62c69bd2733d9877c7628f703da7e68e38139",
+        "R1.1L488Ang94DT50F200M0_009.png": "e2aaaf403593a61cc290afc34cb8206344cb9c8297ab29d2f312579a13ed811d",
+        "R1.1L561Ang94DT50F200M0_001.png": "ceb74855becd63118cce3c826a62ef511de02a4839b8024d1144f5394ffc32e9",
+        "R1.1L561Ang94DT50F200M0_002.png": "e7d6d3d852f08ef01cac1a3a63754600fb3943d3c638541131faf9ac957da07f",
+        "R1.1L561Ang94DT50F200M0_003.png": "233de1582c481450724d4adfac1088e1f809b1954d4e8d1a4a013ebf78248f10",
+        "R1.1L561Ang94DT50F200M0_004.png": "0a21a20289b932420369025833a7362d59bb9293ed16e3ddf7a80a0171004838",
+        "R1.1L561Ang94DT50F200M0_005.png": "eb3bc8e0ecb19c60495cd6186bf978be4efb2a3a65f07eef084a93831c15427d",
+        "R1.1L561Ang94DT50F200M0_006.png": "aa5456d44f9653f83a5c5294ea95caadbd56151a265ce470e40a37c1053d9195",
+        "R1.1L561Ang94DT50F200M0_007.png": "022fdd7de6160aa6076b107d66deae1ee9dd4b2d390d92a73ba808f0a9bc82f9",
+        "R1.1L561Ang94DT50F200M0_008.png": "bd48e5fcc48463e71ef3672ba56c5546043ef8904ba4e8bffa258e5a5f2df997",
+        "R1.1L561Ang94DT50F200M0_009.png": "306bc06156d7825a11d4560ca3017a40d22f6fd8300deb10ca56eb4fa4d492a5",
+        "R1.1L647Ang94DT50F200M0_001.png": "c3e6e29705780ce4f88863c34d50d445e8073d60d2bc499ecf7cf975a2c40752",
+        "R1.1L647Ang94DT50F200M0_002.png": "65b3e894951c345d3e8075a4463064d041a73876189dca687276b6c804e9b217",
+        "R1.1L647Ang94DT50F200M0_003.png": "1e7c3ab8a4839f477e4ee6ec549aced1d26b9cc32b94c08e0ec9d1961eb98e5f",
+        "R1.1L647Ang94DT50F200M0_004.png": "6fcf9ebf81a36ebe255ef7fcc8a26d72f36ca3165e5a3d620d5bb5bc20c96124",
+        "R1.1L647Ang94DT50F200M0_005.png": "d378ba38e9435535636a3498834824cf0fa7482cbd067f035faa931d8aa70fb2",
+        "R1.1L647Ang94DT50F200M0_006.png": "dfe463a2ff278b920efaeb1877a830b864dd69bfc6487fb06765ececf035b05c",
+        "R1.1L647Ang94DT50F200M0_007.png": "f8fb3515dd1a6ec2d8053bb93a8ce339fbb6c935b7884c6dadb3a56c515b610a",
+        "R1.1L647Ang94DT50F200M0_008.png": "406b036f136ffa79307904e8ab05ba61bf773fb1d3d121f543c2a9d141d4eeaa",
+        "R1.1L647Ang94DT50F200M0_009.png": "d613bb083e0ba214322ec3d25e01df30ea69ba78ed61cc6b076004cfb677da2c"
+      },
+      "archive_sha256": "d8471809eb541947dade89bc2aef2293386e4deea8ebcefa9b5c9b7e0f93cc37"
+    },
+    "2d_1.2.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.8985583011003735,
+          "vector_error_cycles_per_pixel": 0.00019531250000000278,
+          "direction_error_deg": 0.006661525314420611,
+          "phase_order_error_deg": 0.003538037883117795
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.9029169071376124,
+          "vector_error_cycles_per_pixel": 0.0004026470337517169,
+          "direction_error_deg": 0.03987410793836955,
+          "phase_order_error_deg": 0.022000038996338844
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.8998334977606574,
+          "vector_error_cycles_per_pixel": 0.0008400708268596338,
+          "direction_error_deg": 0.3955955565686656,
+          "phase_order_error_deg": 0.002820868045091629
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.9033712594861226,
+          "vector_error_cycles_per_pixel": 0.0004367320268554203,
+          "direction_error_deg": 0.12626613457595573,
+          "phase_order_error_deg": 0.001434339676052332
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.9023578846991501,
+          "vector_error_cycles_per_pixel": 0.0002929687499999972,
+          "direction_error_deg": 0.07265502003982549,
+          "phase_order_error_deg": 0.0036336604971438646
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.9055713371615263,
+          "vector_error_cycles_per_pixel": 0.0006253051013118008,
+          "direction_error_deg": 0.02893238915315876,
+          "phase_order_error_deg": 0.0007103396346792579
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.8997959764766181,
+          "vector_error_cycles_per_pixel": 0.0002929687499999998,
+          "direction_error_deg": 0.19009810641965133,
+          "phase_order_error_deg": 0.005190943367779255
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.8973856008984545,
+          "vector_error_cycles_per_pixel": 0.0005859375000000014,
+          "direction_error_deg": 0.34354152968087864,
+          "phase_order_error_deg": 0.03118664212524891
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.8919702756082059,
+          "vector_error_cycles_per_pixel": 0.0007873298582322819,
+          "direction_error_deg": 0.038444936875633044,
+          "phase_order_error_deg": 0.0030735849868506193
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.906634439263454,
+          "vector_error_cycles_per_pixel": 0.000704209233489056,
+          "direction_error_deg": 0.3231250428999911,
+          "phase_order_error_deg": 0.007144377566874027
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.8969188017182291,
+          "vector_error_cycles_per_pixel": 0.0002762135864009991,
+          "direction_error_deg": 0.067885962921527,
+          "phase_order_error_deg": 0.00031418868456967175
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.907073932851187,
+          "vector_error_cycles_per_pixel": 0.0008052940675034473,
+          "direction_error_deg": 0.4049104287871482,
+          "phase_order_error_deg": 0.0012157736346125603
+        }
+      ],
+      "png_sha256": {
+        "R1.2L405Ang94DT50F200M0_001.png": "cf3e652434a7ef0a0e04b08e89448a8f2859bf8527cc48d31e91277e1d9d0949",
+        "R1.2L405Ang94DT50F200M0_002.png": "587e41abd45638fc904c89f7be5055b415d0e01339e49a4fb11924a56ae04ccc",
+        "R1.2L405Ang94DT50F200M0_003.png": "894ec67c70d17edf60dc98481e6307e3022d2669e84ca73d34252b5dbb9d62e4",
+        "R1.2L405Ang94DT50F200M0_004.png": "ff7b9a5252025a23025518bfd6f8eb433dd1c7577ceb0b123fe0d4f1fc32342c",
+        "R1.2L405Ang94DT50F200M0_005.png": "76ca7d102db1d5644306f525d5dd478f61591875e2ef084ef71882aac33f289a",
+        "R1.2L405Ang94DT50F200M0_006.png": "8a7343d0eff469bcff3e90a14d9b9d94d57cefd2a26828702c3aa439f018139f",
+        "R1.2L405Ang94DT50F200M0_007.png": "7840c13bdb58481dbd50cebb7228772187317b3f000fddda9c36455d4537a865",
+        "R1.2L405Ang94DT50F200M0_008.png": "863336eaf2008fe20273da72049eaf12605727e3665f1626d4f8357352ae1648",
+        "R1.2L405Ang94DT50F200M0_009.png": "3f65f463ed9113f74a31474e381390eb7902944f51484e1949f27a07a6b7da73",
+        "R1.2L488Ang94DT50F200M0_001.png": "bd531097ad8bbb61fed9b095a1b2643456c11f38b93baa4371d5bcf8987fcee9",
+        "R1.2L488Ang94DT50F200M0_002.png": "8cce4e1a64c22b0658097b6d421b76577364609803717fbf31ced83999c97b2f",
+        "R1.2L488Ang94DT50F200M0_003.png": "6d32134ee48b56f6d6191998b073df1a7b7384be97d82df1d000d30974044c7e",
+        "R1.2L488Ang94DT50F200M0_004.png": "4e67105664f7a8cb7b5529bffdbf51efda746c1916c6d6a0816330c6047839bf",
+        "R1.2L488Ang94DT50F200M0_005.png": "7e656c05af8746a8a26e04affeccbb67314709231c8f3e5dee6d3643032fb52d",
+        "R1.2L488Ang94DT50F200M0_006.png": "edd1c99e7e15a57d2a84070fb25ce11da64f01576bd20057e238d757ffd3f69c",
+        "R1.2L488Ang94DT50F200M0_007.png": "277ec469002c95a3f4210bd92d94305631d377a43d746508a1de4e99261428d6",
+        "R1.2L488Ang94DT50F200M0_008.png": "0836ac685230755b49a1ad5412fda61ec9b931575fb936c144ba43c10ff95e7c",
+        "R1.2L488Ang94DT50F200M0_009.png": "09123160cd437b1d7a37679c77a645ae647c5c2be3cfbed31a21e33bb212360f",
+        "R1.2L561Ang94DT50F200M0_001.png": "36a59ad03eddea05c85f0a82243f087bbcf4201e8d699a9fa0d6c9a7abf34000",
+        "R1.2L561Ang94DT50F200M0_002.png": "dca70a23e8f0e29497af4160e15c59e35f42f3482fc3f8e68c4e3f3a3ef5d724",
+        "R1.2L561Ang94DT50F200M0_003.png": "08b83ec9353f969d2cf95fc25c4d1a64f06257a0a51d7ca0c53d84164a3f466e",
+        "R1.2L561Ang94DT50F200M0_004.png": "841ce81a0aaa3c9edda71666c3c9a7306195d188a3e1393d4a9bf9634c814c2a",
+        "R1.2L561Ang94DT50F200M0_005.png": "faad34372cd3122408a6cd5ebbc30e8e3dd31516794e4496bce4260c184cd436",
+        "R1.2L561Ang94DT50F200M0_006.png": "e113297f93a1dd166f9f141767a1454055a96515f7a983d3c953f2f6be0818b4",
+        "R1.2L561Ang94DT50F200M0_007.png": "bb2e5fcaa0f1b25c7bd9bc0781274eaf42653c9abedac4b6c63c57d4ee242ea9",
+        "R1.2L561Ang94DT50F200M0_008.png": "bf5e90ae75acdbb41b6519cddf090681cf5b4f1d3904f0ed2c0b1b501beaf5aa",
+        "R1.2L561Ang94DT50F200M0_009.png": "e9fd1e776ce5374d78807b993723d3fba7c357899c2deffa3c291a805651e4dc",
+        "R1.2L647Ang94DT50F200M0_001.png": "e9f60bca1195ee1805853b0c5518660b473c397096703da7e703f1d142826263",
+        "R1.2L647Ang94DT50F200M0_002.png": "fd40cdaff09587a0dd41bec3ef77b6f8ac169916dc6905fabd24c7e572d36c34",
+        "R1.2L647Ang94DT50F200M0_003.png": "138974889a60b97a34c46f5b344110040c9bb57a5856ee98bbef25620bdb92ea",
+        "R1.2L647Ang94DT50F200M0_004.png": "7df9fda9879812e4174750bc00aa617a8b17ae62780ea7136bf673cdfd889411",
+        "R1.2L647Ang94DT50F200M0_005.png": "508a8ff1f5fafc48277318ba762c9054a174f0723c96aa0fcffb85304cefc972",
+        "R1.2L647Ang94DT50F200M0_006.png": "29d61fdcc419456f9fe5835768a8be50672d88181fb0efd2fce738dcd21404a4",
+        "R1.2L647Ang94DT50F200M0_007.png": "8e040cbb8e05c998a56cbc77d3bb6fb7d3b68b3a45f08e9b2e3cfac4bc1cc2de",
+        "R1.2L647Ang94DT50F200M0_008.png": "85b921963deb83a4e177ea49a7e462a79f79f6b4aec0c7f4343e42e54cfaeeba",
+        "R1.2L647Ang94DT50F200M0_009.png": "0a4117c6ed3a3407c7e4c8bbb2f52e5db9aa116764a00b09eedb4f8ae4dafc1e"
+      },
+      "archive_sha256": "561678dcaf08e7027e1cfda53da2cba9007df8fb1624780af672c7ffda6cc347"
+    },
+    "2d_1.3.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.8993318696439709,
+          "vector_error_cycles_per_pixel": 9.765624999999445e-05,
+          "direction_error_deg": 0.0028567899002470633,
+          "phase_order_error_deg": 0.0030804150737822056
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.8958421194893874,
+          "vector_error_cycles_per_pixel": 0.0006253051013118008,
+          "direction_error_deg": 0.05947950653598967,
+          "phase_order_error_deg": 0.0032375094015151262
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.8999772148011294,
+          "vector_error_cycles_per_pixel": 0.0007042092334890627,
+          "direction_error_deg": 0.30651303529892204,
+          "phase_order_error_deg": 0.0007308301865123212
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.9031512692664443,
+          "vector_error_cycles_per_pixel": 0.0004026470337517165,
+          "direction_error_deg": 0.06566848644256472,
+          "phase_order_error_deg": 0.0016460755141451955
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.9028487328514031,
+          "vector_error_cycles_per_pixel": 0.00043673202685542766,
+          "direction_error_deg": 0.13956531383370502,
+          "phase_order_error_deg": 0.0007376603898592293
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.9060628578676465,
+          "vector_error_cycles_per_pixel": 0.0009264485332524527,
+          "direction_error_deg": 0.2962271555375219,
+          "phase_order_error_deg": 0.0009084151242859662
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.8980234472824367,
+          "vector_error_cycles_per_pixel": 0.00027621358640099724,
+          "direction_error_deg": 0.1088030965457628,
+          "phase_order_error_deg": 0.002759396331384778
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.9003547434993882,
+          "vector_error_cycles_per_pixel": 0.0007437278423695174,
+          "direction_error_deg": 0.44915465375883296,
+          "phase_order_error_deg": 0.0004371320828795433
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.9,
+          "vector_error_cycles_per_pixel": 0.0,
+          "direction_error_deg": 0.0,
+          "phase_order_error_deg": 0.0021993208210915327
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.9029727863228953,
+          "vector_error_cycles_per_pixel": 0.0004143203796014906,
+          "direction_error_deg": 0.21885218053374014,
+          "phase_order_error_deg": 0.015033245086669922
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.9043154458188395,
+          "vector_error_cycles_per_pixel": 0.0004026470337517169,
+          "direction_error_deg": 0.05801367921599211,
+          "phase_order_error_deg": 0.0018441509455442429
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.8994131500958368,
+          "vector_error_cycles_per_pixel": 0.00027621358640099415,
+          "direction_error_deg": 0.18847227912960215,
+          "phase_order_error_deg": 0.004289358388632536
+        }
+      ],
+      "png_sha256": {
+        "R1.3L405Ang94DT50F200M0_001.png": "cc5c603750789293977cc79e0293bd60cbd4e48e32b80f0a8eceea9ce9b7d642",
+        "R1.3L405Ang94DT50F200M0_002.png": "aea0599f14d4ea70c61b822bd9b83ceedeba44570b58a0d41298c3c323cdfc6b",
+        "R1.3L405Ang94DT50F200M0_003.png": "2054484cd8f739e7ca2a4cc17e2d206d02cc4aadad4f35a32ad67a1bd2855ae9",
+        "R1.3L405Ang94DT50F200M0_004.png": "b481c91251233947547659b55dae0f5fafe387d11728af3d6ae9e804cdcbd54a",
+        "R1.3L405Ang94DT50F200M0_005.png": "4473478768d339b1285adac706f34194add81eef309cb683699e9439f7a7431d",
+        "R1.3L405Ang94DT50F200M0_006.png": "27338421cc1303e534bb038eacc11a8297f23255a2237d9bda25855eacb8316e",
+        "R1.3L405Ang94DT50F200M0_007.png": "06ce07718f90c568412d4d83050e6c258348a0927a991b371c663f4e37ae873e",
+        "R1.3L405Ang94DT50F200M0_008.png": "0fb568c140a505a60db8e9d0bd3065005b3e909487fb03ce091ea1401bf77bb0",
+        "R1.3L405Ang94DT50F200M0_009.png": "4d2015a1ad77c2744d413411e14c11dd890c56d9126f95ac477f0e025248a36f",
+        "R1.3L488Ang94DT50F200M0_001.png": "ab34b7907a3795652ea7ff5181f7dc4be0ac028a4ba3fb3a69ccff55bd16a866",
+        "R1.3L488Ang94DT50F200M0_002.png": "52278125532ace8972f7fe68423e271551c1f4a1318e10d69b121a8366a817f6",
+        "R1.3L488Ang94DT50F200M0_003.png": "9d50097246bdcf2a7615ee91cb2dc2ad5b1f51a979148767be533ea6f1df6e95",
+        "R1.3L488Ang94DT50F200M0_004.png": "e5e6fe74132a9ea41832984d390035e5a5ad82cf0991a41de178f0371c2ac173",
+        "R1.3L488Ang94DT50F200M0_005.png": "f0c016b7beb9e9a52d3a056b07f3e5a2b6d5f24892a1e921d33595c0eb9857e1",
+        "R1.3L488Ang94DT50F200M0_006.png": "bd5401092e16878c83189d2fd29c403dcd8c43a56f6ebf2b01a5d39cca315e5b",
+        "R1.3L488Ang94DT50F200M0_007.png": "db3d82e47f64d56d1963ba1ea0ddd1dadcb2f48be908e1435a190a9e4f457f1e",
+        "R1.3L488Ang94DT50F200M0_008.png": "0abaa64c217e15aa10d62e509f2de1ff71d7ce22ede4cbca6b804ca3055b0b2e",
+        "R1.3L488Ang94DT50F200M0_009.png": "2d574b59e64739d6aa369ee9e3a2719bfd3fdfade214d16132a7a58f1af8d328",
+        "R1.3L561Ang94DT50F200M0_001.png": "9c0800c250192e7c81551ff241e5e847509be868e8656e032c21f650d35843ed",
+        "R1.3L561Ang94DT50F200M0_002.png": "8ffa47cc861d230c4db0a662b193410f2436abc4f52f78a2bf6dc408aa21c601",
+        "R1.3L561Ang94DT50F200M0_003.png": "68fe31d6200b696be448c4c665f30d48b5c8bbf15410f8e8824c6c0b41bfe492",
+        "R1.3L561Ang94DT50F200M0_004.png": "43fed32c8dc7ac8f22eea6e52abe6993520b9863204777d0dfacf682ba3afab4",
+        "R1.3L561Ang94DT50F200M0_005.png": "f407ddf7bdd471a5e16e4f462065414408dd18dc97af9d207f102d87140aad53",
+        "R1.3L561Ang94DT50F200M0_006.png": "ff707981ba1b038c84ed23ffbcd7f09278002665ed9abd285577f44e9ecbd971",
+        "R1.3L561Ang94DT50F200M0_007.png": "83b45242d8b6bb9f384ec1a2af8d64696105d83cb0f92df18459ca4cd6eb3fb5",
+        "R1.3L561Ang94DT50F200M0_008.png": "6a9697528b4222a47c971efebf608797cc0d9a7b7dd463f2324bedb78b87304f",
+        "R1.3L561Ang94DT50F200M0_009.png": "058166bba75634481041028e02265a83d7739b8eef438f3a36620c216f698b47",
+        "R1.3L647Ang94DT50F200M0_001.png": "f0c10f2c9eb4a28014dc22bfa47885065333b35df080b949594b3e3b3c997b32",
+        "R1.3L647Ang94DT50F200M0_002.png": "c7fdc481690cca47a088f386a625d43e7b3172bb49a91076d091130f0f2d5f67",
+        "R1.3L647Ang94DT50F200M0_003.png": "79fd11667e7b5c96a8ef131039c6658420ad5936ba4e0b16bcfd54038bd6b5e5",
+        "R1.3L647Ang94DT50F200M0_004.png": "e5aee111b3733917adf47499e5ead1ad6d1db400cf4203481637727b563ed9c6",
+        "R1.3L647Ang94DT50F200M0_005.png": "658489ff2c00aae698c2e46fce62c99ca6a5afc2888ffaf66854b92d6358f999",
+        "R1.3L647Ang94DT50F200M0_006.png": "018f79f3c94a094a60c4604a2cd36adb800cf354e2d05402860e6e0c44c52a69",
+        "R1.3L647Ang94DT50F200M0_007.png": "ac10821f4fccd6767aaee0810a55220be32c13294ba656479ad17e753e6b600d",
+        "R1.3L647Ang94DT50F200M0_008.png": "bd0fa1e6c611127d8719ddf65c22c85804cd802b0c5a07cd80dab5300a235d08",
+        "R1.3L647Ang94DT50F200M0_009.png": "8ece487c02d9362a9999ed6e9273c8c735078c3389bc0e07288a097c58caf3a9"
+      },
+      "archive_sha256": "362703fdff1914e2d081cd2ed4721e64aca3b82f321c6d069f9fcf395a0482b5"
+    },
+    "2d_1.4.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.9006606557260649,
+          "vector_error_cycles_per_pixel": 0.0001381067932004934,
+          "direction_error_deg": 0.036641934570096055,
+          "phase_order_error_deg": 0.0010928302071988583
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.8974930343145492,
+          "vector_error_cycles_per_pixel": 0.0004979511243742956,
+          "direction_error_deg": 0.12245809239844287,
+          "phase_order_error_deg": 0.005826150998473167
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.8969167327138944,
+          "vector_error_cycles_per_pixel": 0.0005859375000000083,
+          "direction_error_deg": 0.13239052577257193,
+          "phase_order_error_deg": 0.0025476603768765926
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.9021951594839588,
+          "vector_error_cycles_per_pixel": 0.00030881617775081554,
+          "direction_error_deg": 0.05718139769214705,
+          "phase_order_error_deg": 0.0031623775139451027
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.8996702911281784,
+          "vector_error_cycles_per_pixel": 9.765625000000139e-05,
+          "direction_error_deg": 0.04273943100258434,
+          "phase_order_error_deg": 0.0018919622525572777
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8985357778500945,
+          "vector_error_cycles_per_pixel": 0.0004979511243742942,
+          "direction_error_deg": 0.22385213910761256,
+          "phase_order_error_deg": 0.0015846038004383445
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.9050319553677021,
+          "vector_error_cycles_per_pixel": 0.0006176323555016314,
+          "direction_error_deg": 0.13111139474585237,
+          "phase_order_error_deg": 0.005682717077434063
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.8965252491612706,
+          "vector_error_cycles_per_pixel": 0.0004979511243742956,
+          "direction_error_deg": 0.16884758443475054,
+          "phase_order_error_deg": 0.00018441509746480733
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.9002631923284138,
+          "vector_error_cycles_per_pixel": 0.0005694288959809849,
+          "direction_error_deg": 0.31742489375190147,
+          "phase_order_error_deg": 0.00045079246046952903
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.9007855650188569,
+          "vector_error_cycles_per_pixel": 0.00030881617775081635,
+          "direction_error_deg": 0.1923711134759646,
+          "phase_order_error_deg": 0.006283773574978113
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.9026187255792293,
+          "vector_error_cycles_per_pixel": 0.00040264703375172197,
+          "direction_error_deg": 0.19881344456387948,
+          "phase_order_error_deg": 0.00017758490866981447
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.8983894537866299,
+          "vector_error_cycles_per_pixel": 0.0008286407592029923,
+          "direction_error_deg": 0.5256346064583803,
+          "phase_order_error_deg": 0.0014753207797184587
+        }
+      ],
+      "png_sha256": {
+        "R1.4L405Ang94DT50F200M0_001.png": "7e445c8f652a7aa5dd3b07f638e52580fcf4555b1dc66f0e369b720d501c9e90",
+        "R1.4L405Ang94DT50F200M0_002.png": "327739e57a8de18d1e8b24e1ebf946579c5cd246842d149b782e1b1947197db2",
+        "R1.4L405Ang94DT50F200M0_003.png": "fb0816d9c935cf03c780db7fab67971cee2ac8e7158be621511cbf35a49673ae",
+        "R1.4L405Ang94DT50F200M0_004.png": "464a45b0146c68f7b8e2851b3c3da45a2ca4f7b2abd107749d748a20b53c6777",
+        "R1.4L405Ang94DT50F200M0_005.png": "51dcf94b780ea11edf383626a5ebc3a3df55c453dccf486f17f8453bcecfbb8d",
+        "R1.4L405Ang94DT50F200M0_006.png": "5c5d7f34f62b92e3c58e436ad47d743422e372a4a223ef8385addf745d052e78",
+        "R1.4L405Ang94DT50F200M0_007.png": "11ca4d70f6ab26dba9af73042f73bffb61ad5baeb250de7d3f1e5a0c6e91a264",
+        "R1.4L405Ang94DT50F200M0_008.png": "864845a8f6fe3694473eeebc27f6266a4b568a84e2544a9f28741d003e5c1013",
+        "R1.4L405Ang94DT50F200M0_009.png": "c4375ff66eb29f1cf87eff32e8a2fabf300f4b321c17dbf72dfb97e9b89ade13",
+        "R1.4L488Ang94DT50F200M0_001.png": "07af837c4473099180440ba8a493c534482aa470a3eaaf1afaa705f1e3834e37",
+        "R1.4L488Ang94DT50F200M0_002.png": "5263f2849447c0b2544d30e2c1ec90f5b10ca0680e821cfc565953965d1f30b4",
+        "R1.4L488Ang94DT50F200M0_003.png": "18f12777cc72aa502aaf0d9b1a0111850adab76fa11c766d6cb8947457b2644d",
+        "R1.4L488Ang94DT50F200M0_004.png": "5eedbe5b3ba10d8ecf6cd07cfd15577cc9a760671b00f204d650e072e754b783",
+        "R1.4L488Ang94DT50F200M0_005.png": "1d0324ce805e4d74a1fa4a567c605c49652ef5972f0bb79d5855f87c6935181d",
+        "R1.4L488Ang94DT50F200M0_006.png": "ba16a7f3ff33341fc42eec15f862e7f798e3dc0fd023a50285370f90f2a082aa",
+        "R1.4L488Ang94DT50F200M0_007.png": "72327e7d1d8a7a022cb3760561f2141c82cb453b1300a010bd8aa53cdbc80ace",
+        "R1.4L488Ang94DT50F200M0_008.png": "686cc4454222afdc668c0f1f8f16ee64dec57d3a59a5ddc3e0f09b0d3b3a7775",
+        "R1.4L488Ang94DT50F200M0_009.png": "34f72d8c39e637233d24e8dc5facec05626d06eca47ebe1b3e96ceee41ee22a1",
+        "R1.4L561Ang94DT50F200M0_001.png": "b63c78f35ffc90bd1e4b51e6e83c59e520faef379f849b4235fbe0518d2c4e2a",
+        "R1.4L561Ang94DT50F200M0_002.png": "8f302bbf0f721f054a88d69afc5acd79e2a6d3b7104b5e4f983881a92919eb10",
+        "R1.4L561Ang94DT50F200M0_003.png": "3b25cd45fd32073899aa3589c8b4be13746db702ca7bfeff2568bad18c380927",
+        "R1.4L561Ang94DT50F200M0_004.png": "33586b470aef93db5ebd2824096dcb052f569fde275718bcca64f98fa5e6d817",
+        "R1.4L561Ang94DT50F200M0_005.png": "fdd2758b1053a6128e4015cbfb68db8244d6e918c9b159dae0674081cbf55d7e",
+        "R1.4L561Ang94DT50F200M0_006.png": "944d078d25ab5120999511d018192f6b1d6596877281f1963faeaf9b9cbcb1c7",
+        "R1.4L561Ang94DT50F200M0_007.png": "4e0a7fe71bb8a4bae514db05ef254d9ccce0ccf6b7ca8a051a730bd902a6281d",
+        "R1.4L561Ang94DT50F200M0_008.png": "ec833c34c46b42dae4f4650cde5fee9c169e01d816d9b083bfd4a5cd9257d6bb",
+        "R1.4L561Ang94DT50F200M0_009.png": "da77d06e896fec7aaa35c6dec6e1d7764b2157cce66d29938d190fb2a88f6f16",
+        "R1.4L647Ang94DT50F200M0_001.png": "bd4017829caa39bf28aa082c040f76bfb289d61a3104699a9baa963a9f32a1e7",
+        "R1.4L647Ang94DT50F200M0_002.png": "46d50f5928e0dab41d1c3549793e0104a97f05619565158f0f8c590314bff5e1",
+        "R1.4L647Ang94DT50F200M0_003.png": "1bab21948d2f37fb06ff496ba61dc1990b589a11f3f73de7c09949e558de47e4",
+        "R1.4L647Ang94DT50F200M0_004.png": "706b0f2aed910945b491021ccc205da37ff92bdbe45314f9a84f693cd954d8eb",
+        "R1.4L647Ang94DT50F200M0_005.png": "c1adf124c401296512ec40c32f36a14c68ddc7771587bf557cfecb431a98cd66",
+        "R1.4L647Ang94DT50F200M0_006.png": "dd71f0d7b484101d78803e69a793d43f58235fb2ce4d6eb4262e6ff8f7a44487",
+        "R1.4L647Ang94DT50F200M0_007.png": "6e4edeb82bb074a6afe248c50afd69b758d6d65e95d9e3fbbd463668ee297cc5",
+        "R1.4L647Ang94DT50F200M0_008.png": "2695164939dc2d239e4ba39e92e266d78b5c6504688537f15d84cff5e0872057",
+        "R1.4L647Ang94DT50F200M0_009.png": "2c3dadf1e4892dea1c3709a2a33830150b4500ba98fb32a81c304b7520912817"
+      },
+      "archive_sha256": "7395789ee7db75a134384aa5224c62eb42f240b8d1cba385d1108e2f690e2159"
+    },
+    "2d_1.5.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.9012385330387287,
+          "vector_error_cycles_per_pixel": 0.0002762135864009868,
+          "direction_error_deg": 0.06843326637688775,
+          "phase_order_error_deg": 0.001318226451985538
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.9015867284432876,
+          "vector_error_cycles_per_pixel": 0.0006253051013118051,
+          "direction_error_deg": 0.21324815747514472,
+          "phase_order_error_deg": 0.001263584941625595
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.9004654165342337,
+          "vector_error_cycles_per_pixel": 0.00041432037960147897,
+          "direction_error_deg": 0.15343622195421958,
+          "phase_order_error_deg": 0.0016802264144644141
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.9020877046453709,
+          "vector_error_cycles_per_pixel": 0.00029296874999998335,
+          "direction_error_deg": 0.009272662090108411,
+          "phase_order_error_deg": 0.0022949434351176023
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.9002937684338566,
+          "vector_error_cycles_per_pixel": 0.0003088161777508183,
+          "direction_error_deg": 0.13895473042930528,
+          "phase_order_error_deg": 0.002499849069863558
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8994213185343313,
+          "vector_error_cycles_per_pixel": 9.765625000000833e-05,
+          "direction_error_deg": 0.024785930223870063,
+          "phase_order_error_deg": 0.0014753207797184587
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.9031512692664443,
+          "vector_error_cycles_per_pixel": 0.0004026470337517165,
+          "direction_error_deg": 0.06566848644256472,
+          "phase_order_error_deg": 0.0051294718869030476
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.8996827182472439,
+          "vector_error_cycles_per_pixel": 0.00052589500069673,
+          "direction_error_deg": 0.2740621082439269,
+          "phase_order_error_deg": 0.000150264153489843
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.9019934078519474,
+          "vector_error_cycles_per_pixel": 0.0002929687499999972,
+          "direction_error_deg": 0.08601118492602106,
+          "phase_order_error_deg": 0.0006830188794992864
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.8980234472824367,
+          "vector_error_cycles_per_pixel": 0.00027621358640099724,
+          "direction_error_deg": 0.1088030965457628,
+          "phase_order_error_deg": 0.000956226431299001
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.9003547434993882,
+          "vector_error_cycles_per_pixel": 0.0007437278423695174,
+          "direction_error_deg": 0.44915465375883296,
+          "phase_order_error_deg": 0.0007103396346792579
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.9,
+          "vector_error_cycles_per_pixel": 0.0,
+          "direction_error_deg": 0.0,
+          "phase_order_error_deg": 0.016242189332842827
+        }
+      ],
+      "png_sha256": {
+        "R1.5L405Ang94DT50F200M0_001.png": "ca4d873f2394049f603286d12fa29d0f271c63bd32fa9bc13f3f616df632043f",
+        "R1.5L405Ang94DT50F200M0_002.png": "aa37102b0d8b22de2f16346b2d65c34d149dfb31e074ef8eec6291eeec357861",
+        "R1.5L405Ang94DT50F200M0_003.png": "e831edd72644931bd379eee86fd4daa76dd6954e043320f562c9abe05de40a1d",
+        "R1.5L405Ang94DT50F200M0_004.png": "d0aded50082d5c40cbc2d7d4c3b357bb79828bbf7fb8bb8d96dc2310021109cb",
+        "R1.5L405Ang94DT50F200M0_005.png": "105edc36c1f1ebb7e078e71c48467eb3e33a669904d7cbedcf7333e0d1384282",
+        "R1.5L405Ang94DT50F200M0_006.png": "32cd1f8a6b5a5f8f0437714850c6df04e9985a257b947588f6093b60e1183d80",
+        "R1.5L405Ang94DT50F200M0_007.png": "42f4c455cfc0dfce728ef257fc777db3d3502b2c4684f44b3a04e320a8493d54",
+        "R1.5L405Ang94DT50F200M0_008.png": "93382f7691a38448c91286ca2a39e9fd38d220814b8da52edac8739d1d071528",
+        "R1.5L405Ang94DT50F200M0_009.png": "3aa91999c5ab1e55132fdb76b137575d3e9dcd6ede337bf24093228408a86277",
+        "R1.5L488Ang94DT50F200M0_001.png": "b9079f1d7a9eb1ec53f837acd3550cccdef9938206f3b4053edebee5bb32e2c2",
+        "R1.5L488Ang94DT50F200M0_002.png": "174999c7bf545ec43d71bb322bd56fcbaa546f4fd1aed4d448ba2afc5389e480",
+        "R1.5L488Ang94DT50F200M0_003.png": "6b7bd1d4ebccf4646c3cd91c2e90e21d437dec2e0e2558751363d806911493ee",
+        "R1.5L488Ang94DT50F200M0_004.png": "e11e4ddf1822e8479bd334442b3e5e70031b63f3aa11f83238cdc94f0917f86d",
+        "R1.5L488Ang94DT50F200M0_005.png": "61cc7a93319a348b152d245d4ca3586c78282f1ebfab82a48b969f5c797a6590",
+        "R1.5L488Ang94DT50F200M0_006.png": "e23c63f0799d2c57a317a1d18b64768d7f38cc8111724fcc3ae2c744f96bc681",
+        "R1.5L488Ang94DT50F200M0_007.png": "d4f6fa137e61cee6bbd95c056b37ef7d63bf1259bf9ecd8f6cb4d074179abcfd",
+        "R1.5L488Ang94DT50F200M0_008.png": "c3ed33622f484b5da4d90f859d0b6366fd7c94cac26f5e6adc1fa4d865078128",
+        "R1.5L488Ang94DT50F200M0_009.png": "a22dfca1bb15a9c1408483f5fcfbe5a12414e6453d0ecd3da1bdfee42d71cd79",
+        "R1.5L561Ang94DT50F200M0_001.png": "871123b025b092ff8659a5ade9c6e15241ca50604a167e5bb618c9339e3bc99a",
+        "R1.5L561Ang94DT50F200M0_002.png": "8c6227744fecff696c5847e73c5fde1a6667f922551989d49de87e74847fb43f",
+        "R1.5L561Ang94DT50F200M0_003.png": "b1656250f81e9645688d2a6dadc22d6afb973497fa7f20490b6a9a55442892d1",
+        "R1.5L561Ang94DT50F200M0_004.png": "f0b3fa4f21958b87fd1536480357bf9229d31809b5686fdaee06ce3598d78da5",
+        "R1.5L561Ang94DT50F200M0_005.png": "28ae1c001fbb8f025f84a3307710afa8b315d32e29881808fef2bc33287cf837",
+        "R1.5L561Ang94DT50F200M0_006.png": "d524b35f3cd25671054a76d61bb314aed1feefcc9e8b97dd41a8cb65e5cbe2b4",
+        "R1.5L561Ang94DT50F200M0_007.png": "dd390a0aeff20d55cd72bcd512ecb88b9754a0597c128db5d93fb0901c083798",
+        "R1.5L561Ang94DT50F200M0_008.png": "cec1fad5c3dd683fe43aac9ac301418275c5fdb939bbd62cbdc21769f4566d23",
+        "R1.5L561Ang94DT50F200M0_009.png": "a7623ff10f1d5f8b183a4c0654a2e90ed1a8b44f19f6cbd94f96b76eff96ba96",
+        "R1.5L647Ang94DT50F200M0_001.png": "222121ddf9224c2590a59795e4919cfd4899dfd189fa49f7de01f0cf6fcfb4f3",
+        "R1.5L647Ang94DT50F200M0_002.png": "b02accee3eda81ccd23030c1980eb80ffb3398f2ce78c56643056b9b4c3547ca",
+        "R1.5L647Ang94DT50F200M0_003.png": "22821750cbb1a7f5360f2d6642f7783da13099a15333610cd817c5f7526afcce",
+        "R1.5L647Ang94DT50F200M0_004.png": "4df2315a447e2794cdfe3780abf5c41dc0eb1a4e82a8860474e78067731c7d66",
+        "R1.5L647Ang94DT50F200M0_005.png": "43fcce557cf17500aa25500c5689b1420ed76131450b2c17bc80a142e0e481d4",
+        "R1.5L647Ang94DT50F200M0_006.png": "99082ec6759e09e9c5ec78bcbc5b1c0e03518bfc23c74b99a032243f30be8ce6",
+        "R1.5L647Ang94DT50F200M0_007.png": "4afa721dd80d3ee06a02a2e789f20dcbb265c7b05236baa37f8ab5a1c4054050",
+        "R1.5L647Ang94DT50F200M0_008.png": "fd03c5596a9955531f57501600c0633ad66169a90929d99a8f2dd52a786972cd",
+        "R1.5L647Ang94DT50F200M0_009.png": "c7c309c03ee78cf49011152ce458d8904c51eb7247864b06f8de7495f41666da"
+      },
+      "archive_sha256": "2b0bae30d731a58704c5014a2da28b221f497887eab263442d4eea0d02d309cf"
+    },
+    "2d_1.6.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.896871859849805,
+          "vector_error_cycles_per_pixel": 0.0006550980402831361,
+          "direction_error_deg": 0.11828643928017028,
+          "phase_order_error_deg": 0.005081660579890013
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.898292322649564,
+          "vector_error_cycles_per_pixel": 0.00040264703375172874,
+          "direction_error_deg": 0.09160736136357948,
+          "phase_order_error_deg": 0.0009289056761190295
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.9022577360612217,
+          "vector_error_cycles_per_pixel": 0.00041432037960147897,
+          "direction_error_deg": 0.02800106290456149,
+          "phase_order_error_deg": 0.0010313584934920073
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.8954956461025901,
+          "vector_error_cycles_per_pixel": 0.0006905339660025042,
+          "direction_error_deg": 0.06254104720100943,
+          "phase_order_error_deg": 0.004384981002658606
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.9032670182272877,
+          "vector_error_cycles_per_pixel": 0.0007437278423695265,
+          "direction_error_deg": 0.24000376556922903,
+          "phase_order_error_deg": 0.0020217359997332096
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8969188017182291,
+          "vector_error_cycles_per_pixel": 0.0004882812500000027,
+          "direction_error_deg": 0.06788596291078945,
+          "phase_order_error_deg": 0.0009425660828128457
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.8947102724241613,
+          "vector_error_cycles_per_pixel": 0.0006905339660024905,
+          "direction_error_deg": 0.025226141943318157,
+          "phase_order_error_deg": 0.0073766037821769714
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.899348008727223,
+          "vector_error_cycles_per_pixel": 0.00019531250000000278,
+          "direction_error_deg": 0.0860727136887443,
+          "phase_order_error_deg": 0.0011747924145311117
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.9016875899035496,
+          "vector_error_cycles_per_pixel": 0.0003906249999999917,
+          "direction_error_deg": 0.159074193653984,
+          "phase_order_error_deg": 0.003121396293863654
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.9042087692464172,
+          "vector_error_cycles_per_pixel": 0.000525895000696729,
+          "direction_error_deg": 0.12874362876819365,
+          "phase_order_error_deg": 0.0024725282564759254
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.8957345111841718,
+          "vector_error_cycles_per_pixel": 0.000594019778349444,
+          "direction_error_deg": 0.1954666206128525,
+          "phase_order_error_deg": 0.008155245333909988
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.8947265919983522,
+          "vector_error_cycles_per_pixel": 0.0006253051013118051,
+          "direction_error_deg": 0.10481504600180358,
+          "phase_order_error_deg": 0.0025408302899450064
+        }
+      ],
+      "png_sha256": {
+        "R1.6L405Ang94DT50F200M0_001.png": "30f74c536ab955cf624da3e9ab6a4a6650022d09f6413881010253d15603d183",
+        "R1.6L405Ang94DT50F200M0_002.png": "d366432bd936a2a898703b4812252f0fe29445f230cfa9e7f56213c7809cbb93",
+        "R1.6L405Ang94DT50F200M0_003.png": "b4f5c1262cbdc47ca3ce2aeddf315a590936a2f4f3403849f9faa6c0bcc6cb3b",
+        "R1.6L405Ang94DT50F200M0_004.png": "4cf4de441c9e882a6213c9a79176f7f1d67be46a36caf6fdac97f2e5c73f6c56",
+        "R1.6L405Ang94DT50F200M0_005.png": "cd1e1115a960cece0405cc7c15e3ce4f1059c4b739cc7a1ca1dcca8cbdb261c7",
+        "R1.6L405Ang94DT50F200M0_006.png": "cc0dd3550e267bbc9e73247fb23f51d9a417ea387e7cf770568a8e6450371980",
+        "R1.6L405Ang94DT50F200M0_007.png": "d3e138611ead8da9fc440d92555789211582df90ef60067bb8c30349279d0480",
+        "R1.6L405Ang94DT50F200M0_008.png": "c0599bba4ff46baf74d7e6079ccaa65a5143ccdd370a6dbce630233e594f4d7b",
+        "R1.6L405Ang94DT50F200M0_009.png": "2dba0dda10054e9b26fe7aa04f490bbc761e95c123099e347fcf7f108a746ebc",
+        "R1.6L488Ang94DT50F200M0_001.png": "17c7e09e7c51f1c69a290ba3ecd4a17c0784250dfb7f18fb20e7fa5e9681d78d",
+        "R1.6L488Ang94DT50F200M0_002.png": "a7c9bccd1185b0965f59e42cb4874948e9afc7bc460c038ccbda273c8db87f2a",
+        "R1.6L488Ang94DT50F200M0_003.png": "bbbd4c66d1031db6df8c61f986ecd7f0b4261823ec8a595b29ffde95d5c39db6",
+        "R1.6L488Ang94DT50F200M0_004.png": "70eb5853557dedff7329b8293e4f0d9bd54d5bb90e84270e5333f03e328d3f4d",
+        "R1.6L488Ang94DT50F200M0_005.png": "5b4e8c99e133e2fd1c1ecbd2c3617f005211b7cb231032e23e46c9c70a34ca4f",
+        "R1.6L488Ang94DT50F200M0_006.png": "173f02806655202d96de4e2b1f8a7d5e62ca7dabcede97fecfbc69f6609ee694",
+        "R1.6L488Ang94DT50F200M0_007.png": "db523386bcfed9f0539ce5b50ad3a5ac29547f56c0f4b64dbe8c8dadbc3367fd",
+        "R1.6L488Ang94DT50F200M0_008.png": "2d9be47567b9f94e83d92ab1a7e7c06093cb3ab06f2ece5237dc2277c4df8d4f",
+        "R1.6L488Ang94DT50F200M0_009.png": "f1c0f8b5314333ddd494ffe03c50b32061b6c526a7bde53738a67232447a040b",
+        "R1.6L561Ang94DT50F200M0_001.png": "32b3c2ddf44d386b246466131ccfdb152da6761be459aa8f525b8fd31235d0e4",
+        "R1.6L561Ang94DT50F200M0_002.png": "c12043069e3e47528ee3d34af52eb200470ce6b2d3688135d9c800444d1a289e",
+        "R1.6L561Ang94DT50F200M0_003.png": "2e0c5a7476a11db6e149e41ef62c8b4a9bf9dd406876f4db34a18a986865c6c5",
+        "R1.6L561Ang94DT50F200M0_004.png": "01ac7cad62e2763e2c1f89f66a2af327348fa47b74e66db71ba14298420d3271",
+        "R1.6L561Ang94DT50F200M0_005.png": "d5a6c06dc1767d39c64d44160126b75422bc76b1d830c72ea61b7502397825d4",
+        "R1.6L561Ang94DT50F200M0_006.png": "4839be46a49da71a04d5d42cba31b1bedfedef105cc0f09010836d7cc5cacc72",
+        "R1.6L561Ang94DT50F200M0_007.png": "41139a475632dde2267ea0948ecc0533442b1922efb670a15dafc05480670321",
+        "R1.6L561Ang94DT50F200M0_008.png": "3268c36999a0675c0d67701f80e5bd0b5c451950493aa92042214166dead1671",
+        "R1.6L561Ang94DT50F200M0_009.png": "c30033afa24cd75a4f487322a68f285e7feed37642f357ce602b0faf1e72b054",
+        "R1.6L647Ang94DT50F200M0_001.png": "1dc45810df4a3466094882536ecf1248f8f96fe8e4345c51e2b20f32a72b6d44",
+        "R1.6L647Ang94DT50F200M0_002.png": "5cb581bfbec45c5727420ec786cff4ed741d4307e01bd5cf2621722d13aeac92",
+        "R1.6L647Ang94DT50F200M0_003.png": "5540538a54061e7edb768e155e03850acea5c0fae9645197ee0699d45b9bf18f",
+        "R1.6L647Ang94DT50F200M0_004.png": "4573bc380f8623eb66a8621344a99e9c2c5a404c3ada6dd228a03cd38f549aac",
+        "R1.6L647Ang94DT50F200M0_005.png": "49699753a91ea78c1b46a90d9d1c1dba5b9b19530769f35eab9e6e7cc3b83d88",
+        "R1.6L647Ang94DT50F200M0_006.png": "dbd0204710bab506a72e02c51a478ff26d0bc6038fe3509d77d9311b98de5372",
+        "R1.6L647Ang94DT50F200M0_007.png": "599b2bb7da83f008957675629b535ea24fecc560a994570d70b7c5a672ab8213",
+        "R1.6L647Ang94DT50F200M0_008.png": "ebb5718039dfa2e32f83907c7ff4a98cee7e104321d05361b6d5e396cf0df692",
+        "R1.6L647Ang94DT50F200M0_009.png": "d687a2fac9f2a9fa2f071cc8c62b6cf1e7b57e01b7e6b6396818fb43eb208b3e"
+      },
+      "archive_sha256": "a6e99be848042486dcab586342222522904f6e7d2805ec6d4cd6ffb0cf069d37"
+    },
+    "2d_1.7.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.9023370115223573,
+          "vector_error_cycles_per_pixel": 0.000762719694912759,
+          "direction_error_deg": 0.2060034227875624,
+          "phase_order_error_deg": 0.0027047547046095133
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.8972693323462596,
+          "vector_error_cycles_per_pixel": 0.0005524271728019982,
+          "direction_error_deg": 0.05990843192111294,
+          "phase_order_error_deg": 0.00383856613188982
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.9034288054724495,
+          "vector_error_cycles_per_pixel": 0.000900346138407498,
+          "direction_error_deg": 0.20627256525641255,
+          "phase_order_error_deg": 0.003121396293863654
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.9012707803615251,
+          "vector_error_cycles_per_pixel": 0.00021836601342770375,
+          "direction_error_deg": 0.033757294023863654,
+          "phase_order_error_deg": 0.002288113348186016
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.8980551298648156,
+          "vector_error_cycles_per_pixel": 0.0004026470337517304,
+          "direction_error_deg": 0.10408600797848908,
+          "phase_order_error_deg": 0.0025954716838896275
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8977994846208015,
+          "vector_error_cycles_per_pixel": 0.0004979511243742942,
+          "direction_error_deg": 0.1420533707908982,
+          "phase_order_error_deg": 0.0009357358794659376
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.9007056717773088,
+          "vector_error_cycles_per_pixel": 9.765624999999445e-05,
+          "direction_error_deg": 0.003183629657030897,
+          "phase_order_error_deg": 0.0013387170620262623
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.8987159629247281,
+          "vector_error_cycles_per_pixel": 0.00035210461674452557,
+          "direction_error_deg": 0.14044619772971875,
+          "phase_order_error_deg": 0.004221056587994099
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.8978426504613468,
+          "vector_error_cycles_per_pixel": 0.0003088161777508183,
+          "direction_error_deg": 0.038423452055878965,
+          "phase_order_error_deg": 0.0009152452694252133
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.9015708161417734,
+          "vector_error_cycles_per_pixel": 0.0002183660134277162,
+          "direction_error_deg": 0.059453055536988535,
+          "phase_order_error_deg": 0.0041117738001048565
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.8978530599203364,
+          "vector_error_cycles_per_pixel": 0.0005859375000000014,
+          "direction_error_deg": 0.28048444148443585,
+          "phase_order_error_deg": 0.00777958519756794
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.8941691175691404,
+          "vector_error_cycles_per_pixel": 0.0007873298582322776,
+          "direction_error_deg": 0.1901401632157617,
+          "phase_order_error_deg": 0.0008332830620929599
+        }
+      ],
+      "png_sha256": {
+        "R1.7L405Ang94DT50F200M0_001.png": "34059886f1ca3ffd93f57dd0d85a18eabc6fe22655ae8ecadeac28f9414f2961",
+        "R1.7L405Ang94DT50F200M0_002.png": "cd6779747ced3ccd2dd9102b05bf97f9b526ce42a1ef5a3d60e6bb9f58e4ec5e",
+        "R1.7L405Ang94DT50F200M0_003.png": "05fc3386247d4d83ae8584662dd13135409f949087c27a226a275a1a73989603",
+        "R1.7L405Ang94DT50F200M0_004.png": "a2ddfff6a9fc05f90aa5bdbdd0571292012a0a3a68d74469c460e6b67dc2adb9",
+        "R1.7L405Ang94DT50F200M0_005.png": "fa65e3ed3a560ea1ea7aa8e8ec931fb86b8ae7fa82956c5675db23f325d069c7",
+        "R1.7L405Ang94DT50F200M0_006.png": "f7ce4b9e88b926ff86d616eea7e86581a3d1939957b8dde37ec1fb2a6a9c698b",
+        "R1.7L405Ang94DT50F200M0_007.png": "8ab0e3b18af459921f7d45230112236c8caff04907dd15873dd75b1e7f3e798a",
+        "R1.7L405Ang94DT50F200M0_008.png": "0e4668178e002f37980f68ebe1fbe612496d5381e8ca7288f4e22fb677e4f762",
+        "R1.7L405Ang94DT50F200M0_009.png": "28afc159ea75d2a5047a63fd02dadc73cfd8895beaf13e3dcda76339cede33b8",
+        "R1.7L488Ang94DT50F200M0_001.png": "54716d5ec5b754951a6fea6005fbd6340e3c9087926d3e315016e5f972e2354a",
+        "R1.7L488Ang94DT50F200M0_002.png": "ad9a26e82260a97e30ce2376c148488553c2e11b6c72f6153149faf5180f8c27",
+        "R1.7L488Ang94DT50F200M0_003.png": "e2ea56cdb7adef361f8edf0a25c50b7fc0f4fde9b0246911ef4e9b011c23e6d2",
+        "R1.7L488Ang94DT50F200M0_004.png": "f6793b8543dfc98376b26b670a95edca624e4cbee871359b3c28c6b5535e8dd9",
+        "R1.7L488Ang94DT50F200M0_005.png": "a77b33330111baf6a6ea058f61559003347a7a78f1378d5f60ebd3b40d615549",
+        "R1.7L488Ang94DT50F200M0_006.png": "4463073113a84a8c271a8b312dfcf6cb55d1912b73f19acb690e220b11849d50",
+        "R1.7L488Ang94DT50F200M0_007.png": "4ce3cc0b2f75027c0254671797e76ce625153ecda787f56de36b18554d22a835",
+        "R1.7L488Ang94DT50F200M0_008.png": "7d348413afc86d998e8863144ff341a67056ce5596a147baa4b491dd889f1a66",
+        "R1.7L488Ang94DT50F200M0_009.png": "1eafa2adba7494959c6d920c0cc40162cd648189d2a56f1599663936f2e128ae",
+        "R1.7L561Ang94DT50F200M0_001.png": "025a3bd1e4b59b2b2cb4606a0f4125df7257d6a4685ff2656c0a3dc4976b8708",
+        "R1.7L561Ang94DT50F200M0_002.png": "c5ebce22778775fe12c4ddf906c3dfc832e8252553ebc70a0234957490466a10",
+        "R1.7L561Ang94DT50F200M0_003.png": "a33d2d5b33288eae2f395c19832d91f773a99db914d9194ff13f1b8d0d883346",
+        "R1.7L561Ang94DT50F200M0_004.png": "63266113b4769cdc3b7f392249079a5455ca1e36416f2a3de03461daf5a24ed1",
+        "R1.7L561Ang94DT50F200M0_005.png": "b539db7266e76c74cf9d0d8525f2c76d4a7ebf8669b8361e3dbf4c3e133a24a4",
+        "R1.7L561Ang94DT50F200M0_006.png": "9db619cc15c7462055d1198cbc91c245c584492cb670d89ca8c690e13ce9e938",
+        "R1.7L561Ang94DT50F200M0_007.png": "0fbf1480dcf9b0debe730c43d174953fba866021dc69a623e0c81c9c9f7ebc05",
+        "R1.7L561Ang94DT50F200M0_008.png": "9ade6e1592c7f66518e84cc1d4760ef637a65f13c1046330e718472f38cb687e",
+        "R1.7L561Ang94DT50F200M0_009.png": "10e1c97a0d5fadcefb52efb77e4a887cd88ae94d6d8c14feaa80a3ca8fd3f33c",
+        "R1.7L647Ang94DT50F200M0_001.png": "7724bdafc1d7c3faadf142e599d2c1fbe2005bb9eb4c449e0cb2b2019c947a5e",
+        "R1.7L647Ang94DT50F200M0_002.png": "c6613f9e4d84663a615c7b0de62921096057c2b4e43c5b3c999a2ba5c8c20288",
+        "R1.7L647Ang94DT50F200M0_003.png": "cabb7dc59b314fc9f5b717c91aaf4b261618495f95c62b34043c1ee72747205d",
+        "R1.7L647Ang94DT50F200M0_004.png": "367cd4fc0510089261c1e8daf41dd1ddaf03757a61a58786affd33c69db20b9f",
+        "R1.7L647Ang94DT50F200M0_005.png": "205ef1e51d8128012b7b154eb718116558bc2b2ecb1c93304fb2bbc35df7f5d5",
+        "R1.7L647Ang94DT50F200M0_006.png": "27d0bb2bb4dbef774f3633be70b483757155c414f1ba9509d71663e6c38385e3",
+        "R1.7L647Ang94DT50F200M0_007.png": "f2188ae61971729344f8d603f4192b2943cc429346be61f81f7bf5a88e56344c",
+        "R1.7L647Ang94DT50F200M0_008.png": "2b101c87cada0c637e95afd08dc522973636a8281cdce88208b79bd71bab82ab",
+        "R1.7L647Ang94DT50F200M0_009.png": "04808c965512b4cb4bdbec7fa4f6e8ef22e7e2adc6aa90a60ce06d6e9efab46f"
+      },
+      "archive_sha256": "53b3310c37774b235658a96b861449d7bc0f469c1dcb5e5751937a8322245ec2"
+    },
+    "2d_1.75.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.9006351539705351,
+          "vector_error_cycles_per_pixel": 0.00040264703375172365,
+          "direction_error_deg": 0.12379617475973359,
+          "phase_order_error_deg": 0.0010655093938112259
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.9021911633340928,
+          "vector_error_cycles_per_pixel": 0.0007873298582322768,
+          "direction_error_deg": 0.213233452049442,
+          "phase_order_error_deg": 0.0011747924145311117
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.8968245970165852,
+          "vector_error_cycles_per_pixel": 0.0007437278423695293,
+          "direction_error_deg": 0.1304210154443311,
+          "phase_order_error_deg": 0.0019056226592510939
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.8982994036349851,
+          "vector_error_cycles_per_pixel": 0.00035210461674453907,
+          "direction_error_deg": 0.08418482712047795,
+          "phase_order_error_deg": 0.0009698867797851562
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.9007884002337951,
+          "vector_error_cycles_per_pixel": 0.0002929687499999972,
+          "direction_error_deg": 0.10285253345352682,
+          "phase_order_error_deg": 0.00889973621815443
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8975071330504722,
+          "vector_error_cycles_per_pixel": 0.0005940197783494451,
+          "direction_error_deg": 0.16777632723047464,
+          "phase_order_error_deg": 0.005887622945010662
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.9034319836669643,
+          "vector_error_cycles_per_pixel": 0.00048828125,
+          "direction_error_deg": 0.015010683264903088,
+          "phase_order_error_deg": 0.015067396685481071
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.8988186985837259,
+          "vector_error_cycles_per_pixel": 0.000594019778349436,
+          "direction_error_deg": 0.25489946238818634,
+          "phase_order_error_deg": 0.005177283193916082
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.9009527600605748,
+          "vector_error_cycles_per_pixel": 0.00013810679320048973,
+          "direction_error_deg": 0.011997859622921356,
+          "phase_order_error_deg": 0.0031965284142643213
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.8967852873465187,
+          "vector_error_cycles_per_pixel": 0.00040264703375173,
+          "direction_error_deg": 0.03603507671914583,
+          "phase_order_error_deg": 0.0041459244675934315
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.9038911002909921,
+          "vector_error_cycles_per_pixel": 0.0005694288959809849,
+          "direction_error_deg": 0.160536927925115,
+          "phase_order_error_deg": 0.0022607925347983837
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.892762439180855,
+          "vector_error_cycles_per_pixel": 0.0010054326309557604,
+          "direction_error_deg": 0.23568513732639074,
+          "phase_order_error_deg": 0.0026569433975964785
+        }
+      ],
+      "png_sha256": {
+        "R1.75L405Ang94DT50F200M0_001.png": "21195d19945694a320704f55f043943ad94a64f3f6dfa3f37b05572b9710f1c8",
+        "R1.75L405Ang94DT50F200M0_002.png": "68c5ba59c47f7c979a3cb5a83372a5200c380c6c82510ce9180bf357329de06f",
+        "R1.75L405Ang94DT50F200M0_003.png": "7807a89070b79906ba5824e1dd388913070517653d76bc8bedd833c9be76f1d7",
+        "R1.75L405Ang94DT50F200M0_004.png": "386cf7b35f63852b2484a6d436400582579ed38f7ab9917561fe276566cebe69",
+        "R1.75L405Ang94DT50F200M0_005.png": "3e296e03e801d859138fefc9b9c3eb86fb1088cfb3a9f990703a98315877598d",
+        "R1.75L405Ang94DT50F200M0_006.png": "f905db58881baccf024edb3b6c4ff75fa2c8bdf99a3554e1db05a87a6bcc5e99",
+        "R1.75L405Ang94DT50F200M0_007.png": "55e589e0217edacd50d17bcb6188f5d79657cab1c9310bb6a77c0e66980ba686",
+        "R1.75L405Ang94DT50F200M0_008.png": "e6a8b34656031184b136e611bdabd42e24f725147db76b963b1f31ba9fe3ce25",
+        "R1.75L405Ang94DT50F200M0_009.png": "e2b759f508e4b3f80a94dbc4254c83416e650e1abdaf4c2058ea5065ff063a6a",
+        "R1.75L488Ang94DT50F200M0_001.png": "8b1d18b734cd2c7f30b00d4aee1f8fddb0887fdae5492c80e2ed75d1eac51165",
+        "R1.75L488Ang94DT50F200M0_002.png": "f6b7d06e39691e20ffc6ebdef262b30208e734978d919a4ce3ad31c3b20d5989",
+        "R1.75L488Ang94DT50F200M0_003.png": "33ac9cc831f72a2c15cf0684550acdc9fbdb05b621cda04414470e8718b2588d",
+        "R1.75L488Ang94DT50F200M0_004.png": "8e2005dab3c5efac1f98c0fd3876402ad8c7a129d9b007cd31083f771b61e525",
+        "R1.75L488Ang94DT50F200M0_005.png": "52ac18a1d4c31aa9565e80824fc1c74ebeedb0cea2259692ff56fbc2bb96a422",
+        "R1.75L488Ang94DT50F200M0_006.png": "abcab00d18729c1a52e071264761575340e8e21b69be190f900dc92e606d295e",
+        "R1.75L488Ang94DT50F200M0_007.png": "517508ba2631d8775f99c4316c7d9e75acac0726010574f2e307fc49c6da9555",
+        "R1.75L488Ang94DT50F200M0_008.png": "9ccedc1b936551fa3a304ac90ce8e2f70347c57daa71bfe16bcc443a42907c72",
+        "R1.75L488Ang94DT50F200M0_009.png": "a77350d753721a34658d012cc9e2d6636ebe703dd256b72fe9a5545dd3e8e654",
+        "R1.75L561Ang94DT50F200M0_001.png": "35c34261cee9f98013f512e0906dd86fb71ef604c1209a831e5cb1db59dac9b0",
+        "R1.75L561Ang94DT50F200M0_002.png": "072521e145cc52e3f49b49b267d9b8577c5dc2f25f0d0f006c8b5faae7495b2a",
+        "R1.75L561Ang94DT50F200M0_003.png": "d11e11388d30f8e7912c93981642af11f10844cf814414a32dae52bbc60c4770",
+        "R1.75L561Ang94DT50F200M0_004.png": "cd3b3b4ba49a35cfd7f09d2fc2230ad0d50d2803a0bda25ac6d3cf6a31fcd821",
+        "R1.75L561Ang94DT50F200M0_005.png": "a8db73174830ceacdf8be70ea289139a06d226b4b10f2c569b83f33be37a0bf9",
+        "R1.75L561Ang94DT50F200M0_006.png": "2af2b648b3455b3c313a28fbfdf53a1654aac39b713ae52f7890fac0c3adf040",
+        "R1.75L561Ang94DT50F200M0_007.png": "06037f8ed578d79c19863a5197c9c11f4e96cf6b132e994cd21a0346efcf6782",
+        "R1.75L561Ang94DT50F200M0_008.png": "a5a32a8925d111d71cc4cbd91b886868279c0a45963044430c4f61a3bb0bc15b",
+        "R1.75L561Ang94DT50F200M0_009.png": "c3eacf7179cc925b3a434722248fb28a97b5301191190292e4ce98aaf01f3887",
+        "R1.75L647Ang94DT50F200M0_001.png": "7c0cb35ebc8ce0ae0c997c445e9e6362d42da9a3e9b6d7138da574cd9d0092ee",
+        "R1.75L647Ang94DT50F200M0_002.png": "47965e3685d25f7dfdb3d77dc33625b5721a56d9fc4436864616302555b3d74a",
+        "R1.75L647Ang94DT50F200M0_003.png": "98d1c48599f1868a5842fa32a30afad652262b6c7cbd7d826e8f7658c96a7634",
+        "R1.75L647Ang94DT50F200M0_004.png": "4a8a1dd4f2a127a8d5d1a4c369a75fd8c1d3bfcb9d6805ee439e5894d28c32b8",
+        "R1.75L647Ang94DT50F200M0_005.png": "608ed235d5750db79f185605e4fcc88217bbb2cc093bd87b4ac39f99b6dbe31a",
+        "R1.75L647Ang94DT50F200M0_006.png": "35d35c3bc1ca76846732c0d9a52f1e7cf63938589cf35434e8fffa7c2cd4a7a1",
+        "R1.75L647Ang94DT50F200M0_007.png": "ada1d648e988859d6a01d37772a10a51f0de310b779597a2871290c6c7a1bd35",
+        "R1.75L647Ang94DT50F200M0_008.png": "a96b8063c4a498a85481f4b0d417b84a828f5e1475ec81f49b1f0d96dc795a25",
+        "R1.75L647Ang94DT50F200M0_009.png": "ca946b8b2cf9be60953e554fd6f6861c8f59044546a4728499445751452e242d"
+      },
+      "archive_sha256": "477ede8754f0f49cf3cfa0d8b5c1db39c537ac2922d5ace20f03b4a486f006c2"
+    },
+    "2d_1.8.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.898689692903263,
+          "vector_error_cycles_per_pixel": 0.0004882812500000069,
+          "direction_error_deg": 0.12885752283842383,
+          "phase_order_error_deg": 0.0021856604143977165
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.9028154194523144,
+          "vector_error_cycles_per_pixel": 0.0005940197783494291,
+          "direction_error_deg": 0.05328461554327882,
+          "phase_order_error_deg": 0.0023495848290622234
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.899723728765719,
+          "vector_error_cycles_per_pixel": 0.00043673202685542766,
+          "direction_error_deg": 0.13612234783722327,
+          "phase_order_error_deg": 0.000956226431299001
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.8954533222420453,
+          "vector_error_cycles_per_pixel": 0.00080529406750346,
+          "direction_error_deg": 0.09470368154204659,
+          "phase_order_error_deg": 0.0015846038004383445
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.8986592974446114,
+          "vector_error_cycles_per_pixel": 0.0006905339660024879,
+          "direction_error_deg": 0.24728743596587183,
+          "phase_order_error_deg": 0.0056622265838086605
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8985821368876216,
+          "vector_error_cycles_per_pixel": 0.0009003461384075175,
+          "direction_error_deg": 0.32886246993325147,
+          "phase_order_error_deg": 0.0023017735220491886
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.8993318696439709,
+          "vector_error_cycles_per_pixel": 9.765624999999445e-05,
+          "direction_error_deg": 0.0028567899002470633,
+          "phase_order_error_deg": 0.0032375094015151262
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.8958421194893874,
+          "vector_error_cycles_per_pixel": 0.0006253051013118008,
+          "direction_error_deg": 0.05947950653598967,
+          "phase_order_error_deg": 0.0013933584559708834
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.8999772148011294,
+          "vector_error_cycles_per_pixel": 0.0007042092334890627,
+          "direction_error_deg": 0.30651303529892204,
+          "phase_order_error_deg": 0.0011201510205864906
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.9068899976110738,
+          "vector_error_cycles_per_pixel": 0.0008843149548962237,
+          "direction_error_deg": 0.07934128590057409,
+          "phase_order_error_deg": 0.0002458867966197431
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.8969188017182292,
+          "vector_error_cycles_per_pixel": 0.00041432037960149366,
+          "direction_error_deg": 0.06788596291078945,
+          "phase_order_error_deg": 0.040236640721559525
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.8957289608633692,
+          "vector_error_cycles_per_pixel": 0.0007109482313750541,
+          "direction_error_deg": 0.22961854274670848,
+          "phase_order_error_deg": 0.0036609810777008533
+        }
+      ],
+      "png_sha256": {
+        "R1.8L405Ang94DT50F200M0_001.png": "4e8ef7a4338d898f55307d27c0e9fbafdd5ab370566f0064e3225b7a4ad3c6a9",
+        "R1.8L405Ang94DT50F200M0_002.png": "c075d77643a34153d37ad4e18b21d620904b0f5e8ce57805fb71ee995c1315f4",
+        "R1.8L405Ang94DT50F200M0_003.png": "f81a15d53b6350c9cdda6403fb866152af59502056b8ebebc4dc09e0fa40b4ea",
+        "R1.8L405Ang94DT50F200M0_004.png": "5d10a15967008df952d9e50aa81fd165242a2da720dc77501748cf5b3e723c85",
+        "R1.8L405Ang94DT50F200M0_005.png": "572ba7b0aa1440f4fc34a6347e0bd4ad13c3f643204c95a91dad930feb22ccc9",
+        "R1.8L405Ang94DT50F200M0_006.png": "d2a419d74b1c7013ba8d7de0008b53eff74e431f78575de4c28487cff8324613",
+        "R1.8L405Ang94DT50F200M0_007.png": "1e5371b5002454a5c489d77f17618e52ceb083d9d3dc7feb969f00b650795787",
+        "R1.8L405Ang94DT50F200M0_008.png": "0837d0e1b825e366336afbba6bb88e8109ca609d41d195378efd65012a26f4e6",
+        "R1.8L405Ang94DT50F200M0_009.png": "1236fcb1260b33615d42a2a7fb46d39cbbadc44e8d2a17e49f8af95d918bd45d",
+        "R1.8L488Ang94DT50F200M0_001.png": "73ad1c0ee925d0241449aa02b8d848b055813301fb1882cdca9fdc2445231a87",
+        "R1.8L488Ang94DT50F200M0_002.png": "2c540a632a6311d41bdc76efcf53a456351956f8c8db2e7b5c4435dfefbfb675",
+        "R1.8L488Ang94DT50F200M0_003.png": "96441652cc7ca615eed1b977243ac5a60ac5a98edda6b9ec99c1f85ea3aaa22d",
+        "R1.8L488Ang94DT50F200M0_004.png": "678c1b761db6593fbc4af7aa9d5047a918950addecc9dab241b050ff2bdebc20",
+        "R1.8L488Ang94DT50F200M0_005.png": "160e29d6af65b21987ad7ccf9c490370305fc2a5aa8967b7978bc26d58c18625",
+        "R1.8L488Ang94DT50F200M0_006.png": "17b9f7a8904de9205bd89da3f82befa31c395b93a1fe2dac55bdd566ba14bcb6",
+        "R1.8L488Ang94DT50F200M0_007.png": "f42e132e4f64d2c74038d6ee943862a688ffcf3ea287b8021c813260de342946",
+        "R1.8L488Ang94DT50F200M0_008.png": "caa38e97fa1324bed75367f1d0a29ee16af205475aa10e04a6f34a785ad928be",
+        "R1.8L488Ang94DT50F200M0_009.png": "5f39f1ce8f91aa7394e57c404be3616fd3a275fde3d2fbb5ef0033446ba38ec6",
+        "R1.8L561Ang94DT50F200M0_001.png": "00f7c4422393ffdab11b805326e586697b217e0979e8b022228c861870b3f478",
+        "R1.8L561Ang94DT50F200M0_002.png": "66c20e736922f9edcb1db2f2b1a105e3d9e5ec89279bc3ba447d842b2677d74f",
+        "R1.8L561Ang94DT50F200M0_003.png": "6364be66ee37ffadf6ea7e608be5d329c802ff0dcf5b150caf5f489518dd57af",
+        "R1.8L561Ang94DT50F200M0_004.png": "6eeebd1390588acd3b4756cca99f9d920b2c29bf83b3d9ea8ced2ccc21af090f",
+        "R1.8L561Ang94DT50F200M0_005.png": "519bd70cd3ea4cbee1675fd9d4fcfb5e3c27d10f2b24db865aff3a7e800d45b3",
+        "R1.8L561Ang94DT50F200M0_006.png": "dfc2ad7f210def918245f28ce4dd94df43e92575fdbf8513ed3103bdfc2d8027",
+        "R1.8L561Ang94DT50F200M0_007.png": "728d2e78eaa243988471bc16b4a790a4376da84f7cf775d8eea9887360dc7766",
+        "R1.8L561Ang94DT50F200M0_008.png": "2bb2ed86833ba6625de6768f5869adf2792e91e7d8588cc858d2da9b55d547e6",
+        "R1.8L561Ang94DT50F200M0_009.png": "9f118d8291b55821f06772cb46e3e912e5018d58d7ccded3a543e0191a5aa857",
+        "R1.8L647Ang94DT50F200M0_001.png": "0e6d3498c5a15f6891db7a9f7c6a7f09cc0bcacea088f7f104ffc7acb6c5794e",
+        "R1.8L647Ang94DT50F200M0_002.png": "d3b76b3a05e62b7ebc086e6099dc174f2adbbc677a98d48f41d54f0d5fa0cf4a",
+        "R1.8L647Ang94DT50F200M0_003.png": "9c5c1c1578594e05236ffdf1be3c17474c7d57974445ec675510226f5611cb14",
+        "R1.8L647Ang94DT50F200M0_004.png": "2d1831b0c72076cd6238c84936c3102c6a7c6c4f847040f9c464ff68a2f6d524",
+        "R1.8L647Ang94DT50F200M0_005.png": "32b1ad0e7fbc641278c4a76fd0fb4883df3887117ea8540a8c39ea70ee01c2e5",
+        "R1.8L647Ang94DT50F200M0_006.png": "acecdd848ba3bcbbd08ddf8c478bff3d9be22858f62a7583f3830e5cd0e9155a",
+        "R1.8L647Ang94DT50F200M0_007.png": "4002ee12dae18462a13c48a4ac7f6dadcc406ee86a42487b0e841d59119d172a",
+        "R1.8L647Ang94DT50F200M0_008.png": "b2e201daaf84cd98c5027ed0c8a2e1eec953f98fd41cc5769d0aa22da6ac6b2e",
+        "R1.8L647Ang94DT50F200M0_009.png": "b07e49067886b1c561d67c6037e3329deccfd3709f5cd9006f8b0499d9703187"
+      },
+      "archive_sha256": "726e883921c8f000c60869a72e1371e8b15c7ece2af429c82673a64b92b7a2b8"
+    },
+    "2d_2.0.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.899881264063374,
+          "vector_error_cycles_per_pixel": 0.00039062500000000035,
+          "direction_error_deg": 0.11019787631515703,
+          "phase_order_error_deg": 0.0019534339662641287
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.8990203066568287,
+          "vector_error_cycles_per_pixel": 0.0003088161777508271,
+          "direction_error_deg": 0.0612686063187715,
+          "phase_order_error_deg": 0.004494264256209135
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.9001169140414839,
+          "vector_error_cycles_per_pixel": 0.00013810679320049954,
+          "direction_error_deg": 0.0383441666121405,
+          "phase_order_error_deg": 0.000655698124319315
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.9006288541228187,
+          "vector_error_cycles_per_pixel": 0.00030881617775081554,
+          "direction_error_deg": 0.09720554333388426,
+          "phase_order_error_deg": 0.0014206792693585157
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.8995692807281129,
+          "vector_error_cycles_per_pixel": 0.0006176323555016409,
+          "direction_error_deg": 0.20860021732389863,
+          "phase_order_error_deg": 0.004050301853567362
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.9025971248397805,
+          "vector_error_cycles_per_pixel": 0.0008343753657536486,
+          "direction_error_deg": 0.2318595837208754,
+          "phase_order_error_deg": 0.000956226431299001
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.8972682167042256,
+          "vector_error_cycles_per_pixel": 0.0008734640537108585,
+          "direction_error_deg": 0.29507503578219113,
+          "phase_order_error_deg": 0.0008401132072322071
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.9056668668252653,
+          "vector_error_cycles_per_pixel": 0.0009264485332524593,
+          "direction_error_deg": 0.04825777423765942,
+          "phase_order_error_deg": 0.0009767169831320643
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.9000134409216335,
+          "vector_error_cycles_per_pixel": 0.0003521046167445294,
+          "direction_error_deg": 0.1379289090847065,
+          "phase_order_error_deg": 0.0005737358587794006
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.8958533770551033,
+          "vector_error_cycles_per_pixel": 0.0005859374999999944,
+          "direction_error_deg": 0.01841715766390184,
+          "phase_order_error_deg": 0.008694830350577831
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.9009075878064378,
+          "vector_error_cycles_per_pixel": 0.0002929687499999972,
+          "direction_error_deg": 0.11885177362661671,
+          "phase_order_error_deg": 0.0003893207758665085
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.9003866139484464,
+          "vector_error_cycles_per_pixel": 9.765624999999445e-05,
+          "direction_error_deg": 0.0364303110962673,
+          "phase_order_error_deg": 0.0010245282901450992
+        }
+      ],
+      "png_sha256": {
+        "R2.0L405Ang94DT50F200M0_001.png": "6def3e04df90411cf777f5dfc5b6f6542c107e8a28914c99047f610146db7f12",
+        "R2.0L405Ang94DT50F200M0_002.png": "559f12c7bd285a734bc7f8b0f134ccf58fbf945defcfeb1488a12a32d5821a4e",
+        "R2.0L405Ang94DT50F200M0_003.png": "fab9938c7708e3ee5ccaee5e86ea97c0614f49cd1d4521c4f8409efe0fd38b36",
+        "R2.0L405Ang94DT50F200M0_004.png": "f0d6d7fc24a20e1699caf29fc1b384c0d2aee25183ea9be3758a3cd859581ca0",
+        "R2.0L405Ang94DT50F200M0_005.png": "e39475e4c735bf4634ab710de25d20513c0f871fca98a28f134bd2ddeb093abb",
+        "R2.0L405Ang94DT50F200M0_006.png": "84c6316ea4ce195bda3b215d5375006a81b3bede2687e1978e99653a7af08a00",
+        "R2.0L405Ang94DT50F200M0_007.png": "97bddae2cab00e46a1a15fdcc666e08d157d9a1a7cc4a90db48bc54cc7689364",
+        "R2.0L405Ang94DT50F200M0_008.png": "523d30a0d6231646a5239ab10d96e5ffee5e89aaa4b2aa77154538bf5585c868",
+        "R2.0L405Ang94DT50F200M0_009.png": "47ad75ac9724ee4ebac80463284f9f247642ec945241bbc762126fc84a4e809d",
+        "R2.0L488Ang94DT50F200M0_001.png": "3fe95670a65fc81ca108516906141aecc5a3c9be91b55b8506e5d26e77b167c6",
+        "R2.0L488Ang94DT50F200M0_002.png": "beb964e37ae25fc24916e15f44ea9c8df6b11b7e2dc4a8b3cf4469e6465d5180",
+        "R2.0L488Ang94DT50F200M0_003.png": "dc0e53aca07c46ebef0f72296b87b0dd007a5b58604241a9a4232079d9d66c42",
+        "R2.0L488Ang94DT50F200M0_004.png": "0e58582a46cf3a9888d2bb97d39d89be3c7da0a1f3d422b1b1e1bf7550aab7e7",
+        "R2.0L488Ang94DT50F200M0_005.png": "fff9a30660a37371639662093be8aa9d92aabe6b5bef185976fbf13ec90bd763",
+        "R2.0L488Ang94DT50F200M0_006.png": "ff4967b0e0dd76c95fc7897a186e82b2a0d33b73a0f20a2b40e1fa7fd427e59b",
+        "R2.0L488Ang94DT50F200M0_007.png": "ba886179f643097652f223fcb2b3f9fbb574b15968bfe144f551032e24f6a9f7",
+        "R2.0L488Ang94DT50F200M0_008.png": "ff9de010cbd59d52aa0615cfe61ce43784fcb3d09eeda99d43c740cd09344f40",
+        "R2.0L488Ang94DT50F200M0_009.png": "c2e72fb379f2d92fcf8750cce25923d978ab8d5666f99f843bc04358d6c54345",
+        "R2.0L561Ang94DT50F200M0_001.png": "19ebda4a81128300e070fc1e46a97f652ecc60cf77a0316382468aefed1abd4d",
+        "R2.0L561Ang94DT50F200M0_002.png": "4a3adf0b9ab2bfc78b431999818a9d8f01e46d428b44a02e84c1698af4b7cf30",
+        "R2.0L561Ang94DT50F200M0_003.png": "95557f8f933c1c72fe416bedf105eb86e55c4970f2db8f9172a629ae544fc75f",
+        "R2.0L561Ang94DT50F200M0_004.png": "f309be670fd579a177b0bc04bf6cec6181db451c65bd4eddafbeab0bf1e116c1",
+        "R2.0L561Ang94DT50F200M0_005.png": "0a2315669f7aca98a8aa41cda8813b6625ff677be5737a6d06d93f440f79c086",
+        "R2.0L561Ang94DT50F200M0_006.png": "9f9c583708716459ddd53df737b6b1e0383607b486888734b9453eb8af73e97b",
+        "R2.0L561Ang94DT50F200M0_007.png": "cc2df92b80e7c63d62bd1adf388323993485fc2ebf132e4ad71d24ff4823bc19",
+        "R2.0L561Ang94DT50F200M0_008.png": "503fdb4e5524c1f37fcecaa798a2c39d6f0e421ae5fbc901be25a496f6d5a088",
+        "R2.0L561Ang94DT50F200M0_009.png": "9aaacb8f7fec239bc0bb77d3f4ef9d703d84834ae5f710afb1733c36271f4014",
+        "R2.0L647Ang94DT50F200M0_001.png": "95950161ae12694dd19643554de886ba0eb0727bf5c8d57dc7940f99ef1d0f60",
+        "R2.0L647Ang94DT50F200M0_002.png": "719744895dbddaf6abc73213f2f099aa90665c84318df90d4ad729140aae3fca",
+        "R2.0L647Ang94DT50F200M0_003.png": "25f30c9a0fb028a692e2f0409ffa9309dd67ddd4c8184fe319debb0079e1ed74",
+        "R2.0L647Ang94DT50F200M0_004.png": "8d0dea67dd34353385adb4bc63ea36a1948cd37f7421331861aa7e5f36c6420d",
+        "R2.0L647Ang94DT50F200M0_005.png": "f6c5021b864d412279be9cf7645d939c90d34fe9f6b0a70a3a0961488cc65027",
+        "R2.0L647Ang94DT50F200M0_006.png": "0f67aaac2fc44a9a1817f63bd23eb7a4d0d80cb6de27de07d44f11d9674c54a6",
+        "R2.0L647Ang94DT50F200M0_007.png": "ccccd7e3d5d1e13f64a79e6304d332251e783fb5a76b16400e4427e767b0d300",
+        "R2.0L647Ang94DT50F200M0_008.png": "10082a8db4b092aabbe1581320c8853d3169e1927011e745416d647c86915353",
+        "R2.0L647Ang94DT50F200M0_009.png": "5395d906baf09d4e0dd6b609d7925ff3c101804f262c6fcc4b4964afad15483b"
+      },
+      "archive_sha256": "029941d9d42061279c2661829e6f0fcda3759de4468feadb25efd9881ab257b6"
+    },
+    "2d_2.2.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.8971913715958819,
+          "vector_error_cycles_per_pixel": 0.0007109482313750664,
+          "direction_error_deg": 0.03772136223755111,
+          "phase_order_error_deg": 0.003524377476423979
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.8994637665062448,
+          "vector_error_cycles_per_pixel": 0.00021836601342772625,
+          "direction_error_deg": 0.04457658295903684,
+          "phase_order_error_deg": 0.04421864077448845
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.9004421642305035,
+          "vector_error_cycles_per_pixel": 0.00019531250000000278,
+          "direction_error_deg": 0.04158611822122554,
+          "phase_order_error_deg": 0.0014753207797184587
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.8998339133584629,
+          "vector_error_cycles_per_pixel": 0.00048828125,
+          "direction_error_deg": 0.15083472360439215,
+          "phase_order_error_deg": 0.0007103396346792579
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.8999893125489182,
+          "vector_error_cycles_per_pixel": 0.00021836601342771383,
+          "direction_error_deg": 0.06771866376516955,
+          "phase_order_error_deg": 0.0009835471864789724
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.9010426338716159,
+          "vector_error_cycles_per_pixel": 0.0004367320268554339,
+          "direction_error_deg": 0.11796934869230964,
+          "phase_order_error_deg": 0.0027320755179971457
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.9008284549265183,
+          "vector_error_cycles_per_pixel": 0.0007109482313750486,
+          "direction_error_deg": 0.24835466264746264,
+          "phase_order_error_deg": 0.0026432829909026623
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.9019707186592018,
+          "vector_error_cycles_per_pixel": 0.00039062500000000555,
+          "direction_error_deg": 0.06105035463625849,
+          "phase_order_error_deg": 0.004132264293730259
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.8969860533726752,
+          "vector_error_cycles_per_pixel": 0.0008052940675034608,
+          "direction_error_deg": 0.21350471131395152,
+          "phase_order_error_deg": 0.008394301868975163
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.8987844203830532,
+          "vector_error_cycles_per_pixel": 0.00021836601342772858,
+          "direction_error_deg": 0.04574309465508485,
+          "phase_order_error_deg": 0.005587094463407993
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.896053211282677,
+          "vector_error_cycles_per_pixel": 0.0006835937500000167,
+          "direction_error_deg": 0.12360169239210057,
+          "phase_order_error_deg": 0.010067698545753956
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.900167878095682,
+          "vector_error_cycles_per_pixel": 0.00013810679320049954,
+          "direction_error_deg": 0.05582898175678272,
+          "phase_order_error_deg": 0.0008196226553991437
+        }
+      ],
+      "png_sha256": {
+        "R2.2L405Ang94DT50F200M0_001.png": "bd1b91f6dbae1a7d803032ab55e838af3b085f1e7d3052ce0a5e2cad9dbb8e78",
+        "R2.2L405Ang94DT50F200M0_002.png": "4965d994809b6a8da3e0f446f3fcec23a6f8c5fac0534c41b836226561faea31",
+        "R2.2L405Ang94DT50F200M0_003.png": "8cb22b5b2861344db6a1c86923da135e9adf965bfeceaa3f6facc8de6d49639c",
+        "R2.2L405Ang94DT50F200M0_004.png": "a3409e2dd62be027f63bbec9ca093dc7a1737952572cd89de17acdace7675ae2",
+        "R2.2L405Ang94DT50F200M0_005.png": "fde750e092e539d69fe010fd049c0524f473dbe131fe47eb662b31709570fdb2",
+        "R2.2L405Ang94DT50F200M0_006.png": "b78c983f92ca11c9621b728fad1675c590490fd6ec66cb508f9ffd6147ee9659",
+        "R2.2L405Ang94DT50F200M0_007.png": "84b7f5e46702cffcf2ecb7f08e452075de73a0c1adcb6e39f974199ba6e35b6a",
+        "R2.2L405Ang94DT50F200M0_008.png": "a61b8241fad32e0ce9f12b1d667c399cfd8c599c8b7b31c7eb2f806270609530",
+        "R2.2L405Ang94DT50F200M0_009.png": "0f03fbcf7b4c8ea04ee8eabb3f4a15ecfeea3f4fb3ea2893abb7c4ba03af0226",
+        "R2.2L488Ang94DT50F200M0_001.png": "edd55011b1f636ea341eefa0bb794295bcfdde2c83cc828a42f7d89cb0717bf1",
+        "R2.2L488Ang94DT50F200M0_002.png": "c5ef6bcb945d7f9e3768331fa7b3624d42923fd73308d1cdc3de60f0dfd22640",
+        "R2.2L488Ang94DT50F200M0_003.png": "909f1712c5da69f53f74d111a88412d1a649a3f1264eac666ab8f9128a859811",
+        "R2.2L488Ang94DT50F200M0_004.png": "8d100b9392de051c7d5479b94879ff7068e30a212a4c3d2dda40ca1a329bef8c",
+        "R2.2L488Ang94DT50F200M0_005.png": "ebe5288efe0a88533b360a9c35263024074952f0534845dec4d3114b7ff8ce2f",
+        "R2.2L488Ang94DT50F200M0_006.png": "7e2a4349cfad1b8783ef6c463664bd265b5ea8bef003e17ac72e8813bc624740",
+        "R2.2L488Ang94DT50F200M0_007.png": "67ce4b82dadef685a0436c9ed76e75e84243e0edc544a945cb69870de17c1cae",
+        "R2.2L488Ang94DT50F200M0_008.png": "e37a49a774989e2e49d8712a82214cc4925350dd8d4ee904dbbbbe6774eae063",
+        "R2.2L488Ang94DT50F200M0_009.png": "51fc3f1a133c42f318d6e015107e711cb4ea65feda7e8f1fca7ff28aa64915ae",
+        "R2.2L561Ang94DT50F200M0_001.png": "d7b17d4da3346b6fa97c33940d587529c294bc65ba59dc8dac7b537de7c851e3",
+        "R2.2L561Ang94DT50F200M0_002.png": "7a960ff93144e8d1d04e74ae29abc28109581227b061a617e28580f18d455007",
+        "R2.2L561Ang94DT50F200M0_003.png": "ce5b77348cbf40f7915791ffe333ca83f28b3009cdcb737dcdb5f51e6729834e",
+        "R2.2L561Ang94DT50F200M0_004.png": "4deed9027b650727f13b05a26fb57d94f07bf2350ce46fedeae40d63385c1bc4",
+        "R2.2L561Ang94DT50F200M0_005.png": "9dc92da971b129d297356fd5d4cad1bddfec12f197c0d80a1387eafe8d70433c",
+        "R2.2L561Ang94DT50F200M0_006.png": "1a2a0c50bdf85f78350684c62d608ae291a8f3a85bf257f2ac01eabf2170cc38",
+        "R2.2L561Ang94DT50F200M0_007.png": "1e9a132b91c45665507ad9868bf110c15c6be7e30f9b9233d9f34fb52bfb6cc4",
+        "R2.2L561Ang94DT50F200M0_008.png": "f1a822d830cb1ef1fff416da567e36a4ed4c9e175de2a0712263a389756796d2",
+        "R2.2L561Ang94DT50F200M0_009.png": "1703c16c9a0c7b92b1cc1db7cfbbb82eb5c70aa80e6b9380cd74ecb232b52f96",
+        "R2.2L647Ang94DT50F200M0_001.png": "19bbd2e6a1a8bb6bd5a7651486deb716cbaef87e95d570ba38256403bbfc527f",
+        "R2.2L647Ang94DT50F200M0_002.png": "a4c46bc22ba84c08d776eff7f606c2305f9ef4bab47397882a8422cbf1b6e75f",
+        "R2.2L647Ang94DT50F200M0_003.png": "32d120c5fcc6bc5a732522ee8bb001dc8234b951a633129585bae1e94659b7b2",
+        "R2.2L647Ang94DT50F200M0_004.png": "5409afcf2627982ed2330eb454496e4e9228505bb00c0856123c2aec7f2016bf",
+        "R2.2L647Ang94DT50F200M0_005.png": "9ef6c744b4d14e4b868159f9128ab436a47a9fc5fd3c8492e0363d230f03ba81",
+        "R2.2L647Ang94DT50F200M0_006.png": "b360ef7a6284950d9444fcbcf3764dffaa595c3ca70d25f192f8c0a3b401a63e",
+        "R2.2L647Ang94DT50F200M0_007.png": "a698346af7d73ec6811c3aaff1eaaee96a082eea11aac93c96ffc970b5d51168",
+        "R2.2L647Ang94DT50F200M0_008.png": "986a44c1423dcf945a3e34c9e1e422305df0de4db6216994358c7256bb6ae3a4",
+        "R2.2L647Ang94DT50F200M0_009.png": "db7b44e0441f4099678806ac9f2d2cc56675b1ff7f69fc439483b6c40eb41a94"
+      },
+      "archive_sha256": "d4c6b5a3375d18efacfdab2e374bafee0bf81ea264a7859f1022332e5aa14588"
+    },
+    "2d_2.4.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.8985327737983266,
+          "vector_error_cycles_per_pixel": 0.0004026470337517304,
+          "direction_error_deg": 0.016662772920864547,
+          "phase_order_error_deg": 0.005559773650020361
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.9027649577351632,
+          "vector_error_cycles_per_pixel": 0.0007873298582322631,
+          "direction_error_deg": 0.060012141460508796,
+          "phase_order_error_deg": 0.001263584941625595
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.8986879307420068,
+          "vector_error_cycles_per_pixel": 0.0004979511243742942,
+          "direction_error_deg": 0.08254308484937785,
+          "phase_order_error_deg": 0.0018031698418781161
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.8994456125883123,
+          "vector_error_cycles_per_pixel": 0.00040264703375172365,
+          "direction_error_deg": 0.10879391448257922,
+          "phase_order_error_deg": 0.003428754862397909
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.9025403582958879,
+          "vector_error_cycles_per_pixel": 0.0005940197783494291,
+          "direction_error_deg": 0.04824195674767612,
+          "phase_order_error_deg": 0.0038658869452774525
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8995125236904118,
+          "vector_error_cycles_per_pixel": 0.00019531250000000278,
+          "direction_error_deg": 0.046118177324123995,
+          "phase_order_error_deg": 0.0017690189415588975
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.8996429787743493,
+          "vector_error_cycles_per_pixel": 0.00040264703375172365,
+          "direction_error_deg": 0.12962461868229685,
+          "phase_order_error_deg": 0.001386528369039297
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.9010919348668314,
+          "vector_error_cycles_per_pixel": 0.0006905339660024898,
+          "direction_error_deg": 0.21510698147591037,
+          "phase_order_error_deg": 0.008387471549212933
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.8998338865647335,
+          "vector_error_cycles_per_pixel": 0.0009212872199274004,
+          "direction_error_deg": 0.30100621629948854,
+          "phase_order_error_deg": 0.0011133208172395825
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.8960540786773652,
+          "vector_error_cycles_per_pixel": 0.0007109482313750664,
+          "direction_error_deg": 0.09142822681322739,
+          "phase_order_error_deg": 0.001386528369039297
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.8969188017182291,
+          "vector_error_cycles_per_pixel": 0.0005524271728019982,
+          "direction_error_deg": 0.067885962921527,
+          "phase_order_error_deg": 0.0009084151242859662
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.9004654165342337,
+          "vector_error_cycles_per_pixel": 0.00041432037960147897,
+          "direction_error_deg": 0.15343622195421958,
+          "phase_order_error_deg": 0.0025954716838896275
+        }
+      ],
+      "png_sha256": {
+        "R2.4L405Ang94DT50F200M0_001.png": "98a8676c9bbb33ef29ed13cd2a18b69eadb970f36ab378d2986b7344c3a39c46",
+        "R2.4L405Ang94DT50F200M0_002.png": "5054f42b3afca7c8b82d66d1e41130ff62f2d149b72d67238d68a731394bd36a",
+        "R2.4L405Ang94DT50F200M0_003.png": "85bf3d431aede38cd8ce380d543f32c607c307107c41c871fa5ae53be71adce6",
+        "R2.4L405Ang94DT50F200M0_004.png": "d71ddd99dab252504d4b056b22a762929628a8e697a40159aa882247fdae51fd",
+        "R2.4L405Ang94DT50F200M0_005.png": "ed23551c051884f693ae9bf48da3354e833dbc9a96a0d9737eb16d4a3de993ad",
+        "R2.4L405Ang94DT50F200M0_006.png": "8d1053c9e6082675721765908a2d78aa3295884eeff46e664fa9b51e4396728c",
+        "R2.4L405Ang94DT50F200M0_007.png": "815d767291fe0c459661723bb1f9b9cf80e4abca90bca89fbdbfdfd094595c5c",
+        "R2.4L405Ang94DT50F200M0_008.png": "17bd97a3184e4c529800cf3becb0fb9baaccca5ac6e41cfda4c8b73bbb891fb7",
+        "R2.4L405Ang94DT50F200M0_009.png": "7d4246ff985d3c7138e255fd2471e81c603781ae34ecd32fdceed3b8a242d41a",
+        "R2.4L488Ang94DT50F200M0_001.png": "f3de90eab44ddd3ad2671fd2dedd7b9eb1f2b9e6231903500dc63f489c21ee59",
+        "R2.4L488Ang94DT50F200M0_002.png": "b37e5d716a38cafe0c12c09eca3798fd0c3036f566b96aed5c72285ea3719f22",
+        "R2.4L488Ang94DT50F200M0_003.png": "d6fb3b60e020b60b12eef899fb25fdaa67032a09a23ca3e116548c4d048b9041",
+        "R2.4L488Ang94DT50F200M0_004.png": "f3777adc068180e336235f22ccea0b190e5c6c3fa70b4646a637a2f29dd6f950",
+        "R2.4L488Ang94DT50F200M0_005.png": "007e4784f7a513de53d9b2569da80f092e5179352136ebc53baaec25bd03f859",
+        "R2.4L488Ang94DT50F200M0_006.png": "0403eb6c91e04a599c588d81f7764322c62258565ae1083b6641034f26a2a49f",
+        "R2.4L488Ang94DT50F200M0_007.png": "a7cfa901a120cca1a5794b0b47770bf98fa32ea4934bbdeb8351cccb93d01805",
+        "R2.4L488Ang94DT50F200M0_008.png": "4ac86c47e6ffd1e2c9be9e55884a0705bc612cf4d2da73ef8c241321bf0332d6",
+        "R2.4L488Ang94DT50F200M0_009.png": "6c0231f79014bf3429bc8af100f543e1f1e7cd78464c0b4c7e0151d60ff3626f",
+        "R2.4L561Ang94DT50F200M0_001.png": "e677e7b0c1af068ecf8063d4e4c7bac6edf275909da526fb2bb3a590005c455c",
+        "R2.4L561Ang94DT50F200M0_002.png": "a5b5f27b865567ab09de2c8b308494631337a7983c27d7c3257b2d1f14ca9a93",
+        "R2.4L561Ang94DT50F200M0_003.png": "f5b223d995611cc2f70446672629f96d01ee78810c6f6ead69a3d5b063f258dd",
+        "R2.4L561Ang94DT50F200M0_004.png": "209f188f703c0cd57fd523eaf100ce1422f5d90481a623a3fe1a614f6d1d1d1f",
+        "R2.4L561Ang94DT50F200M0_005.png": "3df6099cba69aeba398992c0fe7c2c7e525e3a780863252b5923bf1bae38b16d",
+        "R2.4L561Ang94DT50F200M0_006.png": "5a962a1733acdb3d13deea3c1e0b7d2c8cfad783ab2fb602d15d6c3469f81a1a",
+        "R2.4L561Ang94DT50F200M0_007.png": "c2aef56769e8544f19e83e5a070f664574e891b32c05eaf09f67275fd4d4fb49",
+        "R2.4L561Ang94DT50F200M0_008.png": "1e8b708322063fb42b63f9bc136b1e7b6510fd7a2cb314f1611972eb5994f39b",
+        "R2.4L561Ang94DT50F200M0_009.png": "51f18a127aeb99e928dce4578ae6adb42185f62f9f7942e3174c0b50e7225fc1",
+        "R2.4L647Ang94DT50F200M0_001.png": "6b5461c860283ed09aeb1c6f20716b7ef7a485a7f03f90f3ae4053d0785ace48",
+        "R2.4L647Ang94DT50F200M0_002.png": "ebe18db9c54251d40f40f79d1a474f9bdc39dcd8b0d5230c240041ec43a99f44",
+        "R2.4L647Ang94DT50F200M0_003.png": "93390a4153898ec71956a0a28dd22168aee8d1f615297812f2f618d9e8fbdb1d",
+        "R2.4L647Ang94DT50F200M0_004.png": "2f6238adde148e18eef745f4b8ef8bb443f5793c9b5ce28fc4aa38ca4d69fe0b",
+        "R2.4L647Ang94DT50F200M0_005.png": "11f4a87b27a2148f741bc53ce2573ecc8c88736696cab65d5dc2b1c514a45f01",
+        "R2.4L647Ang94DT50F200M0_006.png": "8dffbda19e0472fcc7bb2c0b8a547cb4d7bae6d5bfdf0e546bc578c29ed6f86f",
+        "R2.4L647Ang94DT50F200M0_007.png": "3e34bb370234410f7985f63ea28572677024f8f1bfaa60a6bf89fc02271c53ef",
+        "R2.4L647Ang94DT50F200M0_008.png": "09a742f29be9e5a696f1f24da89615eb7069820de348bb93f39b02a0a941aceb",
+        "R2.4L647Ang94DT50F200M0_009.png": "35c8fc41c27dcc9f4fa33f2f95f8d31ab20991d67d64e0e15d76b5360c310cce"
+      },
+      "archive_sha256": "45f9a069d53a01306e300c01a61bae59cba7ec92346dfa36467c3c411dccd201"
+    },
+    "2d_2.6.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.8996906383905253,
+          "vector_error_cycles_per_pixel": 0.0001381067932005118,
+          "direction_error_deg": 0.022682974749176625,
+          "phase_order_error_deg": 0.0010996604105457664
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.899845958881382,
+          "vector_error_cycles_per_pixel": 0.00013810679320048973,
+          "direction_error_deg": 0.02845015880741703,
+          "phase_order_error_deg": 0.000655698124319315
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.900755831810176,
+          "vector_error_cycles_per_pixel": 0.0007109482313750445,
+          "direction_error_deg": 0.1472932555747856,
+          "phase_order_error_deg": 0.001857811352238059
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.8993944598346382,
+          "vector_error_cycles_per_pixel": 0.0007109482313750545,
+          "direction_error_deg": 0.1824765849566183,
+          "phase_order_error_deg": 0.0021856604143977165
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.9009093856482815,
+          "vector_error_cycles_per_pixel": 0.00030881617775080513,
+          "direction_error_deg": 0.05677446791696422,
+          "phase_order_error_deg": 0.0036883018910884857
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8984408413462192,
+          "vector_error_cycles_per_pixel": 0.00040264703375173205,
+          "direction_error_deg": 0.03614223694722905,
+          "phase_order_error_deg": 0.006802868098020554
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.8983203066317066,
+          "vector_error_cycles_per_pixel": 0.0006253051013118051,
+          "direction_error_deg": 0.1550957617595783,
+          "phase_order_error_deg": 0.00017758490866981447
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.9006497253521729,
+          "vector_error_cycles_per_pixel": 0.0006253051013118051,
+          "direction_error_deg": 0.18405481565757212,
+          "phase_order_error_deg": 0.001557283103466034
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.8998759845817216,
+          "vector_error_cycles_per_pixel": 0.00013810679320048973,
+          "direction_error_deg": 0.040917755977711634,
+          "phase_order_error_deg": 0.040188830345869064
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.8985160513544107,
+          "vector_error_cycles_per_pixel": 0.0004143203796014998,
+          "direction_error_deg": 0.10888580489843565,
+          "phase_order_error_deg": 0.0012294340413063765
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.9043154458188395,
+          "vector_error_cycles_per_pixel": 0.0008052940675034339,
+          "direction_error_deg": 0.05801367921599211,
+          "phase_order_error_deg": 0.0008332830620929599
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.9007209032249776,
+          "vector_error_cycles_per_pixel": 0.0006905339660024879,
+          "direction_error_deg": 0.23593314023118783,
+          "phase_order_error_deg": 0.003046264173462987
+        }
+      ],
+      "png_sha256": {
+        "R2.6L405Ang94DT50F200M0_001.png": "50594f94b43a95eb67487a780ea7aae76b7e0df056a0f56b4272895446279bad",
+        "R2.6L405Ang94DT50F200M0_002.png": "f84b78628dd4bb6c1d8cbc54048c60a2da8aefef3338bd5df0a5bba61aebe679",
+        "R2.6L405Ang94DT50F200M0_003.png": "ebb3643244687edbb7bdb5f17b13ff01e33ac832028d1dbd5f10dec3851d1b2b",
+        "R2.6L405Ang94DT50F200M0_004.png": "a806e91cc6b7bea9b0a521dd362897dde77391a8d657ce89a90ffb9e3155d657",
+        "R2.6L405Ang94DT50F200M0_005.png": "f9fcb7a9fa9d95a4c039e0ea0af2b83e86a501c4599d4dfcd9207ecf7ea6d334",
+        "R2.6L405Ang94DT50F200M0_006.png": "e2e68b7d6c44a3203dc4b1e75b83e1666079e50f301435786f806dc6df2ffa24",
+        "R2.6L405Ang94DT50F200M0_007.png": "a6e8e89afbacac1625ecfe594cd8f202e56e30348b09e8eeb6b5f21fc94baa21",
+        "R2.6L405Ang94DT50F200M0_008.png": "64df74490dd95014b1969aa451071859f9104b63baf5b2181372a652815b78e8",
+        "R2.6L405Ang94DT50F200M0_009.png": "c2c6aaf264ea1366517c65c44e2910cad38cd33840d4647a3947aa2aaed3e724",
+        "R2.6L488Ang94DT50F200M0_001.png": "2de737ca880be2ed7f6ada093f020a5716467599636a73a8a697b9775513305b",
+        "R2.6L488Ang94DT50F200M0_002.png": "c1cb67ea07d4e27af135ddfa500746973427b6ea4dbd93ee9ed30afcc3bde94b",
+        "R2.6L488Ang94DT50F200M0_003.png": "8c2a47a3efaf55ff009b243dc219eb98a42d1d5e8fa481c3c0f8a0bed45b8bfa",
+        "R2.6L488Ang94DT50F200M0_004.png": "691edb48e070dc19a1437e77c0294719e437652ba9ad04722a4b8df4bc5f5b76",
+        "R2.6L488Ang94DT50F200M0_005.png": "ae1e73145c0929b3e5c54e71c486e1cc8416b062704bbf1f2c9f2b7bb6f0ce63",
+        "R2.6L488Ang94DT50F200M0_006.png": "03e2f326eaccd422067ec31ce15d222e9af0bcabda60e79dcf3bdd3866246871",
+        "R2.6L488Ang94DT50F200M0_007.png": "87b8699bdfd96376840a27ae394bd2fcb24a2fe072943e972ddbc6852f4a0e17",
+        "R2.6L488Ang94DT50F200M0_008.png": "8ea8caf883152a72650355cce25ea284453c31998547b2263fbb176c3bd1e13a",
+        "R2.6L488Ang94DT50F200M0_009.png": "79a66310b924f38a2e5f924de41eecad2c0618e1b3284da06b52d4eb8863c759",
+        "R2.6L561Ang94DT50F200M0_001.png": "bf4f475ced6e35b00dec370cc762bd44044e5aa468f225844286fdd763e37f69",
+        "R2.6L561Ang94DT50F200M0_002.png": "8afc787d94edd98da7753c6e6e410da879bf4ab7ca62ea6f9691a6be3afc3435",
+        "R2.6L561Ang94DT50F200M0_003.png": "7960358e315035d62d2e8075a37c2a303af4f0e492fd88ef5fc487839ec7ef7a",
+        "R2.6L561Ang94DT50F200M0_004.png": "0b95c90519cf62ece3616ab70557ecb182c62ba4cdeb33cc8001e4ec2d1a5a67",
+        "R2.6L561Ang94DT50F200M0_005.png": "6073354ceed745e11bebe5e2e0f643d09c51dd32cc9d30365651baebdad1daf9",
+        "R2.6L561Ang94DT50F200M0_006.png": "d429689760ad6f5e60bd9061eb2fee140d386882a1ff30adf8a0a84f0be0980d",
+        "R2.6L561Ang94DT50F200M0_007.png": "6b2052fc214034732e92c7c20d840d14800f185b82b894d2a820e2c943692308",
+        "R2.6L561Ang94DT50F200M0_008.png": "7ae30971ab83e4eb99a0d7de4eb9ef4b48820c302c570dcf8cd26327c875c19e",
+        "R2.6L561Ang94DT50F200M0_009.png": "800a7ab2bcbe1709c9e77a11241cd8c3959b05050a8ea7718849dad85d2bbce5",
+        "R2.6L647Ang94DT50F200M0_001.png": "b1d3cf5d9a29aba7d6752af5699c33af4aff7f645ef0d4f80bd2de51bc31fa77",
+        "R2.6L647Ang94DT50F200M0_002.png": "1a6a6b8b12f7951b5b668c87815f946810b831c485cc7dbf14550620e1d9694a",
+        "R2.6L647Ang94DT50F200M0_003.png": "a47c125ec84cedd5358728c83c98ddf24f6d1ed491cae742dc8af5bec81719c6",
+        "R2.6L647Ang94DT50F200M0_004.png": "3c40a6a4370ec0ee89e233fc787c2c467c97db75785fdcf06419dca1b967c4ba",
+        "R2.6L647Ang94DT50F200M0_005.png": "31bb027ae1c0ca82969e01dcc45ad7bdb8d0295e281cb51d9139bfb98dae6e91",
+        "R2.6L647Ang94DT50F200M0_006.png": "122bd4f9d1f18e82c38b6ee00b54bf7ad356459f816304cbe8b5fbcbc33f5182",
+        "R2.6L647Ang94DT50F200M0_007.png": "d2b66519005bfdac42895568960e54211cea83e46f43fde747ce6aa7ab72520b",
+        "R2.6L647Ang94DT50F200M0_008.png": "39a8a3f9418c946db54af30028bca052407c940095ea91496ce613c972c9df56",
+        "R2.6L647Ang94DT50F200M0_009.png": "3227da6116de1930995732880841b41e7e7cfd19134b1d30c181aff476f4b05e"
+      },
+      "archive_sha256": "6d3d4b903c03f5076ace86cdbd61e1cff729a31438ab1bc3e08c70a73864f8e9"
+    },
+    "2d_2.7.repz11": {
+      "files": 69,
+      "running_orders": 80,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.9000457851170034,
+          "vector_error_cycles_per_pixel": 0.0001953124999999993,
+          "direction_error_deg": 0.040864347480035486,
+          "phase_order_error_deg": 0.000601056613959372
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.9034536225242281,
+          "vector_error_cycles_per_pixel": 0.0010563138502335922,
+          "direction_error_deg": 0.029623487389166755,
+          "phase_order_error_deg": 0.0056963772512972355
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.9001870015463425,
+          "vector_error_cycles_per_pixel": 0.00043673202685544013,
+          "direction_error_deg": 0.09070148172899802,
+          "phase_order_error_deg": 0.0028276981320232153
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.9026567155840378,
+          "vector_error_cycles_per_pixel": 0.0007109482313750398,
+          "direction_error_deg": 0.061205242593465915,
+          "phase_order_error_deg": 0.011966491118073463
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.9012061088107793,
+          "vector_error_cycles_per_pixel": 0.0003521046167445217,
+          "direction_error_deg": 0.04487121482690292,
+          "phase_order_error_deg": 0.001188452821224928
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.9021524459048023,
+          "vector_error_cycles_per_pixel": 0.0005524271728019982,
+          "direction_error_deg": 0.026728228139484164,
+          "phase_order_error_deg": 0.0007991321035660803
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.9016517555713366,
+          "vector_error_cycles_per_pixel": 0.0005524271728019945,
+          "direction_error_deg": 0.12096205711855249,
+          "phase_order_error_deg": 0.00089475471759215
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.9023611658879093,
+          "vector_error_cycles_per_pixel": 0.0008052940675034439,
+          "direction_error_deg": 0.1788676573036995,
+          "phase_order_error_deg": 4.0981132769957185e-05
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.9012174537996516,
+          "vector_error_cycles_per_pixel": 0.0007042092334890588,
+          "direction_error_deg": 0.18894463731164332,
+          "phase_order_error_deg": 0.0003824905725196004
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.9018349049649101,
+          "vector_error_cycles_per_pixel": 0.0007042092334890632,
+          "direction_error_deg": 0.20487881200141447,
+          "phase_order_error_deg": 0.000300528306979686
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.8988176587159105,
+          "vector_error_cycles_per_pixel": 0.0006905339660024879,
+          "direction_error_deg": 0.21894224228283052,
+          "phase_order_error_deg": 0.006857509724795818
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.9001378422326833,
+          "vector_error_cycles_per_pixel": 0.00013810679320049954,
+          "direction_error_deg": 0.04546347672355966,
+          "phase_order_error_deg": 0.001256754738278687
+        }
+      ],
+      "png_sha256": {
+        "R2.7L405Ang94DT50F200M0_001.png": "d3603b96dcb290beafdc4a41840fdb83637429ca939434292c3b812ef39e2578",
+        "R2.7L405Ang94DT50F200M0_002.png": "bec6f274916d5168c90780d43fe34f68df868c07c6689de0247ff5655baebc8e",
+        "R2.7L405Ang94DT50F200M0_003.png": "a6b989fa274b2929f7c7c1f367b98dd20707c2381ffba8ba7b77a051be7f1b50",
+        "R2.7L405Ang94DT50F200M0_004.png": "987d66d08d3535901ab99dc5a6c8bcfaa67cb23e76d167c6780125f730ab8443",
+        "R2.7L405Ang94DT50F200M0_005.png": "22b151ad87a339b494d0e002e658454787b778ab7fe71dff3a5e089893c0250d",
+        "R2.7L405Ang94DT50F200M0_006.png": "7cacdca1bbbb79058d0631a2b0751da679f83fdffa9f80faa6b88745cc64bf14",
+        "R2.7L405Ang94DT50F200M0_007.png": "9ba180fa1288fb0977625317ddaf0004c0c8131f3e61d4e149d86a200a523e11",
+        "R2.7L405Ang94DT50F200M0_008.png": "5e74247c36f649cbdd5bea9c1e8ea925b39a97590ae98fb90f1c582d8e1fcf43",
+        "R2.7L405Ang94DT50F200M0_009.png": "17303c01758d0e5cab51ef64bd20611ad6dc07830e8d64bc12a07055cdb024ee",
+        "R2.7L488Ang94DT50F200M0_001.png": "4a8566921fcd7413529bd8823f3105f837dfd5635129194b39c3077db4e7482b",
+        "R2.7L488Ang94DT50F200M0_002.png": "9878b28b1487f95865391362e31c4879517b6c40a36447232b929bd6a46b4369",
+        "R2.7L488Ang94DT50F200M0_003.png": "8fea444595163a7f766f4f2cbfdac47fbeed960816ec2ab029d782a9a246379f",
+        "R2.7L488Ang94DT50F200M0_004.png": "0ebbdaade41c427600910725fd64d13b57fea058d8de49b7760d6ca0ace0f4b2",
+        "R2.7L488Ang94DT50F200M0_005.png": "3a0c226d5d786a1701990cdb2398d697ea5b2ca27b166e2debe054a8202f9a21",
+        "R2.7L488Ang94DT50F200M0_006.png": "51dcb6a5b0866b7ce22320c9ef9d13fdbb6e528d70b501fbd6e747deaccda531",
+        "R2.7L488Ang94DT50F200M0_007.png": "5b8dbe33a90b64d3e43b8c7a3828b2294c33d315f6fc1dbb2ced51c54841ff4a",
+        "R2.7L488Ang94DT50F200M0_008.png": "122c8159b651eb425af72310e3d72c28e359d5e378de4c554f2c4cf625a988f7",
+        "R2.7L488Ang94DT50F200M0_009.png": "d414b6c6b69206df0b7704b59196ae833c18ded1f5a9e572f009937aca7a25f8",
+        "R2.7L561Ang94DT50F200M0_001.png": "7cad193593265803c3dd26e979f0fc9162b7c8b7f6bbc575e55fb4ea292c814b",
+        "R2.7L561Ang94DT50F200M0_002.png": "b98542d6d12e758d1b725575ee4baefe966424aa446cffec298457f6cf4589dd",
+        "R2.7L561Ang94DT50F200M0_003.png": "4270cfe84ee402e4d48c96e4f420affba977bb562e73e4b160e69e1741d773cc",
+        "R2.7L561Ang94DT50F200M0_004.png": "5b38d2dbdaa82ddcf115367de02360eec3c943e1f6e39324a350c5b4293ac4f2",
+        "R2.7L561Ang94DT50F200M0_005.png": "16376db5bb63e9f9f86414112177c924f54dbf3ffb573baf122f5a3465287345",
+        "R2.7L561Ang94DT50F200M0_006.png": "7a85bc32ac36e4d878745d0b997904b4acac78865f5e0ffc1e0dbfaea4bbd308",
+        "R2.7L561Ang94DT50F200M0_007.png": "23c2b411b40d9ce09e538991e8589cd13740323b94b05c0e525648a5635bf13b",
+        "R2.7L561Ang94DT50F200M0_008.png": "dbc346bf4f41e2c1257294d27fcacf2069a6c0c05736829b019cbb0d6565149d",
+        "R2.7L561Ang94DT50F200M0_009.png": "d629a72d980476546d9b09d3358d748ea6d672e10d689d81a500da94e5f7b390",
+        "R2.7L647Ang94DT50F200M0_001.png": "ed8955cb4178ea94cb83c698f23231ac79dc896f1ad13df406b34f7df3241cef",
+        "R2.7L647Ang94DT50F200M0_002.png": "8284cd3da235b9657d7d025df0bcd47414eb3cea77ef79c4119aed23dcead5a4",
+        "R2.7L647Ang94DT50F200M0_003.png": "f413bc91d210a039f87e094d113f9a15378571ab496b3dc4513f2c194c5c7f57",
+        "R2.7L647Ang94DT50F200M0_004.png": "20982a86ac5f98227bbd96d45b7502cc2eca761feee78f718c08d33f1832217f",
+        "R2.7L647Ang94DT50F200M0_005.png": "ae9a4d477a87ff84268e735337c71a05d233343c17dafae1c87874f04fc5d5ad",
+        "R2.7L647Ang94DT50F200M0_006.png": "98269ec219e4c109e898f2ddcfcea68cfc0c8ddbe8cd33611ffabddfa176b8c9",
+        "R2.7L647Ang94DT50F200M0_007.png": "70e41abe3c79091b40ce751eb57db4515841fe5309a7165cc520fbb5f98db694",
+        "R2.7L647Ang94DT50F200M0_008.png": "1cdd40b69b0057e3b4c66afb7a1a92653f865d582fb17f1f70b59de635c7c447",
+        "R2.7L647Ang94DT50F200M0_009.png": "1c77c3ef8bc93a3614b0247c1ce033621d50e856cd6ad60c18410d66aced916f"
+      },
+      "archive_sha256": "e2d57e4ac4acb18b1f671acc8ab1b6d14117a42626f878a4213faf8ad0509746"
+    }
+  },
+  "historical": {
+    "2d_1.75.zip": {
+      "files": 69,
+      "running_orders": 38,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.9006351539705351,
+          "vector_error_cycles_per_pixel": 0.00040264703375172365,
+          "direction_error_deg": 0.12379617475973359,
+          "phase_order_error_deg": 0.0010655093938112259
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.9021911633340928,
+          "vector_error_cycles_per_pixel": 0.0007873298582322768,
+          "direction_error_deg": 0.213233452049442,
+          "phase_order_error_deg": 0.0011747924145311117
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.8968245970165852,
+          "vector_error_cycles_per_pixel": 0.0007437278423695293,
+          "direction_error_deg": 0.1304210154443311,
+          "phase_order_error_deg": 0.0019056226592510939
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.8982994036349851,
+          "vector_error_cycles_per_pixel": 0.00035210461674453907,
+          "direction_error_deg": 0.08418482712047795,
+          "phase_order_error_deg": 0.0009698867797851562
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.9007884002337951,
+          "vector_error_cycles_per_pixel": 0.0002929687499999972,
+          "direction_error_deg": 0.10285253345352682,
+          "phase_order_error_deg": 0.00889973621815443
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8975071330504722,
+          "vector_error_cycles_per_pixel": 0.0005940197783494451,
+          "direction_error_deg": 0.16777632723047464,
+          "phase_order_error_deg": 0.005887622945010662
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.9034319836669643,
+          "vector_error_cycles_per_pixel": 0.00048828125,
+          "direction_error_deg": 0.015010683264903088,
+          "phase_order_error_deg": 0.015067396685481071
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.8988186985837259,
+          "vector_error_cycles_per_pixel": 0.000594019778349436,
+          "direction_error_deg": 0.25489946238818634,
+          "phase_order_error_deg": 0.005177283193916082
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.9009527600605748,
+          "vector_error_cycles_per_pixel": 0.00013810679320048973,
+          "direction_error_deg": 0.011997859622921356,
+          "phase_order_error_deg": 0.0031965284142643213
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.8967852873465187,
+          "vector_error_cycles_per_pixel": 0.00040264703375173,
+          "direction_error_deg": 0.03603507671914583,
+          "phase_order_error_deg": 0.0041459244675934315
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.9038911002909921,
+          "vector_error_cycles_per_pixel": 0.0005694288959809849,
+          "direction_error_deg": 0.160536927925115,
+          "phase_order_error_deg": 0.0022607925347983837
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.892762439180855,
+          "vector_error_cycles_per_pixel": 0.0010054326309557604,
+          "direction_error_deg": 0.23568513732639074,
+          "phase_order_error_deg": 0.0026569433975964785
+        }
+      ],
+      "png_sha256": {
+        "R1.75L405Ang94DT50F200M0_001.png": "21195d19945694a320704f55f043943ad94a64f3f6dfa3f37b05572b9710f1c8",
+        "R1.75L405Ang94DT50F200M0_002.png": "68c5ba59c47f7c979a3cb5a83372a5200c380c6c82510ce9180bf357329de06f",
+        "R1.75L405Ang94DT50F200M0_003.png": "7807a89070b79906ba5824e1dd388913070517653d76bc8bedd833c9be76f1d7",
+        "R1.75L405Ang94DT50F200M0_004.png": "386cf7b35f63852b2484a6d436400582579ed38f7ab9917561fe276566cebe69",
+        "R1.75L405Ang94DT50F200M0_005.png": "3e296e03e801d859138fefc9b9c3eb86fb1088cfb3a9f990703a98315877598d",
+        "R1.75L405Ang94DT50F200M0_006.png": "f905db58881baccf024edb3b6c4ff75fa2c8bdf99a3554e1db05a87a6bcc5e99",
+        "R1.75L405Ang94DT50F200M0_007.png": "55e589e0217edacd50d17bcb6188f5d79657cab1c9310bb6a77c0e66980ba686",
+        "R1.75L405Ang94DT50F200M0_008.png": "e6a8b34656031184b136e611bdabd42e24f725147db76b963b1f31ba9fe3ce25",
+        "R1.75L405Ang94DT50F200M0_009.png": "e2b759f508e4b3f80a94dbc4254c83416e650e1abdaf4c2058ea5065ff063a6a",
+        "R1.75L488Ang94DT50F200M0_001.png": "8b1d18b734cd2c7f30b00d4aee1f8fddb0887fdae5492c80e2ed75d1eac51165",
+        "R1.75L488Ang94DT50F200M0_002.png": "f6b7d06e39691e20ffc6ebdef262b30208e734978d919a4ce3ad31c3b20d5989",
+        "R1.75L488Ang94DT50F200M0_003.png": "33ac9cc831f72a2c15cf0684550acdc9fbdb05b621cda04414470e8718b2588d",
+        "R1.75L488Ang94DT50F200M0_004.png": "8e2005dab3c5efac1f98c0fd3876402ad8c7a129d9b007cd31083f771b61e525",
+        "R1.75L488Ang94DT50F200M0_005.png": "52ac18a1d4c31aa9565e80824fc1c74ebeedb0cea2259692ff56fbc2bb96a422",
+        "R1.75L488Ang94DT50F200M0_006.png": "abcab00d18729c1a52e071264761575340e8e21b69be190f900dc92e606d295e",
+        "R1.75L488Ang94DT50F200M0_007.png": "517508ba2631d8775f99c4316c7d9e75acac0726010574f2e307fc49c6da9555",
+        "R1.75L488Ang94DT50F200M0_008.png": "9ccedc1b936551fa3a304ac90ce8e2f70347c57daa71bfe16bcc443a42907c72",
+        "R1.75L488Ang94DT50F200M0_009.png": "a77350d753721a34658d012cc9e2d6636ebe703dd256b72fe9a5545dd3e8e654",
+        "R1.75L561Ang94DT50F200M0_001.png": "35c34261cee9f98013f512e0906dd86fb71ef604c1209a831e5cb1db59dac9b0",
+        "R1.75L561Ang94DT50F200M0_002.png": "072521e145cc52e3f49b49b267d9b8577c5dc2f25f0d0f006c8b5faae7495b2a",
+        "R1.75L561Ang94DT50F200M0_003.png": "d11e11388d30f8e7912c93981642af11f10844cf814414a32dae52bbc60c4770",
+        "R1.75L561Ang94DT50F200M0_004.png": "cd3b3b4ba49a35cfd7f09d2fc2230ad0d50d2803a0bda25ac6d3cf6a31fcd821",
+        "R1.75L561Ang94DT50F200M0_005.png": "a8db73174830ceacdf8be70ea289139a06d226b4b10f2c569b83f33be37a0bf9",
+        "R1.75L561Ang94DT50F200M0_006.png": "2af2b648b3455b3c313a28fbfdf53a1654aac39b713ae52f7890fac0c3adf040",
+        "R1.75L561Ang94DT50F200M0_007.png": "06037f8ed578d79c19863a5197c9c11f4e96cf6b132e994cd21a0346efcf6782",
+        "R1.75L561Ang94DT50F200M0_008.png": "a5a32a8925d111d71cc4cbd91b886868279c0a45963044430c4f61a3bb0bc15b",
+        "R1.75L561Ang94DT50F200M0_009.png": "c3eacf7179cc925b3a434722248fb28a97b5301191190292e4ce98aaf01f3887",
+        "R1.75L647Ang94DT50F200M0_001.png": "7c0cb35ebc8ce0ae0c997c445e9e6362d42da9a3e9b6d7138da574cd9d0092ee",
+        "R1.75L647Ang94DT50F200M0_002.png": "47965e3685d25f7dfdb3d77dc33625b5721a56d9fc4436864616302555b3d74a",
+        "R1.75L647Ang94DT50F200M0_003.png": "98d1c48599f1868a5842fa32a30afad652262b6c7cbd7d826e8f7658c96a7634",
+        "R1.75L647Ang94DT50F200M0_004.png": "4a8a1dd4f2a127a8d5d1a4c369a75fd8c1d3bfcb9d6805ee439e5894d28c32b8",
+        "R1.75L647Ang94DT50F200M0_005.png": "608ed235d5750db79f185605e4fcc88217bbb2cc093bd87b4ac39f99b6dbe31a",
+        "R1.75L647Ang94DT50F200M0_006.png": "35d35c3bc1ca76846732c0d9a52f1e7cf63938589cf35434e8fffa7c2cd4a7a1",
+        "R1.75L647Ang94DT50F200M0_007.png": "ada1d648e988859d6a01d37772a10a51f0de310b779597a2871290c6c7a1bd35",
+        "R1.75L647Ang94DT50F200M0_008.png": "a96b8063c4a498a85481f4b0d417b84a828f5e1475ec81f49b1f0d96dc795a25",
+        "R1.75L647Ang94DT50F200M0_009.png": "ca946b8b2cf9be60953e554fd6f6861c8f59044546a4728499445751452e242d"
+      },
+      "archive_sha256": "eee2fd622949bfe29fe5030eb18b52a170399e147b8bcc1358441fff2d83c779"
+    },
+    "2d_1.75_old.repz11": {
+      "files": 69,
+      "running_orders": 28,
+      "geometry": [
+        {
+          "wavelength_nm": 405,
+          "direction": 1,
+          "frequency_ratio": 0.9006351539705351,
+          "vector_error_cycles_per_pixel": 0.00040264703375172365,
+          "direction_error_deg": 0.12379617475973359,
+          "phase_order_error_deg": 0.0010655093938112259
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 2,
+          "frequency_ratio": 0.9021911633340928,
+          "vector_error_cycles_per_pixel": 0.0007873298582322768,
+          "direction_error_deg": 0.213233452049442,
+          "phase_order_error_deg": 0.0011747924145311117
+        },
+        {
+          "wavelength_nm": 405,
+          "direction": 3,
+          "frequency_ratio": 0.8968245970165852,
+          "vector_error_cycles_per_pixel": 0.0007437278423695293,
+          "direction_error_deg": 0.1304210154443311,
+          "phase_order_error_deg": 0.0019056226592510939
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 1,
+          "frequency_ratio": 0.8982994036349851,
+          "vector_error_cycles_per_pixel": 0.00035210461674453907,
+          "direction_error_deg": 0.08418482712047795,
+          "phase_order_error_deg": 0.0009698867797851562
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 2,
+          "frequency_ratio": 0.9007884002337951,
+          "vector_error_cycles_per_pixel": 0.0002929687499999972,
+          "direction_error_deg": 0.10285253345352682,
+          "phase_order_error_deg": 0.00889973621815443
+        },
+        {
+          "wavelength_nm": 488,
+          "direction": 3,
+          "frequency_ratio": 0.8975071330504722,
+          "vector_error_cycles_per_pixel": 0.0005940197783494451,
+          "direction_error_deg": 0.16777632723047464,
+          "phase_order_error_deg": 0.005887622945010662
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 1,
+          "frequency_ratio": 0.9034319836669643,
+          "vector_error_cycles_per_pixel": 0.00048828125,
+          "direction_error_deg": 0.015010683264903088,
+          "phase_order_error_deg": 0.015067396685481071
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 2,
+          "frequency_ratio": 0.8988186985837259,
+          "vector_error_cycles_per_pixel": 0.000594019778349436,
+          "direction_error_deg": 0.25489946238818634,
+          "phase_order_error_deg": 0.005177283193916082
+        },
+        {
+          "wavelength_nm": 561,
+          "direction": 3,
+          "frequency_ratio": 0.9009527600605748,
+          "vector_error_cycles_per_pixel": 0.00013810679320048973,
+          "direction_error_deg": 0.011997859622921356,
+          "phase_order_error_deg": 0.0031965284142643213
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 1,
+          "frequency_ratio": 0.8967852873465187,
+          "vector_error_cycles_per_pixel": 0.00040264703375173,
+          "direction_error_deg": 0.03603507671914583,
+          "phase_order_error_deg": 0.0041459244675934315
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 2,
+          "frequency_ratio": 0.9038911002909921,
+          "vector_error_cycles_per_pixel": 0.0005694288959809849,
+          "direction_error_deg": 0.160536927925115,
+          "phase_order_error_deg": 0.0022607925347983837
+        },
+        {
+          "wavelength_nm": 647,
+          "direction": 3,
+          "frequency_ratio": 0.892762439180855,
+          "vector_error_cycles_per_pixel": 0.0010054326309557604,
+          "direction_error_deg": 0.23568513732639074,
+          "phase_order_error_deg": 0.0026569433975964785
+        }
+      ],
+      "png_sha256": {
+        "R1.75L405Ang94DT50F200M0_001.png": "21195d19945694a320704f55f043943ad94a64f3f6dfa3f37b05572b9710f1c8",
+        "R1.75L405Ang94DT50F200M0_002.png": "68c5ba59c47f7c979a3cb5a83372a5200c380c6c82510ce9180bf357329de06f",
+        "R1.75L405Ang94DT50F200M0_003.png": "7807a89070b79906ba5824e1dd388913070517653d76bc8bedd833c9be76f1d7",
+        "R1.75L405Ang94DT50F200M0_004.png": "386cf7b35f63852b2484a6d436400582579ed38f7ab9917561fe276566cebe69",
+        "R1.75L405Ang94DT50F200M0_005.png": "3e296e03e801d859138fefc9b9c3eb86fb1088cfb3a9f990703a98315877598d",
+        "R1.75L405Ang94DT50F200M0_006.png": "f905db58881baccf024edb3b6c4ff75fa2c8bdf99a3554e1db05a87a6bcc5e99",
+        "R1.75L405Ang94DT50F200M0_007.png": "55e589e0217edacd50d17bcb6188f5d79657cab1c9310bb6a77c0e66980ba686",
+        "R1.75L405Ang94DT50F200M0_008.png": "e6a8b34656031184b136e611bdabd42e24f725147db76b963b1f31ba9fe3ce25",
+        "R1.75L405Ang94DT50F200M0_009.png": "e2b759f508e4b3f80a94dbc4254c83416e650e1abdaf4c2058ea5065ff063a6a",
+        "R1.75L488Ang94DT50F200M0_001.png": "8b1d18b734cd2c7f30b00d4aee1f8fddb0887fdae5492c80e2ed75d1eac51165",
+        "R1.75L488Ang94DT50F200M0_002.png": "f6b7d06e39691e20ffc6ebdef262b30208e734978d919a4ce3ad31c3b20d5989",
+        "R1.75L488Ang94DT50F200M0_003.png": "33ac9cc831f72a2c15cf0684550acdc9fbdb05b621cda04414470e8718b2588d",
+        "R1.75L488Ang94DT50F200M0_004.png": "8e2005dab3c5efac1f98c0fd3876402ad8c7a129d9b007cd31083f771b61e525",
+        "R1.75L488Ang94DT50F200M0_005.png": "52ac18a1d4c31aa9565e80824fc1c74ebeedb0cea2259692ff56fbc2bb96a422",
+        "R1.75L488Ang94DT50F200M0_006.png": "abcab00d18729c1a52e071264761575340e8e21b69be190f900dc92e606d295e",
+        "R1.75L488Ang94DT50F200M0_007.png": "517508ba2631d8775f99c4316c7d9e75acac0726010574f2e307fc49c6da9555",
+        "R1.75L488Ang94DT50F200M0_008.png": "9ccedc1b936551fa3a304ac90ce8e2f70347c57daa71bfe16bcc443a42907c72",
+        "R1.75L488Ang94DT50F200M0_009.png": "a77350d753721a34658d012cc9e2d6636ebe703dd256b72fe9a5545dd3e8e654",
+        "R1.75L561Ang94DT50F200M0_001.png": "35c34261cee9f98013f512e0906dd86fb71ef604c1209a831e5cb1db59dac9b0",
+        "R1.75L561Ang94DT50F200M0_002.png": "072521e145cc52e3f49b49b267d9b8577c5dc2f25f0d0f006c8b5faae7495b2a",
+        "R1.75L561Ang94DT50F200M0_003.png": "d11e11388d30f8e7912c93981642af11f10844cf814414a32dae52bbc60c4770",
+        "R1.75L561Ang94DT50F200M0_004.png": "cd3b3b4ba49a35cfd7f09d2fc2230ad0d50d2803a0bda25ac6d3cf6a31fcd821",
+        "R1.75L561Ang94DT50F200M0_005.png": "a8db73174830ceacdf8be70ea289139a06d226b4b10f2c569b83f33be37a0bf9",
+        "R1.75L561Ang94DT50F200M0_006.png": "2af2b648b3455b3c313a28fbfdf53a1654aac39b713ae52f7890fac0c3adf040",
+        "R1.75L561Ang94DT50F200M0_007.png": "06037f8ed578d79c19863a5197c9c11f4e96cf6b132e994cd21a0346efcf6782",
+        "R1.75L561Ang94DT50F200M0_008.png": "a5a32a8925d111d71cc4cbd91b886868279c0a45963044430c4f61a3bb0bc15b",
+        "R1.75L561Ang94DT50F200M0_009.png": "c3eacf7179cc925b3a434722248fb28a97b5301191190292e4ce98aaf01f3887",
+        "R1.75L647Ang94DT50F200M0_001.png": "7c0cb35ebc8ce0ae0c997c445e9e6362d42da9a3e9b6d7138da574cd9d0092ee",
+        "R1.75L647Ang94DT50F200M0_002.png": "47965e3685d25f7dfdb3d77dc33625b5721a56d9fc4436864616302555b3d74a",
+        "R1.75L647Ang94DT50F200M0_003.png": "98d1c48599f1868a5842fa32a30afad652262b6c7cbd7d826e8f7658c96a7634",
+        "R1.75L647Ang94DT50F200M0_004.png": "4a8a1dd4f2a127a8d5d1a4c369a75fd8c1d3bfcb9d6805ee439e5894d28c32b8",
+        "R1.75L647Ang94DT50F200M0_005.png": "608ed235d5750db79f185605e4fcc88217bbb2cc093bd87b4ac39f99b6dbe31a",
+        "R1.75L647Ang94DT50F200M0_006.png": "35d35c3bc1ca76846732c0d9a52f1e7cf63938589cf35434e8fffa7c2cd4a7a1",
+        "R1.75L647Ang94DT50F200M0_007.png": "ada1d648e988859d6a01d37772a10a51f0de310b779597a2871290c6c7a1bd35",
+        "R1.75L647Ang94DT50F200M0_008.png": "a96b8063c4a498a85481f4b0d417b84a828f5e1475ec81f49b1f0d96dc795a25",
+        "R1.75L647Ang94DT50F200M0_009.png": "ca946b8b2cf9be60953e554fd6f6861c8f59044546a4728499445751452e242d"
+      },
+      "archive_sha256": "dbacee9a587ab31c3bf8240ac144dab40a5e5133cf86baa95f29ef743ee1e3d3"
+    }
+  }
+}

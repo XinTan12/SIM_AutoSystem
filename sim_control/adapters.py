@@ -67,6 +67,11 @@ from .models import (
     Z_SCAN_EXPOSURE_PRESETS_MS,
 )
 from .models import DEFAULT_MASK_RADIUS_MM, normalize_mask_radius_mm
+from .ni_static_port import (
+    AOTF_GATE_BITS, NIDriverBusy, NIStaticPort, _write_ao, _write_sample,
+    check_aotf_voltage, ni_driver_access,
+)
+from .runtime_diagnostics import command_stage
 from .sim_camera_presets import DEFAULT_SIM_CAMERA_SIZE, SIM_CAMERA_ROI_STEP_PX, build_sim_camera_size_presets
 from .waveform import WaveformPlan
 # HardwareError 现集中定义在 ``errors.py``；此处导入并 re-export，保持
@@ -1010,7 +1015,9 @@ class _R11CommLib:
         return devices
 
     def open_winusb(self, device_path: str, timeout_ms: int = 1000) -> None:
-        """打开指定 device_path 的 R11 WinUSB 设备；阻塞最长 ``timeout_ms``。"""
+        """设置 R11 WinUSB 通信超时。单个 RPC 可能包含多次传输。"""
+        if not 1 <= int(timeout_ms) <= 65535:
+            raise HardwareError("R11 WinUSB timeout must be between 1 and 65535 ms.")
         self._check(self.dll.FDD_DevOpenWinUSB(device_path.encode("utf-8"), timeout_ms), "FDD_DevOpenWinUSB")
 
     def close(self) -> None:
@@ -1238,14 +1245,19 @@ class NIDaqAdapter:
     def __init__(self):
         # ``_available`` 决定后续每个方法的可用性；启动开发机不装 NI 时仍可加载模块。
         self._available = nidaqmx is not None
+        self._immediate_port = NIStaticPort()
+        self.aotf_physical_hardware = True
 
     def list_devices(self, default_device: str = "Dev1") -> list[str]:
         # NI 不可用 → 直接返回空列表，让 GUI 显示"未检测到设备"。
         if not self._available:
             return []
         try:
-            system = nidaqmx.system.System.local()
-            return [device.name for device in system.devices]
+            with ni_driver_access():
+                system = nidaqmx.system.System.local()
+                return [device.name for device in system.devices]
+        except NIDriverBusy:
+            raise
         except Exception:
             # NI 驱动损坏/服务未启动与"无设备"在 GUI 上同相（下拉为空）；记 debug
             # 留排障线索，但保持返回 [] 不改变 GUI 行为。
@@ -1263,6 +1275,8 @@ class NIDaqAdapter:
             if selected_device not in devices:
                 return []
             return [f"{selected_device}/port0/line{i}" for i in range(16)]
+        except NIDriverBusy:
+            raise
         except Exception:
             # 同 list_devices：驱动故障与无设备同相，记 debug 不改变 GUI 行为。
             logger.debug("Failed to list NI-DAQmx port0 lines.", exc_info=True)
@@ -1282,7 +1296,7 @@ class NIDaqAdapter:
             raise HardwareError("nidaqmx is not available; cannot drive NI hardware.")
         try:
             # 1) ``with nidaqmx.Task()`` 保证任务在退出代码块时被正确清理（停止 + 关闭）。
-            with nidaqmx.Task() as task:
+            with ni_driver_access(), nidaqmx.Task() as task:
                 # 2) 把 port0 作为一个通道整体加入，``CHAN_FOR_ALL_LINES`` 让 16 line 同步播放。
                 task.do_channels.add_do_chan(
                     f"{device_name}/port0",
@@ -1323,6 +1337,106 @@ class NIDaqAdapter:
                 raise
             raise HardwareError(f"Failed to play NI waveform: {exc}") from exc
 
+    def write_immediate_port(
+        self,
+        device_name: str,
+        *,
+        line_index: int | None = None,
+        before_high: Callable[[], bool] | None = None,
+        cancel_event: Event | None = None,
+    ) -> bool:
+        """在找样品的专用任务上确认低电平，或向已准备好的同一端口写高。"""
+        if not self._available:
+            raise HardwareError("nidaqmx is not available; cannot set NI outputs.")
+        try:
+            if line_index is None:
+                return self._immediate_port.open(
+                    device_name, cancel_event=cancel_event,
+                ) and self._immediate_port.write(0, cancel_event=cancel_event)
+            if not 0 <= line_index <= 31 or before_high is None:
+                raise HardwareError("Invalid or unguarded NI immediate output.")
+            if self._immediate_port.device_name != device_name:
+                raise HardwareError("The prepared NI port does not match the requested device.")
+            return self._immediate_port.write(
+                1 << line_index, cancel_event=cancel_event, before_write=before_high,
+            )
+        except HardwareError as exc:
+            raise HardwareError(f"Failed to write immediate NI output on {device_name}: {exc}") from exc
+
+    def close_immediate_port(self) -> None:
+        """Release the dedicated task after the controller has made illumination safe."""
+        self._immediate_port.close()
+
+    def write_aotf_static(
+        self, device_name: str, *, off_mask: int, mask: int, off_voltage: float, voltage: float,
+        cancel_event: Event | None = None,
+    ) -> bool:
+        """Keep Live AO0 and port0 in the same bounded NI child process."""
+        if not self._available:
+            raise HardwareError("nidaqmx is not available; cannot set AOTF outputs.")
+        return self._immediate_port.write_aotf(
+            device_name, off_mask=off_mask, mask=mask, off_voltage=off_voltage, voltage=voltage,
+            cancel_event=cancel_event,
+        )
+
+    def aotf_static_alive(self, device_name: str) -> bool:
+        """Nonblocking process health check; never invokes NI-DAQmx."""
+        return self._immediate_port.device_name == device_name
+
+    def close_aotf_static(self) -> None:
+        self._immediate_port.close()
+
+    @staticmethod
+    def _write_aotf_port_mask(device_name: str, mask: int) -> None:
+        with nidaqmx.Task() as task:
+            task.do_channels.add_do_chan(f"{device_name}/port0", line_grouping=LineGrouping.CHAN_FOR_ALL_LINES)
+            _write_sample(task, mask)
+
+    def write_aotf_gate_only(self, device_name: str, mask: int) -> None:
+        """Apply the caller's safe masked non-laser diagnostic (AO already off)."""
+        if not self._available:
+            raise HardwareError("nidaqmx is not available; cannot set diagnostic output.")
+        try:
+            with ni_driver_access():
+                self._write_aotf_port_mask(device_name, mask)
+        except Exception as exc:
+            raise HardwareError(f"Failed to set non-laser diagnostic output: {exc}") from exc
+
+    def play_aotf_waveform(
+        self, device_name: str, plan: WaveformPlan, *, off_mask: int, off_voltage: float,
+        voltage: float, stop_event: Event | None = None,
+    ) -> None:
+        """Pre-set and hold AO0 through existing hardware-clocked exposure pulses."""
+        if not self._available:
+            raise HardwareError("nidaqmx is not available; cannot play AOTF waveforms.")
+        if type(off_mask) is not int or off_mask & ~AOTF_GATE_BITS:
+            raise HardwareError("Invalid AOTF all-off mask.")
+        check_aotf_voltage(off_voltage)
+        check_aotf_voltage(voltage)
+        if stop_event is not None and stop_event.is_set():
+            return
+        try:
+            with ni_driver_access():
+                # The native driver reservation spans the whole handoff. The
+                # timed DO task cannot coexist with the preliminary static DO task.
+                self._write_aotf_port_mask(device_name, off_mask)
+                with nidaqmx.Task() as ao_task:
+                    ao_task.ao_channels.add_ao_voltage_chan(f"{device_name}/ao0", min_val=0.0, max_val=5.0)
+                    try:
+                        _write_ao(ao_task, voltage)
+                        if stop_event is None or not stop_event.is_set():
+                            self.play_waveform(device_name, plan, stop_event=stop_event)
+                    finally:
+                        # Try both output clears even if the first one fails.
+                        try:
+                            self._write_aotf_port_mask(device_name, off_mask)
+                        finally:
+                            _write_ao(ao_task, off_voltage)
+        except Exception as exc:
+            if isinstance(exc, HardwareError):
+                raise
+            raise HardwareError(f"Failed to play or clear AOTF waveform: {exc}") from exc
+
     def set_all_low(self, device_name: str) -> None:
         """把 port0 一次性写 0，确保所有 SIM TTL 归位低电平。
 
@@ -1333,7 +1447,7 @@ class NIDaqAdapter:
         if not self._available:
             raise HardwareError("nidaqmx is not available; cannot reset NI outputs.")
         try:
-            with nidaqmx.Task() as task:
+            with ni_driver_access(), nidaqmx.Task() as task:
                 task.do_channels.add_do_chan(
                     f"{device_name}/port0",
                     line_grouping=LineGrouping.CHAN_FOR_ALL_LINES,
@@ -1359,7 +1473,7 @@ class NIDaqAdapter:
             raise HardwareError(f"Invalid NI line index: {line_index}")
         line_mask = int(1 << int(line_index)) if high else 0
         try:
-            with nidaqmx.Task() as task:
+            with ni_driver_access(), nidaqmx.Task() as task:
                 task.do_channels.add_do_chan(
                     f"{device_name}/port0",
                     line_grouping=LineGrouping.CHAN_FOR_ALL_LINES,
@@ -1391,14 +1505,14 @@ class NIDaqAdapter:
             raise HardwareError(f"Pulse duration must be positive: {duration_s}")
 
         try:
-            # 1) 先把整 port 写 0，确保起点干净。
-            self.set_line(device_name, line_index, high=False)
-            try:
-                # 2) 拉高 → sleep → finally 拉低：完整 0/1/0 脉冲。
-                self.set_line(device_name, line_index, high=True)
-                _interruptible_sleep(duration_s, stop_event)
-            finally:
+            with ni_driver_access():
+                # 保留端口到最后一次写低，避免脉冲持续时静态任务接管。
                 self.set_line(device_name, line_index, high=False)
+                try:
+                    self.set_line(device_name, line_index, high=True)
+                    _interruptible_sleep(duration_s, stop_event)
+                finally:
+                    self.set_line(device_name, line_index, high=False)
         except HardwareError:
             raise
         except Exception as exc:
@@ -2584,10 +2698,13 @@ class KopinSlmAdapter:
             raise HardwareError("Connect to an SLM before selecting a running order.")
         ro_index = int(ro_index)
         # 1) 把目标 RO 写到 SDK；后续 ``activate_running_order`` 才会让 SLM 真正运行。
-        self._sdk.set_selected_running_order(ro_index)
-        ro_name = self._sdk.get_running_order_name(ro_index)
+        with command_stage("R11 选择图案"):
+            self._sdk.set_selected_running_order(ro_index)
+        with command_stage("R11 回读图案名"):
+            ro_name = self._sdk.get_running_order_name(ro_index)
         time.sleep(R11_RO_SELECTION_SETTLE_S)
-        activation_type = self._sdk.get_running_order_activation_type()
+        with command_stage("R11 回读激活方式"):
+            activation_type = self._sdk.get_running_order_activation_type()
         # 2) 用统一的 PatternPreparationResult 表达"RO 模式"：handles=[-1]，metadata 标 mode。
         self._prepared = PatternPreparationResult(
             pattern_files=[ro_name] * 9,
@@ -2607,6 +2724,12 @@ class KopinSlmAdapter:
             "activation_type": activation_type,
             "pattern_result": self._prepared,
         }
+
+    def verify_selected_running_order(self, expected_index: int) -> None:
+        """按索引查名称无法确认设备已切换，出光前另读当前选中项。"""
+        actual = self._sdk.get_selected_running_order()
+        if actual != expected_index:
+            raise HardwareError(f"SLM selected RO {actual}, expected {expected_index}. Refresh SLM.")
 
     def get_running_order_activation_state(self) -> dict[str, Any]:
         """读取当前 repertoire/RO 激活状态，返回 ``{"code", "name"}``。

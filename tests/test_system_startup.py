@@ -6,7 +6,7 @@
         - 不存在：问一次是否新建（提示里先说“原来有设置的话选否、运行迁移命令”），检查本身不写文件、
           不建文件夹；执行时微流控用模板、FLM 用代码默认值新建，原子写、不留临时文件，目标在检查之后
           出现就不覆盖；模板不合格时不写任何文件；
-        - 存在但没通过严格读取（v24、v26、BOM、坏 JSON、缺 ``system``、身份不符、``"daq": {}``、
+        - 存在但没通过严格读取（v24、v27、BOM、坏 JSON、缺 ``system``、身份不符、``"daq": {}``、
           系统参数不合格）：拒绝，文字含严格读取的原因和怎么办，不写文件；
         - 通过：不问；红光与本系统不符时问一次；
         - 另一套系统的配置缺失、损坏或红光不同，都不影响本系统。
@@ -267,7 +267,7 @@ class ExistingConfigTests(StartupTestCase):
 
     def test_newer_version_asks_to_update_the_code(self):
         raw = payload("flm", 647)
-        raw["config_version"] = 26
+        raw["config_version"] = 27
         self.write(FLM_CONFIG, raw)
 
         self.assert_refused_without_writes(FLM, "配置版本比程序新", "更新代码")

@@ -17,6 +17,7 @@ from sim_control.controller import SimAcquisitionController
 from sim_control.gui import create_camera_adapter_for_backend, create_daq_adapter_for_backend
 from sim_control.models import supported_lasers_for
 from sim_control.preview import SimPreviewController
+from sim_control.runtime_diagnostics import command_trace_scope
 from sim_control.summary import build_sim_settings_summary
 from sim_control.main_window.helpers import (
     apply_real_hardware_preference,
@@ -27,6 +28,8 @@ from sim_control.main_window.helpers import (
 
 # 硬件命令线程“标为运行却一直没开始执行”的等待时间（毫秒）；到时仍没开始就作废。测试里可以改小。
 _SIM_HARDWARE_COMMAND_START_TIMEOUT_MS = 2000
+# GUI 通知遗漏时，从派发记录补取结果。不能以等待时长推断硬件已经返回。
+_SIM_HARDWARE_COMMAND_RESULT_POLL_MS = 100
 # 合成的出错信息前缀：线程没能启动，命令没有执行（硬件没有被碰过）。
 SIM_HARDWARE_COMMAND_NOT_STARTED_MESSAGE = "SIM 硬件命令线程没有启动，命令未执行"
 
@@ -39,31 +42,51 @@ def _create_sim_hardware_command_thread(parent):
 class _SimHardwareDispatch:
     """一次硬件命令派发的记录：worker 有没有开始执行，以及结果有没有被认领。
 
-    状态三种：待定（线程已建，worker 还没开始）、运行（worker 已开始，操作将要或正在执行）、
-    作废（线程没能启动，命令不会执行）。状态由一把锁保护：worker 线程开始时把待定改成运行，
+    状态四种：待定（线程已建，worker 还没开始）、运行（worker 已开始，操作将要或正在执行）、
+    已返回（成功或异常）、作废（没能启动）。状态由一把锁保护：worker 线程开始时把待定改成运行，
     界面线程发现线程没起来时把待定改成作废，两者只有一个成立——作废之后 worker 不会再碰硬件，
-    已经开始执行的也不会被作废。``claimed`` 只在界面线程里读写：真实回调到达或作废的那一刻
-    先到的认领，另一条路径的结果丢弃，保证每次派发只处理一次完成。
+    已经开始执行的也不会被作废。worker 在发送信号前把操作的真实结果写入记录；
+    ``claimed`` 只在界面线程里读写，防止信号、定时补取或模态框嵌套事件循环重复处理结果。
     """
 
     PENDING = "pending"
     RUNNING = "running"
+    RETURNED = "returned"
     VOID = "void"
 
     def __init__(self, thread, on_error=None, title=""):
         self.thread = thread
         self.on_error = on_error
         self.title = title
+        self.trace = None
         self.claimed = False
+        self.gui_done = False
+        self.succeeded = False
+        self.after_dark = None
+        self._result = None
         self._lock = threading.Lock()
         self._state = self.PENDING
 
     def begin(self) -> bool:
         """worker 线程开始执行时调用：待定 → 运行；已作废则返回 ``False``，不得执行操作。"""
         with self._lock:
-            if self._state == self.PENDING:
-                self._state = self.RUNNING
-            return self._state == self.RUNNING
+            if self._state != self.PENDING:
+                return False
+            self._state = self.RUNNING
+            return True
+
+    def publish_result(self, success, payload):
+        with self._lock:
+            self._state = self.RETURNED
+            self._result = (success, payload)
+
+    def claim_result(self):
+        with self._lock:
+            if self.claimed or self._result is None:
+                return None
+            self.claimed = True
+            result, self._result = self._result, None
+            return result
 
     def void_if_pending(self) -> bool:
         """界面线程发现线程没起来时调用：待定 → 作废；已经开始执行则返回 ``False``。"""
@@ -214,7 +237,7 @@ class RuntimeMixin:
             self.update_sim_slm_controls()
 
     def _start_sim_hardware_command(self, operation, on_success, on_error, title):
-        """串行提交一次真实 SIM 硬件命令，GUI 只处理完成信号。
+        """串行提交一次真实 SIM 硬件命令，GUI 处理完结果后释放槽位，线程单独回收。
 
         只在命令槽位被占时返回 ``False``，之后不会有任何回调；其余情况都返回 ``True``，并保证之后
         恰好一次完成回调（``on_success(result)`` 或 ``on_error(message)``）和恰好一次线程结束处理。
@@ -224,7 +247,18 @@ class RuntimeMixin:
         """
         if getattr(self, "_sim_hardware_command_thread", None) is not None:
             return False
-        thread = _create_sim_hardware_command_thread(self)
+        # Reserve a unique slot even when QThread allocation itself fails.
+        # The normal failure path then disarms any active Live illumination
+        # and delivers exactly one error before another command can run.
+        try:
+            thread = _create_sim_hardware_command_thread(self)
+        except Exception as exc:
+            token = object()
+            record = _SimHardwareDispatch(token, on_error=on_error, title=title)
+            self._sim_hardware_command_thread = token
+            self._sim_hardware_command_dispatch = record
+            SimMainWindow._fail_sim_hardware_command_launch(self, record, f"创建线程时出错：{exc}")
+            return True
         record = _SimHardwareDispatch(thread, on_error=on_error, title=title)
 
         def _guarded_operation():
@@ -233,45 +267,67 @@ class RuntimeMixin:
                 raise RuntimeError(
                     f"{SIM_HARDWARE_COMMAND_NOT_STARTED_MESSAGE}：线程迟到启动，命令已作废"
                 )
-            return operation()
+            try:
+                with command_trace_scope(record.trace):
+                    result = operation()
+            except Exception as exc:
+                record.publish_result(False, str(exc))
+                raise
+            record.publish_result(True, result)
+            return result
 
-        worker = _ConnectWorker(_guarded_operation)
-        worker.moveToThread(thread)
         self._sim_hardware_command_thread = thread
-        self._sim_hardware_command_worker = worker
         self._sim_hardware_command_dispatch = record
         try:
+            worker = _ConnectWorker(_guarded_operation)
+            self._sim_hardware_command_worker = worker
+            worker.moveToThread(thread)
+            SimMainWindow._begin_command_trace(self, record)
             self.update_sim_slm_controls()
 
-            def _success(result):
-                if record.claimed:
+            def _consume_result(_payload=None):
+                # 所有信号都只负责唤醒 GUI。只认当前派发的真实返回值，线程状态不代表操作结果。
+                if getattr(self, "_sim_hardware_command_dispatch", None) is not record:
                     return
-                record.claimed = True
+                outcome = record.claim_result()
+                if outcome is None:
+                    return
+                success, payload = outcome
+                if record.trace is not None:
+                    record.trace.update("gui_received", success=success, message=None if success else payload)
+                # 即使 worker 的 finished 通知遗漏，也让线程事件循环退出。这里不等它退完。
+                thread.quit()
                 try:
-                    on_success(result)
+                    if success:
+                        on_success(payload)
+                        record.succeeded = True
+                    else:
+                        on_error(payload)
                 except Exception as exc:
                     print(f"SIM {title} completion handling failed: {exc}")
+                finally:
+                    record.gui_done = True
+                    self._on_sim_hardware_command_thread_finished(thread)
 
-            def _error(message):
-                if record.claimed:
+            def _check_result():
+                if record.claimed or (isinstance(self, QObject) and sip.isdeleted(self)):
                     return
-                record.claimed = True
-                on_error(str(message))
-
-            def _on_finished():
-                # 作废的线程可能恰在合成结束处理之前跑完、线程对象已被同步删除：迟到的真实 finished 不能再 quit。
-                if not sip.isdeleted(thread):
-                    thread.quit()
-                QTimer.singleShot(
-                    0,
-                    lambda thread=thread: SimMainWindow._poll_sim_hardware_command_thread_finished(self, thread),
-                )
+                # An AOTF command thread that actually exited without publishing
+                # an ACK must not strand the owner or silently transfer to Record.
+                # Check native exit *before* reading state to avoid replacing an
+                # ACK that raced this poll. A slow/blocked worker is still live.
+                if (title.startswith("immediate-live ") and SimMainWindow._aotf_config(self) is not None
+                        and SimMainWindow._sim_hardware_command_thread_exited(thread) and record.is_running):
+                    record.publish_result(False, "AOTF 命令线程未返回结果，须确认关光。")
+                _consume_result()
+                if not record.claimed and getattr(self, "_sim_hardware_command_dispatch", None) is record:
+                    QTimer.singleShot(_SIM_HARDWARE_COMMAND_RESULT_POLL_MS, _check_result)
 
             bridge_parent = self if isinstance(self, QObject) else None
             bridge = _GuiCallbackBridge(
-                on_success=_success,
-                on_error=_error,
-                on_finished=_on_finished,
+                on_success=_consume_result,
+                on_error=_consume_result,
+                on_finished=_consume_result,
                 parent=bridge_parent,
             )
             self._sim_hardware_command_bridge = bridge
@@ -281,13 +337,14 @@ class RuntimeMixin:
             worker.signal_finished.connect(thread.quit, Qt.DirectConnection)
             thread.finished.connect(worker.deleteLater)
             thread.started.connect(worker.run)
+            QTimer.singleShot(_SIM_HARDWARE_COMMAND_RESULT_POLL_MS, _check_result)
             thread.start()
         except Exception as exc:
             SimMainWindow._fail_sim_hardware_command_launch(self, record, f"启动线程时出错：{exc}")
             return True
         if not thread.isRunning():
             # Qt 5 的 Windows 实现建线程失败时只记告警、把线程标成已结束就返回，之后不会有 finished。
-            # worker 已经开始执行的（线程极短就跑完）状态是“运行”，不会被误判。
+            # 已经开始执行或已返回的命令都不会被作废。
             SimMainWindow._fail_sim_hardware_command_launch(self, record, "start() 返回后线程不在运行")
         elif record.is_pending:
             # ResumeThread() 失败时 isRunning() 仍为真，线程一直挂起；2 秒兜底，误判（线程只是调度得慢）
@@ -315,6 +372,14 @@ class RuntimeMixin:
         if not record.void_if_pending():
             return False
         record.claimed = True
+        # Nothing in a void command can turn off an old Live output. Request
+        # independent recovery before waiting for a GUI error callback.
+        controller = getattr(self, "sim_acquisition_controller", None)
+        if (record.title.startswith("immediate-live ") and SimMainWindow._aotf_config(self) is not None
+                and getattr(controller, "live_laser_enabled", False) is True):
+            SimMainWindow._invalidate_aotf_power_update(self)
+            self._sim_preview_pattern_stop_failed = True
+            controller.fail_aotf_live_command()
         message = f"{SIM_HARDWARE_COMMAND_NOT_STARTED_MESSAGE}：{reason}"
         thread = record.thread
 
@@ -329,31 +394,22 @@ class RuntimeMixin:
         def _deliver_error():
             if _window_gone():
                 return
+            if record.trace is not None:
+                record.trace.update("gui_received", success=False, message=message)
             try:
                 if record.on_error is not None:
                     record.on_error(message)
             except Exception as exc:
                 print(f"SIM {record.title} launch failure handling failed: {exc}")
             finally:
+                record.gui_done = True
                 QTimer.singleShot(0, _deliver_finished)
 
         QTimer.singleShot(0, _deliver_error)
         return True
 
-    def _poll_sim_hardware_command_thread_finished(self, thread):
-        if getattr(self, "_sim_hardware_command_thread", None) is not thread:
-            SimMainWindow._poll_retained_sim_hardware_command_thread(self, thread)
-            return
-        if thread.isRunning():
-            QTimer.singleShot(
-                0,
-                lambda thread=thread: SimMainWindow._poll_sim_hardware_command_thread_finished(self, thread),
-            )
-            return
-        self._on_sim_hardware_command_thread_finished(thread)
-
     def _poll_retained_sim_hardware_command_thread(self, thread):
-        """保留列表里的线程日后真的跑完了：移出列表并销毁（它们没碰过硬件）。"""
+        """只回收线程对象，不推进命令和界面状态。保留的线程已完成操作或已作废。"""
         retained = getattr(self, "_sim_hardware_command_retained", None)
         if not retained:
             return
@@ -365,7 +421,7 @@ class RuntimeMixin:
             return
         if not SimMainWindow._sim_hardware_command_thread_exited(thread):
             QTimer.singleShot(
-                10,
+                100,
                 lambda thread=thread: SimMainWindow._poll_retained_sim_hardware_command_thread(self, thread),
             )
             return
@@ -391,6 +447,7 @@ class RuntimeMixin:
     def _release_sim_hardware_command_thread(self, thread, worker, bridge, record):
         """命令槽位清空后处理线程对象：正常销毁，或者（线程其实还挂着）移进保留列表。
 
+        操作结果可能先于线程退出到达。和作废后才启动的线程一样，未完全退出就移进保留列表。
         前两种没能启动的线程没有运行（``isRunning()`` 为假且 ``wait(0)`` 返回真），同步删除线程对象，并把已移到它名下的 worker 拉回当前线程后删除
         （worker 的 ``deleteLater`` 在没有事件循环的线程里不会执行）。第三种线程标为运行，析构它会让 Qt 中止进程
         （“QThread: Destroyed while thread is still running”）：去掉父对象、交给 C++，窗口销毁和进程
@@ -399,8 +456,10 @@ class RuntimeMixin:
         （``wait(0)`` 拿不到“已退出”）同样走保留列表，由轮询用 ``wait(0)`` 确认退出后再 ``deleteLater``；
         已经移到真跑起来的线程里的 worker 不能从界面线程拉回，交给 C++，随线程收尾自行删除。
         """
+        if record is not None and record.is_void and not isinstance(thread, QObject):
+            return  # allocation failed: the slot token is not a QThread
         if (
-            record is not None and record.is_void and not sip.isdeleted(thread)
+            record is not None and not sip.isdeleted(thread)
             and not SimMainWindow._sim_hardware_command_thread_exited(thread)
         ):
             retained = getattr(self, "_sim_hardware_command_retained", None)
@@ -409,15 +468,13 @@ class RuntimeMixin:
                 self._sim_hardware_command_retained = retained
             thread.setParent(None)
             sip.transferto(thread, None)
-            if isinstance(worker, QObject):
+            if isinstance(worker, QObject) and not sip.isdeleted(worker):
                 sip.transferto(worker, None)
             retained.append((thread, worker, bridge, record))
-            if not thread.isRunning():
-                # 收尾阶段：真实的 finished 可能已经投递过，不会再有信号触发轮询，自己排一次。
-                QTimer.singleShot(
-                    10,
-                    lambda thread=thread: SimMainWindow._poll_retained_sim_hardware_command_thread(self, thread),
-                )
+            QTimer.singleShot(
+                10,
+                lambda: SimMainWindow._poll_retained_sim_hardware_command_thread(self, thread),
+            )
             return
         if record is not None and record.is_void:
             # 线程从没运行（或作废后才跑完）。worker 已移到这个线程：线程没有事件循环，worker 的
@@ -433,14 +490,40 @@ class RuntimeMixin:
             thread.deleteLater()
         SimMainWindow._delete_sim_hardware_command_bridge(bridge)
 
+    def _defer_aotf_record(self, resume):
+        """Bind a single continuation to the exact Live-off command, never to a timer."""
+        command = getattr(self, "_sim_hardware_command_dispatch", None)
+        if (SimMainWindow._aotf_config(self) is None or command is None
+                or command.title != "immediate-live stop" or command.after_dark is not None):
+            return False
+        owner = self.sim_acquisition_controller
+        generation = getattr(self, "_sim_preview_request_generation", 0)
+        wavelength = self.sim_app_config.selected_laser_nm
+
+        def confirmed():
+            if (owner is self.sim_acquisition_controller
+                    and not getattr(self, "_sim_stage_position_closing", False)
+                    and not getattr(self, "_sim_aotf_camera_disconnect_pending", False)
+                    and not getattr(self, "_sim_alignment_disconnect_pending", False)
+                    and generation == getattr(self, "_sim_preview_request_generation", 0)
+                    and wavelength == self.sim_app_config.selected_laser_nm
+                    and not self._immediate_live_active_or_pending()
+                    and not SimMainWindow._slm_stop_failed(self)):
+                resume()
+
+        command.after_dark = confirmed
+        return True
+
     def _on_sim_hardware_command_thread_finished(self, thread):
         if getattr(self, "_sim_hardware_command_thread", None) is not thread:
             return
         worker = getattr(self, "_sim_hardware_command_worker", None)
         bridge = getattr(self, "_sim_hardware_command_bridge", None)
         record = getattr(self, "_sim_hardware_command_dispatch", None)
-        if record is not None and getattr(record, "thread", None) is not thread:
-            record = None
+        if record is not None:
+            if record.thread is not thread or not record.gui_done:
+                return
+            SimMainWindow._end_command_trace(self, record)
         self._sim_hardware_command_thread = None
         self._sim_hardware_command_worker = None
         self._sim_hardware_command_bridge = None
@@ -450,25 +533,31 @@ class RuntimeMixin:
         SimMainWindow._release_sim_hardware_command_thread(self, thread, worker, bridge, record)
         try:
             deferred_live_stop = getattr(self, "_sim_live_stop_pending", False)
-            if deferred_live_stop:
+            if deferred_live_stop and not SimMainWindow._slm_stop_failed(self):
                 self.stop_immediate_live_mode()
                 if self._sim_hardware_command_thread is not None:
                     return
             self.update_sim_camera_action_buttons()
             self.update_sim_slm_controls()
+            # 关光失败保留断开意图，但必须由操作者明确重试，不能自动循环发命令。
+            if (SimMainWindow._slm_stop_failed(self)
+                    and getattr(self, "_widefield_preparing", None) != "illumination"):
+                return
             if getattr(self, "_sim_stage_position_closing", False):
                 # 即使等待超时，迟到的激活完成也必须触发关光。
                 if SimMainWindow._sim_alignment_engaged(self) and not getattr(self, "_sim_alignment_fault", False):
                     SimMainWindow._request_sim_alignment(self, None)
                     return
-                if not SimMainWindow._sim_alignment_engaged(self) and getattr(self, "_close_retry_timeout_reported", False):
-                    self._close_retry_started_at = None
-                    self._close_retry_timeout_reported = False
-                SimMainWindow._schedule_close_retry(self, delay_ms=50)
+                SimMainWindow._resume_close_after_hardware(self)
             elif getattr(self, "_sim_alignment_disconnect_pending", False):
                 SimMainWindow.toggle_sim_slm_connection(self)
+            elif getattr(self, "_sim_pending_laser_nm", None) is not None:
+                SimMainWindow._finish_pending_laser_change(self)
             elif getattr(self, "_widefield_preparing", None) == "illumination":
                 SimMainWindow._continue_widefield_after_illumination(self)
+            elif getattr(record, "succeeded", False) and record.after_dark is not None:
+                resume, record.after_dark = record.after_dark, None
+                resume()
             elif not deferred_live_stop and preview_cancel is not None and preview_cancel.is_set():
                 self.stop_immediate_live_mode()
         finally:
@@ -481,14 +570,16 @@ class RuntimeMixin:
             return
         self.refresh_sim_camera_devices(show_dialog_on_error=True)
 
-    def _sim_runtime_busy(self):
+    def _sim_runtime_busy(self, *, stopping_illumination=False):
         """SIM 硬件 worker 是否正忙——忙时拒绝红光切换 / Load 配置，避免 UI/config/硬件状态分裂。
 
-        覆盖：正式 SIM9 采集、Z-Scan 后台移动、DAQ 测试 worker、SLM/相机连接 worker。
+        仅重试关光允许相机单帧任务已经结束但相机仍需重连。实际在途的任务始终互斥。
         """
         return bool(
             getattr(self, "sim_acquisition_in_progress", False)
-            or SimMainWindow._single_capture_camera_unavailable(self)
+            or SimMainWindow._single_capture_camera_busy(self)
+            or (not stopping_illumination and getattr(self, "_single_capture_camera_fault", False))
+            or (not stopping_illumination and getattr(self, "_sim_aotf_camera_disconnect_pending", False))
             or SimMainWindow._widefield_cleanup_pending(self)
             or getattr(self, "_zscan_move_in_progress", False)
             or getattr(self, "_daq_test_thread", None) is not None
@@ -534,6 +625,7 @@ class RuntimeMixin:
             if 0 <= prev_index < combo.count():
                 combo.setCurrentIndex(prev_index)
             combo.blockSignals(False)
+            SimMainWindow._sync_slm_laser(self)
         recon_combo = getattr(self.ui, "cmb_main_recon_wavelength", None)
         if recon_combo is not None:
             prev_index = recon_combo.currentIndex()
@@ -555,17 +647,17 @@ class RuntimeMixin:
     @pyqtSlot()
     def _on_sim_controller_shutdown_finished(self):
         self._sim_controller_close_pending = False
-        if getattr(self, "_sim_runtime_rebuild_pending", False):
+        if getattr(self, "_sim_stage_position_closing", False):
+            SimMainWindow._resume_close_after_hardware(self)
+        elif getattr(self, "_sim_runtime_rebuild_pending", False):
             QTimer.singleShot(0, self.ensure_sim_runtime)
-        elif getattr(self, "_sim_stage_position_closing", False):
-            self._schedule_legacy_close_retry()
 
     @pyqtSlot()
     def _on_sim_preview_shutdown_finished(self):
-        if getattr(self, "_sim_runtime_rebuild_pending", False):
+        if getattr(self, "_sim_stage_position_closing", False):
+            SimMainWindow._resume_close_after_hardware(self)
+        elif getattr(self, "_sim_runtime_rebuild_pending", False):
             QTimer.singleShot(0, self.ensure_sim_runtime)
-        elif getattr(self, "_sim_stage_position_closing", False):
-            self._schedule_legacy_close_retry()
 
     @staticmethod
     def _shutdown_complete(owner):
@@ -611,12 +703,14 @@ class RuntimeMixin:
         if new_red == old_red:
             return
         alignment_blocked = SimMainWindow._block_during_sim_alignment(self)
-        if alignment_blocked or self._sim_runtime_busy():
+        active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
+        # 重建红光档会移除旧波长，出光中不能再用旧值回显。先结束找样品再改机器档位。
+        if alignment_blocked or self._sim_runtime_busy() or (callable(active_or_pending) and active_or_pending()):
             if not alignment_blocked:
                 qw.QMessageBox.information(
                     self,
                     "Red laser",
-                    "SIM 采集 / Z-Scan / DAQ 测试 / 设备连接进行中，暂不能切换红光波长。请稍后再试。",
+                    "正在使用 SIM 设备。请先结束找样品或等待设备空闲，再切换机器红光档位。",
                 )
             red_combo.blockSignals(True)
             idx = red_combo.findData(old_red)
@@ -726,6 +820,7 @@ class RuntimeMixin:
             backend=backend,
             parent=self,
             red_laser_nm=int(getattr(self.sim_app_config, "red_laser_nm", 638)),
+            **({"app_config": self.sim_app_config} if SimMainWindow._aotf_config(self) is not None else {}),
         )
         self.sim_acquisition_controller.z_scan_config = self.sim_app_config.z_scan
         self.sim_acquisition_controller.reconstruction_config = self.sim_app_config.reconstruction

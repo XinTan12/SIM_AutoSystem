@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import time
 import types
@@ -249,7 +250,7 @@ def test_camera_connect_opens_live_view_and_close_turns_off_alignment(app, windo
     assert viewer.isVisible() and window.isVisible()
     assert window.sim_preview_started_confirmed
     assert viewer.ui.spb_sCMOS_exposureTime.isEnabled()
-    activate_first_pattern(app, window)
+    pattern_name = activate_first_pattern(app, window)
 
     viewer.close()
     wait_for(app, lambda: not window.sim_preview_controller.stopping)
@@ -257,6 +258,9 @@ def test_camera_connect_opens_live_view_and_close_turns_off_alignment(app, windo
     assert not controller.is_immediate_live_engaged
     assert not window.sim_preview_requested
     assert not viewer.isVisible()
+    combo = window.ui.cmb_SLM_immediateRO
+    assert combo.currentData() is None
+    assert combo.findText(pattern_name) > 0
 
     window.ui.btn_sCMOS_live.click()
     wait_for(app, lambda: window.sim_last_preview_sequence > 0)
@@ -270,6 +274,22 @@ def test_camera_connect_opens_live_view_and_close_turns_off_alignment(app, windo
     assert window.ui.btn_sCMOS_live.text() == "Settings"
 
 
+def test_simulated_none_retries_pending_disconnect(app, window):
+    window.ui.btn_sCMOS_connection.click()
+    activate_first_pattern(app, window)
+    controller = window.sim_acquisition_controller
+    with mock.patch.object(controller.daq_adapter, "set_all_low", side_effect=HardwareError("DAQ offline")):
+        window.ui.btn_SLM_connection.click()
+        assert controller.is_immediate_live_engaged and window._sim_alignment_disconnect_pending
+    combo = window.ui.cmb_SLM_immediateRO
+    combo.setCurrentIndex(0)
+    combo.activated.emit(0)
+    assert not controller.is_immediate_live_engaged
+    assert not window._sim_alignment_disconnect_pending
+    assert not window.sim_slm_connected
+    assert window.ui.cmb_SLM_laser.isEnabled()
+
+
 def test_opening_and_closing_offline_settings_preserves_slm_alignment(app, window):
     window.ui.btn_sCMOS_connection.click()
     window.show()
@@ -281,16 +301,11 @@ def test_opening_and_closing_offline_settings_preserves_slm_alignment(app, windo
         mock.patch.object(window, "start_sim_preview", wraps=window.start_sim_preview) as start_preview,
         mock.patch.object(window, "stop_sim_preview", wraps=window.stop_sim_preview) as stop_preview,
         mock.patch.object(controller.daq_adapter, "set_all_low", wraps=controller.daq_adapter.set_all_low) as turn_off,
-        mock.patch.object(QtWidgets.QMessageBox, "information") as information,
     ):
         assert window.ui.btn_sCMOS_live.isEnabled()
         window.ui.btn_sCMOS_live.click()
         viewer = window.sim_preview_window
         assert viewer.isVisible()
-        laser = viewer.ui.cmb_sCMOS_laser
-        laser.setCurrentIndex(laser.findData(561))
-        information.assert_called_once()
-        assert laser.currentData() == window.sim_app_config.selected_laser_nm == 488
         viewer.close()
 
         connect_camera.assert_not_called()
@@ -299,6 +314,384 @@ def test_opening_and_closing_offline_settings_preserves_slm_alignment(app, windo
         turn_off.assert_not_called()
     assert controller.is_immediate_live_engaged
     assert not viewer.isVisible()
+
+
+def use_async_sim_controller(window, monkeypatch):
+    """保持仿真适配器，单独覆盖 UI 使用的异步派发条件。"""
+    monkeypatch.setattr(window, "ensure_sim_runtime", lambda: True)
+    backend = window.sim_app_config.backend
+    monkeypatch.setattr(window.sim_app_config, "backend", dataclasses.replace(backend, simulation_mode=False))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", mock.Mock())
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_live_wavelength_change_waits_for_shutdown(app, window, monkeypatch, failure):
+    controller = window.sim_acquisition_controller
+    activate_first_pattern(app, window)
+    use_async_sim_controller(window, monkeypatch)
+    laser = window.ui.cmb_SLM_laser
+    daq = controller.daq_adapter
+    high_calls = list(daq.set_line_calls)
+    with mock.patch.object(daq, "set_all_low", wraps=daq.set_all_low) as low:
+        if failure:
+            low.side_effect = HardwareError("DAQ offline")
+        laser.setCurrentIndex(laser.findData(561))
+        assert window.sim_app_config.selected_laser_nm == laser.currentData() == 488
+        wait_for(app, lambda: window._sim_hardware_command_thread is None)
+        low.assert_called_once()
+        if failure:
+            assert controller.is_immediate_live_engaged
+            assert window.ui.btn_SLM_refresh.text() == "重试关光"
+            low.side_effect = None
+            window.ui.btn_SLM_refresh.click()
+            wait_for(app, lambda: window._sim_hardware_command_thread is None)
+    expected = 488 if failure else 561
+    assert window.sim_app_config.selected_laser_nm == window.ui.cmb_sCMOS_laser.currentData() == expected
+    assert laser.currentData() == expected
+    assert not controller.is_immediate_live_engaged
+    assert window.ui.cmb_SLM_immediateRO.currentData() is None
+    assert window.ui.cmb_SLM_immediateRO.findText(f"{expected}_1.75_2d_imm_f1") > 0
+    assert daq.set_line_calls == high_calls
+
+
+@pytest.mark.parametrize("closing", [False, True])
+def test_failed_preview_shutdown_needs_one_explicit_retry_despite_camera_fault(app, window, monkeypatch, closing):
+    controller = window.sim_acquisition_controller
+    activate_first_pattern(app, window)
+    use_async_sim_controller(window, monkeypatch)
+    window._single_capture_camera_fault = True
+    retry = window.ui.btn_SLM_refresh
+    daq = controller.daq_adapter
+    with mock.patch.object(daq, "set_all_low", wraps=daq.set_all_low) as low:
+        low.side_effect = HardwareError("DAQ unavailable")
+        if closing:
+            assert not window.close()
+        else:
+            window._abort_sim_live_view()
+        wait_for(app, lambda: window._sim_hardware_command_thread is None and low.called)
+        window.slot_handle_sim_preview_error("late preview error")
+        window.slot_handle_sim_preview_status("preview_stopped", {})
+        QtTest.QTest.qWait(180)
+        low.assert_called_once()
+        assert controller.is_immediate_live_engaged and window._sim_runtime_busy()
+        assert retry.text() == "重试关光" and retry.isEnabled()
+        assert not window.ui.cmb_SLM_laser.isEnabled()
+        low.side_effect = None
+        retry.click()
+        wait_for(app, lambda: window._sim_hardware_command_thread is None)
+        assert not controller.is_immediate_live_engaged
+        assert low.call_count == 2
+    if closing:
+        wait_for(app, lambda: not window.runtime_heartbeat_timer.isActive())
+    else:
+        assert window._single_capture_camera_fault
+        assert not window.ui.btn_single_capture.isEnabled()
+
+
+@pytest.fixture
+def offline_slm(app, window, monkeypatch):
+    """用仿真设备走真实的 QThread 命令派发和主窗口完成回调。"""
+    window.ui.btn_sCMOS_connection.click()
+    assert not window.sim_camera_connected
+    window.show()
+    window.refresh_sim_slm_devices()
+    window.ui.btn_SLM_connection.click()
+    wait_for(app, lambda: window.sim_slm_connected and window._slm_connect_thread is None)
+    use_async_sim_controller(window, monkeypatch)
+    return window
+
+
+def pick_offline_pattern(app, window, name):
+    combo = window.ui.cmb_SLM_immediateRO
+    index = combo.findText(name)
+    assert combo.isEnabled() and index >= 0
+    combo.setCurrentIndex(index)
+    combo.activated.emit(index)
+    assert window._sim_hardware_command_thread is not None
+    wait_for(app, lambda: window._sim_hardware_command_thread is None)
+    assert combo.isEnabled() and combo.currentText() == name
+    assert window.ui.btn_SLM_connection.isEnabled()
+    assert window.sim_acquisition_controller.is_immediate_live_engaged == (index != 0)
+
+
+def test_offline_laser_changes_are_synced_and_never_relight(app, offline_slm):
+    window = offline_slm
+    controller = window.sim_acquisition_controller
+    slm_laser = window.ui.cmb_SLM_laser
+    settings_laser = window.sim_preview_window.ui.cmb_sCMOS_laser
+    combo = window.ui.cmb_SLM_immediateRO
+    assert [slm_laser.itemData(i) for i in range(slm_laser.count())] == [405, 488, 561, 638]
+    assert slm_laser.currentData() == settings_laser.currentData() == 488
+    daq = controller.daq_adapter
+    with (
+        mock.patch.object(controller.camera_adapter, "connect") as connect_camera,
+        mock.patch.object(controller, "apply_camera_config") as configure_camera,
+        mock.patch.object(window, "start_sim_preview") as preview,
+    ):
+        for laser, old, new in ((slm_laser, 488, 561), (settings_laser, 561, 405)):
+            if laser is settings_laser:
+                window.ui.btn_sCMOS_live.click()
+                assert window.sim_preview_window.isVisible()
+            else:
+                assert not window.sim_preview_window.isVisible()
+            pick_offline_pattern(app, window, f"{old}_1.75_2d_imm_f1")
+            assert laser.isEnabled()
+            high_calls = list(daq.set_line_calls)
+            lows_before = daq.set_all_low_calls
+            laser.setCurrentIndex(laser.findData(new))
+            # 硬件命令的完成回调尚未投递到主线程，两处仍须回显旧波长。
+            assert window._sim_hardware_command_thread is not None
+            assert slm_laser.currentData() == settings_laser.currentData() == window.sim_app_config.selected_laser_nm == old
+            wait_for(app, lambda: window._sim_hardware_command_thread is None)
+            assert daq.set_all_low_calls > lows_before
+            assert daq.set_line_calls == high_calls
+            assert not controller.is_immediate_live_engaged
+            assert slm_laser.currentData() == settings_laser.currentData() == window.sim_app_config.selected_laser_nm == new
+            assert combo.currentData() is None
+            assert combo.findText(f"{old}_1.75_2d_imm_f1") == -1
+            assert combo.findText(f"{new}_1.75_2d_imm_f1") > 0
+        connect_camera.assert_not_called()
+        configure_camera.assert_not_called()
+        preview.assert_not_called()
+
+
+def test_offline_laser_change_failure_keeps_old_selection(app, offline_slm):
+    window = offline_slm
+    controller = window.sim_acquisition_controller
+    pick_offline_pattern(app, window, "488_1.75_2d_imm_f1")
+    laser = window.ui.cmb_SLM_laser
+    settings_laser = window.sim_preview_window.ui.cmb_sCMOS_laser
+    high_calls = list(controller.daq_adapter.set_line_calls)
+    with mock.patch.object(controller.daq_adapter, "set_all_low", side_effect=HardwareError("DAQ offline")):
+        laser.setCurrentIndex(laser.findData(561))
+        wait_for(app, lambda: window._sim_hardware_command_thread is None)
+        assert controller.is_immediate_live_engaged
+        assert laser.currentData() == settings_laser.currentData() == window.sim_app_config.selected_laser_nm == 488
+        assert window.ui.btn_SLM_refresh.text() == "重试关光"
+    window.ui.btn_SLM_refresh.click()
+    wait_for(app, lambda: window._sim_hardware_command_thread is None)
+    assert not controller.is_immediate_live_engaged
+    assert laser.currentData() == settings_laser.currentData() == window.sim_app_config.selected_laser_nm == 488
+    assert controller.daq_adapter.set_line_calls == high_calls
+    assert laser.isEnabled()
+
+
+def test_offline_slm_laser_tracks_machine_red_without_starting_illumination(app, offline_slm):
+    window = offline_slm
+    laser = window.ui.cmb_SLM_laser
+    settings_laser = window.sim_preview_window.ui.cmb_sCMOS_laser
+    red = window.ui.cmb_main_red_laser
+    combo = window.ui.cmb_SLM_immediateRO
+    laser.setCurrentIndex(laser.findData(638))
+    wait_for(app, lambda: window._sim_hardware_command_thread is None)
+    assert laser.currentData() == settings_laser.currentData() == 638
+    assert combo.findText("647_1.75_2d_imm_f1") > 0
+    red.setCurrentIndex(red.findData(647))
+    wait_for(app, lambda: window._sim_hardware_command_thread is None)
+    assert [laser.itemData(i) for i in range(laser.count())] == [405, 488, 561, 647]
+    assert laser.currentData() == settings_laser.currentData() == window.sim_app_config.selected_laser_nm == 647
+    assert combo.currentData() is None and combo.findText("647_1.75_2d_imm_f1") > 0
+    assert not window.sim_acquisition_controller.daq_adapter.set_line_calls
+
+
+@pytest.mark.parametrize("name", ["488_1.75_2d_imm_f1", "Test Pattern"])
+def test_offline_daq_preflight_failure_does_not_lock_slm(app, offline_slm, name):
+    window = offline_slm
+    controller = window.sim_acquisition_controller
+    combo = window.ui.cmb_SLM_immediateRO
+    with mock.patch.object(controller.daq_adapter, "set_all_low", side_effect=HardwareError("DAQ offline")):
+        combo.setCurrentIndex(combo.findText(name))
+        combo.activated.emit(combo.currentIndex())
+        wait_for(app, lambda: window._sim_hardware_command_thread is None)
+        assert "DAQ" in window.ui.grp_hardvareConnection_SLM.toolTip()
+        QtWidgets.QMessageBox.warning.assert_not_called()
+        assert not controller.daq_adapter.set_line_calls
+        assert not controller.is_immediate_live_engaged and not window._sim_alignment_engaged()
+        assert combo.isEnabled() and combo.currentData() is None
+        assert combo.findText("488_1.75_2d_imm_f2") > 0
+        assert window.ui.btn_SLM_connection.isEnabled()
+        window.ui.btn_SLM_connection.click()
+        wait_for(app, lambda: not window.sim_slm_connected and window._sim_hardware_command_thread is None)
+
+
+def test_offline_pattern_switch_preserves_choices(app, offline_slm):
+    window = offline_slm
+    combo = window.ui.cmb_SLM_immediateRO
+    original_items = [combo.itemText(i) for i in range(combo.count())]
+    daq = window.sim_acquisition_controller.daq_adapter
+    calls = mock.Mock()
+    with (
+        mock.patch.object(daq, "set_line", wraps=daq.set_line) as high,
+        mock.patch.object(daq, "set_all_low", wraps=daq.set_all_low) as low,
+    ):
+        calls.attach_mock(high, "high")
+        calls.attach_mock(low, "low")
+        pick_offline_pattern(app, window, "488_1.75_2d_imm_f1")
+        pick_offline_pattern(app, window, "488_1.75_2d_imm_f2")
+        pick_offline_pattern(app, window, "无图案")
+        # 首次写高前预检；换图已确认旧照明关光，直接复用该结果。
+        assert [call[0] for call in calls.mock_calls] == ["low", "high", "low", "high", "low"]
+    assert [combo.itemText(i) for i in range(combo.count())] == original_items
+    pick_offline_pattern(app, window, "Test Pattern")
+    pick_offline_pattern(app, window, "488_1.75_2d_imm_f3")
+    assert not window.sim_acquisition_controller.slm_adapter.white_test_pattern_enabled
+
+
+def test_offline_slm_switches_50_times_without_staying_busy(app, offline_slm):
+    window = offline_slm
+    controller = window.sim_acquisition_controller
+    slm = controller.slm_adapter
+    combo = window.ui.cmb_SLM_immediateRO
+    choices = [combo.itemText(i) for i in range(combo.count())]
+    for i in range(50):
+        name = "Test Pattern" if i % 5 == 4 else f"488_1.75_2d_imm_f{i % 9 + 1}"
+        pick_offline_pattern(app, window, name)
+        assert window.ui.cmb_SLM_laser.isEnabled()
+        assert not window.sim_camera_connected
+        assert [combo.itemText(j) for j in range(combo.count())] == choices
+        assert slm.white_test_pattern_enabled == (name == "Test Pattern")
+        if name != "Test Pattern":
+            assert slm.prepared_summary()["metadata"]["running_order_name"] == name
+        assert len(controller.daq_adapter.set_line_calls) == i + 1
+    pick_offline_pattern(app, window, "无图案")
+    assert not slm.white_test_pattern_enabled
+
+
+@pytest.mark.parametrize("closing", [False, True], ids=["disconnect", "close"])
+@pytest.mark.parametrize("stage", [
+    "stop_old", "white_off", "validate", "preflight", "select", "verify", "activate",
+    "white_on", "high", "high_retry",
+])
+def test_offline_slm_cancel_at_each_stage(app, offline_slm, monkeypatch, stage, closing):
+    window = offline_slm
+    controller = window.sim_acquisition_controller
+    slm, daq = controller.slm_adapter, controller.daq_adapter
+    if stage in ("stop_old", "white_off"):
+        pick_offline_pattern(app, window, "Test Pattern" if stage == "white_off" else "488_1.75_2d_imm_f1")
+
+    fail_first_reset = stage == "high_retry"
+    if fail_first_reset:
+        stage = "high"
+    entered, release = Event(), Event()
+    calls = []
+
+    def watch(target, method, step):
+        original = getattr(target, method)
+
+        def delayed(*args, **kwargs):
+            # 设备已执行但驱动尚未返回。特别是写高，取消时只能等返回后再写低。
+            if fail_first_reset and step == "low" and calls[-1:] == ["high"]:
+                calls.append("low_failed")
+                raise HardwareError("Delayed DAQ reset failed")
+            result = original(*args, **kwargs)
+            name = step
+            if step == "low" and not entered.is_set():
+                name = "stop_old" if stage in ("stop_old", "white_off") else "preflight"
+            if step == "white":
+                name = "white_on" if slm.white_test_pattern_enabled else "white_off"
+            calls.append(name)
+            if name == stage and not entered.is_set():
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError(f"Test did not release {stage}")
+            return result
+
+        monkeypatch.setattr(target, method, delayed)
+
+    watch(daq, "set_all_low", "low")
+    watch(controller, "validate_slm_repertoire", "validate")
+    watch(slm, "select_running_order", "select")
+    if stage == "verify":
+        # R11 额外回读索引。保持仿真适配器，只让控制器走该分支。
+        monkeypatch.setattr("sim_control.controller.KopinSlmAdapter", type(slm))
+        monkeypatch.setattr(slm, "verify_selected_running_order", mock.Mock(), raising=False)
+        watch(slm, "verify_selected_running_order", "verify")
+    watch(slm, "activate_prepared_patterns", "activate")
+    watch(slm, "set_white_test_pattern", "white")
+    watch(daq, "set_line", "high")
+    watch(slm, "disconnect", "disconnect")
+    combo = window.ui.cmb_SLM_immediateRO
+    disconnect = window.ui.btn_SLM_connection
+    combo.setCurrentIndex(combo.findText("Test Pattern" if stage == "white_on" else "488_1.75_2d_imm_f2"))
+    try:
+        combo.activated.emit(combo.currentIndex())
+        wait_for(app, entered.is_set)
+        assert not combo.isEnabled() and disconnect.isEnabled()
+        if closing:
+            if stage == "activate":
+                # 覆盖关窗自动轮询已超时，此后驱动才返回的路径。
+                window._close_retry_timeout_s = 0.03
+            assert not window.close()
+            if stage == "activate":
+                wait_for(app, lambda: window._close_retry_timeout_reported)
+                window._close_retry_timeout_s = 5
+        else:
+            disconnect.click()
+        title = window.ui.grp_hardvareConnection_SLM.title()
+        assert window._sim_hardware_command_thread is not None
+        assert window.isVisible() and slm.is_connected()
+        assert calls[-1] == stage
+    finally:
+        release.set()
+
+    if fail_first_reset:
+        retry = window.ui.btn_SLM_refresh
+        wait_for(app, lambda: window._sim_hardware_command_thread is None)
+        QtTest.QTest.qWait(180)
+        assert calls[-1] == "low_failed"
+        assert window.isVisible() and slm.is_connected() and controller.is_immediate_live_engaged
+        assert retry.isEnabled() and retry.text() == "重试关光"
+        retry.click()
+    if closing:
+        wait_for(app, lambda: not window.runtime_heartbeat_timer.isActive())
+        assert not window.isVisible()
+    else:
+        wait_for(app, lambda: not window.sim_slm_connected and window._sim_hardware_command_thread is None)
+        assert window.isVisible()
+    assert not slm.is_connected() and not controller.is_immediate_live_engaged
+    after_cancel = calls[calls.index(stage) + 1:calls.index("disconnect")]
+    assert set(after_cancel) <= {"low", "white_off", "low_failed"}
+    if stage == "high":
+        assert "low" in after_cancel
+    if stage == "white_on":
+        assert "white_off" in after_cancel
+    assert calls.count("high") == (1 if stage == "high" else 0)
+    assert ("等待退出" if closing else "等待断开") in title
+
+
+@pytest.mark.parametrize("closing", [False, True], ids=["disconnect", "close"])
+@pytest.mark.parametrize("fail_stop", [False, True], ids=["normal", "retry"])
+def test_offline_slm_release_requires_confirmed_laser_off(app, offline_slm, closing, fail_stop):
+    window = offline_slm
+    controller = window.sim_acquisition_controller
+    pick_offline_pattern(app, window, "488_1.75_2d_imm_f1")
+    daq = controller.daq_adapter
+    with mock.patch.object(daq, "set_all_low", wraps=daq.set_all_low) as low:
+        if fail_stop:
+            low.side_effect = HardwareError("simulated laser stop failure")
+        if closing:
+            assert not window.close()
+        else:
+            window.ui.btn_SLM_connection.click()
+        if fail_stop:
+            retry = window.ui.btn_SLM_refresh
+            wait_for(app, lambda: window._sim_hardware_command_thread is None and low.called)
+            # 跨过关窗的 100 ms 自动重试周期，失败后须等待操作者主动重试。
+            QtTest.QTest.qWait(180)
+            low.assert_called_once()
+            assert retry.text() == "重试关光" and retry.isEnabled()
+            assert window.isVisible() and controller.slm_adapter.is_connected()
+            assert controller.is_immediate_live_engaged
+            low.side_effect = None
+            retry.click()
+        if closing:
+            wait_for(app, lambda: not window.runtime_heartbeat_timer.isActive())
+            assert not window.isVisible()
+        else:
+            wait_for(app, lambda: not window.sim_slm_connected and window._sim_hardware_command_thread is None)
+            assert window.isVisible()
+        assert low.called and not controller.is_immediate_live_engaged
+        assert not controller.slm_adapter.is_connected()
 
 
 def test_offline_settings_can_be_used_after_camera_connection_fails(app, window, monkeypatch):

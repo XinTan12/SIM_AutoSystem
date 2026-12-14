@@ -1,4 +1,4 @@
-"""Add sample-finding (preview) immediate RO skeletons into patterns/2d_1.75.repz11.
+"""Add sample-finding (preview) immediate RO skeletons into patterns/patterns_mf_f180/2d_1.75.repz11.
 
 为"实时找样品"在主 repertoire 追加 40 个 immediate RO 骨架（405/488/561/647 四个波长，
 各自 ``*_1.75_2d_imm_f1``..``f9`` 单图案 + ``*_1.75_2d_imm_3dir`` 三图案）：操作者
@@ -33,7 +33,7 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_REPZ = REPO_ROOT / "patterns" / "2d_1.75.repz11"
+DEFAULT_REPZ = REPO_ROOT / "patterns" / "patterns_mf_f180" / "2d_1.75.repz11"
 
 # 现有 Lit Pair 别名（48030 500us），成对做 DC 平衡。
 PAIR_POS = "A+"
@@ -148,7 +148,7 @@ def _reject_old_merge_residue(rep_text: str) -> None:
     if 'L "48088' in rep_text or "(L," in rep_text:
         raise RuntimeError(
             "Old merge residue detected (L alias / (L,*) refs). "
-            "Revert patterns/2d_1.75.repz11 to the clean pre-merge version first, then re-run."
+            "Revert patterns/patterns_mf_f180/2d_1.75.repz11 to the clean pre-merge version first, then re-run."
         )
 
 
@@ -272,7 +272,7 @@ def add_preview_ro(repz_path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repz", type=Path, default=DEFAULT_REPZ, help="目标 repertoire（默认 patterns/2d_1.75.repz11）")
+    parser.add_argument("--repz", type=Path, default=DEFAULT_REPZ, help="目标 repertoire（默认 patterns/patterns_mf_f180/2d_1.75.repz11）")
     args = parser.parse_args()
     add_preview_ro(args.repz.resolve())
     print(f"added preview ROs -> {args.repz}")

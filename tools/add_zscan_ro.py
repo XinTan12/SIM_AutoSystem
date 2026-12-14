@@ -17,7 +17,7 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_REPZ = REPO_ROOT / "patterns" / "2d_1.75.repz11"
+DEFAULT_REPZ = REPO_ROOT / "patterns" / "patterns_mf_f180" / "2d_1.75.repz11"
 SEQUENCE_ALIASES = {
     "A+": "48030 500us 1-bit Lit Pair +.seq11",
     "A-": "48030 500us 1-bit Lit Pair -.seq11",

@@ -50,6 +50,7 @@ from typing import Any
 import time
 import uuid
 
+from .aotf import AotfConfig
 from .z_stability import ZAcquisitionPositionSettings, ZStabilitySettings
 
 
@@ -373,6 +374,7 @@ class SimTaskConfig:
     camera: CameraConfig = field(default_factory=CameraConfig)
     timing: TimingConfig = field(default_factory=TimingConfig)
     mask_radius_mm: float = DEFAULT_MASK_RADIUS_MM
+    record_percent: int | None = None  # Per-task snapshot, never a live preset.
 
 
 @dataclass
@@ -623,6 +625,8 @@ class AppConfig:
     # 另有强制兜底，即使此处漂移也不会写出过期版本号。
     config_version: int = 25
     config_path: str = ""
+    # v26 opt-in machine-local commissioning; None preserves the v25 direct DIO path.
+    aotf: AotfConfig | None = None
 
     def resolved_config_path(self) -> Path | None:
         """把可选字符串 ``config_path`` 规范化为 ``Path``。

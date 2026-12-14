@@ -392,6 +392,12 @@ class DaqMixin:
                     combo.setCurrentText(line_name)
             finally:
                 combo.blockSignals(False)
+        if SimMainWindow._aotf_config(self) is not None:
+            # A calibrated machine is not a general-purpose pulse generator.
+            # A DAQ refresh must never move its AO and gate map to another device.
+            device.setEnabled(False)
+            for combo in self.main_daq_line_combos.values():
+                combo.setEnabled(False)
         self._refresh_main_daq_test_targets()
 
     def _refresh_main_daq_test_targets(self):
@@ -403,7 +409,9 @@ class DaqMixin:
         combo.blockSignals(True)
         try:
             combo.clear()
-            for target_id, label in build_daq_test_target_items(self.sim_app_config.daq):
+            for target_id, label in build_daq_test_target_items(
+                self.sim_app_config.daq, aotf_enabled=SimMainWindow._aotf_config(self) is not None,
+            ):
                 combo.addItem(label, target_id)
             index = combo.findData(selected)
             if index < 0:
@@ -621,9 +629,13 @@ class DaqMixin:
         self._main_daq_refresh_worker = None
         self._main_daq_refresh_bridge = None
         thread.deleteLater()
-        SimMainWindow._update_widefield_button(self)
+        SimMainWindow.update_sim_slm_controls(self)
 
     def _apply_main_daq_devices(self, devices, selected):
+        if SimMainWindow._aotf_config(self) is not None:
+            if self.sim_app_config.daq.device_name not in devices:
+                self.ui.lbl_main_daq_status.setText("AOTF: configured DAQ not found. Wiring unchanged.")
+            return
         devices = list(devices or [])
         self.ui.cmb_main_daq_device.blockSignals(True)
         try:
@@ -635,6 +647,14 @@ class DaqMixin:
             self.ui.cmb_main_daq_device.blockSignals(False)
 
     def _apply_main_daq_lines(self, lines, selected_device):
+        if SimMainWindow._aotf_config(self) is not None:
+            pinned = self.sim_app_config.daq
+            if selected_device == pinned.device_name and set(pinned.line_map().values()).issubset(lines or ()):
+                self.ui.lbl_main_daq_status.setText("AOTF: configured lines found. Wiring locked.")
+            else:
+                self.ui.lbl_main_daq_status.setText("AOTF: verify configured DAQ and lines. Wiring unchanged.")
+            self._init_daq_module_from_config()
+            return
         lines = list(lines or [])
         if not selected_device or not lines:
             if selected_device:
@@ -657,6 +677,9 @@ class DaqMixin:
         if getattr(self, "_loading_configure_settings", False) or SimMainWindow._manual_capture_owns_hardware(self):
             return
         if not getattr(self, "_daq_module_wired", False):
+            return
+        if SimMainWindow._aotf_config(self) is not None:
+            self._init_daq_module_from_config()
             return
         if getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._daq_controls_locked(self):
             # 关窗后、等 Load 的硬件结果、DAQ 控件没同步成功、补同步没做完：改动一律还原成配置里的值，不写配置、不派发命令。
@@ -720,10 +743,11 @@ class DaqMixin:
         """
         enabled = bool(enabled)
         controls_ok = enabled and getattr(self, "_daq_controls_unsynced", False) is not True
+        wiring_editable = controls_ok and SimMainWindow._aotf_config(self) is None
         for combo in self.main_daq_line_combos.values():
-            combo.setEnabled(controls_ok)
+            combo.setEnabled(wiring_editable)
         for name, value in (
-            ("cmb_main_daq_device", controls_ok),
+            ("cmb_main_daq_device", wiring_editable),
             ("btn_main_daq_refresh", enabled),
             ("cmb_main_daq_test_target", controls_ok),
         ):
@@ -735,7 +759,7 @@ class DaqMixin:
             if test_button is not None:
                 test_button.setEnabled(False)
 
-    def on_main_daq_test_clicked(self):
+    def on_main_daq_test_clicked(self, *, _record_percent=None):
         """运行 DAQ 测试：运行中再点为取消；否则按 B1 安全互锁后台执行选中测试。"""
         # 1) 取消分支：worker 在跑 → cancel（置位 stop_event）。
         if getattr(self, "_daq_test_thread", None) is not None:
@@ -782,10 +806,27 @@ class DaqMixin:
         except ValueError as exc:
             qw.QMessageBox.critical(self, "DAQ Test", str(exc))
             return
+        if SimMainWindow._aotf_config(self) is not None:
+            if (target_id not in {"sim_acquisition", "slm_activation_timing"}
+                    or daq_config != self.sim_app_config.daq
+                    or SimMainWindow._slm_stop_failed(self)):
+                self.ui.lbl_main_daq_status.setText("AOTF: verify wiring, diagnostic target and shutdown.")
+                return
+            if _record_percent is None:
+                _record_percent = SimMainWindow._snapshot_record_percent(self)
         # 4) B1 安全互锁：先关找样品激光（set_line 整 port 写与诊断波形互斥，遵 2026-06-24）。
         stop_immediate = getattr(self, "stop_immediate_live_mode", None)
         if callable(stop_immediate):
             stop_immediate(reset_dropdown=False)
+        record_nm = self.sim_app_config.selected_laser_nm if _record_percent is not None else None
+
+        def resume_test():
+            if (self.ui.cmb_main_daq_test_target.currentData() == target_id
+                    and (record_nm is None or self.sim_app_config.selected_laser_nm == record_nm)):
+                SimMainWindow.on_main_daq_test_clicked(self, _record_percent=_record_percent)
+
+        if SimMainWindow._defer_aotf_record(self, resume_test):
+            return
         active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
         if callable(active_or_pending) and active_or_pending():
             qw.QMessageBox.warning(
@@ -795,7 +836,7 @@ class DaqMixin:
             )
             return
         # 5) 就绪 controller + 共享 adapter。
-        if not SimMainWindow._sim_runtime_ready(self, lambda: SimMainWindow.on_main_daq_test_clicked(self)):
+        if not SimMainWindow._sim_runtime_ready(self, resume_test):
             return
         controller = getattr(self, "sim_acquisition_controller", None)
         if controller is None:
@@ -824,6 +865,8 @@ class DaqMixin:
         selected_laser_nm = int(self.sim_app_config.selected_laser_nm)
         immediate_indices = set(getattr(controller, "_immediate_ro_indices", None) or ())
         config_snapshot = app_config_from_dict(app_config_to_dict(self.sim_app_config))
+        if config_snapshot.aotf is not None:
+            config_snapshot.aotf.record_percent[selected_laser_nm] = _record_percent
         runner = DaqTestRunner(
             camera_adapter=controller.camera_adapter,
             slm_adapter=controller.slm_adapter,
@@ -923,6 +966,7 @@ class DaqMixin:
             if (
                 self.sim_camera_connected
                 and not self.sim_acquisition_in_progress
+                and not SimMainWindow._slm_stop_failed(self)
                 and not getattr(self, "_sim_stage_position_closing", False)
             ):
                 self.start_sim_preview()

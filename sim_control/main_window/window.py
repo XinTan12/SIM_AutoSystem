@@ -183,6 +183,11 @@ class SimMainWindow(
         self.sim_immediate_ro_items = []
         self.sim_immediate_live_active = False
         self._sim_preview_pattern_stop_failed = False
+        self._sim_pending_laser_nm = None
+        self._sim_slm_stop_error = ""
+        self._sim_pattern_error = ""
+        self._sim_slm_needs_daq_reset = False
+        self._sim_alignment_disconnect_pending = False
         self.sim_immediate_active_ro_index = None
         self.sim_immediate_active_wavelength = None
         # 两阶段 pending：preview 未确认时先等 preview_started 再点灯。
@@ -278,7 +283,26 @@ class SimMainWindow(
         self.setup_led_power_control()
 
     @pyqtSlot()
+    def _check_aotf_live_health(self):
+        controller = getattr(self, "sim_acquisition_controller", None)
+        if SimMainWindow._aotf_config(self) is None or controller is None:
+            return
+        try:
+            controller.check_aotf_live_health()
+        except Exception as exc:
+            # Never auto-acknowledge a lost static NI subprocess. The DAQ is
+            # latched and already attempts both safe writes in the background.
+            self._sim_preview_pattern_stop_failed = True
+            self._sim_slm_stop_error = str(exc)
+            SimMainWindow._invalidate_aotf_power_update(self)
+            logger.error("AOTF Live: output state unknown: %s", exc)
+            SimMainWindow._set_sim_live_status(self, "Live Laser: " + str(exc))
+            self.update_sim_slm_controls()
+            self.update_sim_camera_action_buttons()
+
     def _runtime_heartbeat(self):
+        SimMainWindow._check_aotf_live_health(self)
+        SimMainWindow._show_slm_command_progress(self)
         controller = getattr(self, "sim_acquisition_controller", None)
         if getattr(self, "_sim_stage_position_closing", False):
             operation = "closing"
@@ -329,6 +353,14 @@ class SimMainWindow(
             # 最后做 SIM 自己的清理；两个钩子出错只记日志，不能让窗口关不掉。
             SimMainWindow._call_close_hook(self, "_close_system_requested")
             self._sim_stage_position_closing = True
+            self._sim_pending_laser_nm = None
+            for attr in ("_sim_alignment_cancel", "_sim_preview_activation_cancel"):
+                cancel = getattr(self, attr, None)
+                if cancel is not None:
+                    cancel.set()
+            if getattr(self, "_sim_hardware_command_dispatch", None) is not None:
+                self.update_sim_slm_controls()
+            logger.info("Window close requested, stopping SLM illumination before device release")
             SimMainWindow._call_close_hook(self, "_close_system_quiesce")
             SimMainWindow._cancel_sim_live_request(self)
             SimMainWindow._hide_sim_live_view(self)
@@ -339,9 +371,6 @@ class SimMainWindow(
             self.sim_preview_requested = False
             self.sim_preview_restart_requested = False
             self.sim_preview_controller.stop(wait=False)
-        alignment_cancel = getattr(self, "_sim_alignment_cancel", None)
-        if alignment_cancel is not None:
-            alignment_cancel.set()
         # 系统自己的显示定时器（微流控：高速相机显示）
         self._close_system_begin()
         stage_timer = getattr(self, "sim_stage_position_timer", None)
@@ -452,6 +481,12 @@ class SimMainWindow(
         # SIM 预览/采集 controller 和写盘线程也必须等各自的 finished 握手；
         # 这里仅提交关闭请求，绝不在 GUI 线程 wait 原生 SDK。
         preview_done = SimMainWindow._request_owner_shutdown(getattr(self, "sim_preview_controller", None))
+        if (preview_done and getattr(self, "sim_slm_connected", False)
+                and SimMainWindow._async_sim_hardware_available(self)
+                and getattr(controller, "shutdown_trace", False) is None
+                and not getattr(controller, "_shutdown_requested", False)):
+            controller.shutdown_trace = SimMainWindow._new_command_trace(self, "SLM shutdown")
+            self.update_sim_slm_controls()
         controller_done = preview_done and SimMainWindow._request_owner_shutdown(
             getattr(self, "sim_acquisition_controller", None)
         )
@@ -482,6 +517,7 @@ class SimMainWindow(
         # 系统自己的最后清理（微流控：两个 ROI 写盘线程池）
         self._close_system_final()
         self._close_accepted = True
+        logger.info("Window cleanup complete")
         event.accept()
 
     def UI_Init(self):
@@ -497,7 +533,7 @@ class SimMainWindow(
         self.ui.btn_sCMOS_refresh.clicked.connect(self.btn_sCMOS_refresh_function)
         self.ui.btn_sCMOS_live.clicked.connect(self.btn_sCMOS_live_function)
         if hasattr(self.ui, "btn_SLM_refresh"):
-            self.ui.btn_SLM_refresh.clicked.connect(self.refresh_sim_slm_devices)
+            self.ui.btn_SLM_refresh.clicked.connect(self._refresh_or_retry_slm)
         if hasattr(self.ui, "btn_SLM_connection"):
             self.ui.btn_SLM_connection.clicked.connect(self.toggle_sim_slm_connection)
         if hasattr(self.ui, "lbl_SLM_status"):
@@ -517,6 +553,14 @@ class SimMainWindow(
         # 系统自己的控件接线（微流控那一列）排在 SIM 之后；两边接的是不同控件的信号，先后不影响结果。
         self._connect_system_controls()
         self.refresh_sim_settings_summary()
+
+    def _resume_close_after_hardware(self):
+        """硬件实际完成后为下一步清理重新计时，覆盖恰好跨过重试期限的回调。"""
+        if getattr(self, "_close_accepted", False) or SimMainWindow._slm_stop_failed(self):
+            return
+        self._close_retry_started_at = None
+        self._close_retry_timeout_reported = False
+        SimMainWindow._schedule_close_retry(self, delay_ms=50)
 
     def _schedule_legacy_close_retry(self):
         if not (self._close_legacy_cleanup_pending or self._sim_controller_close_pending):
@@ -557,6 +601,8 @@ class SimMainWindow(
 
         def retry_close():
             self._legacy_close_retry_scheduled = False
+            if SimMainWindow._slm_stop_failed(self):
+                return
             self.close()
 
         QTimer.singleShot(max(1, int(delay_ms)), retry_close)
