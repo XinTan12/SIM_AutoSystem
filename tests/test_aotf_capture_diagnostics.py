@@ -47,7 +47,7 @@ def rig(monkeypatch):
         calls.attach_mock(device, label)
     runner = DaqTestRunner(camera, slm, daq, config, selected_laser_nm=488)
     monkeypatch.setattr(runner, "_validate_slm_repertoire", lambda: SimpleNamespace(
-        running_orders=[(1, name)], mask_radius_mm=1.75,
+        repertoire_name="simulated", running_orders=[(1, name)], mask_radius_mm=1.75,
     ))
     monkeypatch.setattr(runner, "_test_capture_path", lambda *_: Path("fake.tiff"))
     monkeypatch.setattr(runner, "_write_uint16_tiff", calls.write)

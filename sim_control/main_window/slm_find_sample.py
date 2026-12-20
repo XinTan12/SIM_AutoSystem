@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+from sim_control.main_window import post_sim9_pattern
+
 from PyQt5.QtCore import QObject, QThread, Qt, QTimer
 import PyQt5.QtWidgets as qw
 from threading import Event
 
+from sim_control.button_style import set_confirmed_button_style
 from sim_control.controller import (
     WHITE_TEST_PATTERN,
     NoMatchingFormalRunningOrder,
@@ -171,8 +174,46 @@ class SlmFindSampleMixin:
     def _on_laser_panel_visible(self, visible):
         if visible:
             SimMainWindow._sync_aotf_live_controls(self)
-        elif SimMainWindow._aotf_panel_owns_laser(self):
+        elif (SimMainWindow._aotf_panel_owns_laser(self)
+              and not SimMainWindow._dismiss_aotf_panel_output(self)):
             SimMainWindow._stop_panel_laser(self)
+
+    def _dismiss_aotf_panel_output(self):
+        """Dismiss Settings without dropping a confirmed independent SLM selection.
+
+        Only a stable AOTF pattern can outlive the panel. An actual handoff,
+        disconnect, failed stop or unfinished pattern still needs full cleanup.
+        """
+        controller = getattr(self, "sim_acquisition_controller", None)
+        if (SimMainWindow._aotf_config(self) is None
+                or not getattr(self, "sim_slm_connected", False)
+                or not getattr(self, "sim_immediate_live_active", False)
+                or getattr(self, "sim_immediate_active_ro_index", None) is None
+                or getattr(controller, "is_immediate_live_active", False) is not True
+                or getattr(controller, "aotf_pattern_wavelength_nm", None) != self.sim_app_config.selected_laser_nm
+                or getattr(self, "_sim_live_stop_pending", False)
+                or getattr(self, "_sim_pending_laser_nm", None) is not None
+                or getattr(self, "_sim_alignment_disconnect_pending", False)
+                or getattr(self, "_sim_aotf_camera_disconnect_pending", False)
+                or getattr(self, "_sim_camera_disconnecting", False)
+                or getattr(self, "_sim_stage_position_closing", False)
+                or SimMainWindow._slm_stop_failed(self)):
+            return False
+        record = getattr(self, "_sim_hardware_command_dispatch", None)
+        if record is not None:
+            cancel = getattr(self, "_sim_preview_activation_cancel", None)
+            if record.title not in (_AOTF_LASER_SWITCH, _AOTF_POWER_ADJUSTMENT) or cancel is None:
+                return False
+            # Cancel an arm/adjustment promptly. If the worker already returned,
+            # the GUI must still check for an outstanding light after its ACK.
+            record.panel_off_requested = True
+            cancel.set()
+        elif getattr(self, "_sim_hardware_command_thread", None) is not None:
+            return False
+        SimMainWindow._invalidate_aotf_power_update(self)
+        if record is None and SimMainWindow._aotf_panel_owns_laser(self):
+            SimMainWindow._dispatch_aotf_laser(self, self.sim_app_config.selected_laser_nm, False, 0)
+        return True
 
     def _stop_panel_laser(self):
         """Cancel even the first arm before ACK; never hand off before dark."""
@@ -238,6 +279,30 @@ class SlmFindSampleMixin:
             pending=queued or command in (_AOTF_POWER_ADJUSTMENT, _AOTF_LASER_SWITCH),
             reason=reason,
         )
+        SimMainWindow._sync_live_laser_indicator(self)
+
+    def _sync_live_laser_indicator(self):
+        panel = getattr(self, "sim_preview_window", None)
+        if not callable(getattr(panel, "set_live_laser_output_confirmed", None)):
+            return
+        controller = getattr(self, "sim_acquisition_controller", None)
+        command = getattr(getattr(self, "_sim_hardware_command_dispatch", None), "title", None)
+        cancelled = getattr(self, "_sim_preview_activation_cancel", None)
+        # SLM-only pattern changes leave an already-acknowledged output green.
+        # Power/stop transitions and a lost watchdog acknowledgment do not.
+        active = (
+            SimMainWindow._aotf_config(self) is not None
+            and panel.isVisible() and not panel.isMinimized()
+            and SimMainWindow._aotf_output_ready(self, controller)
+            and getattr(self, "_aotf_queued_power_seq", None) is None
+            and command not in (
+                _AOTF_POWER_ADJUSTMENT, _AOTF_LASER_SWITCH, "immediate-live stop", "SLM disconnect",
+            )
+            and not (cancelled is not None and cancelled.is_set())
+            and getattr(controller, "confirmed_live_laser_wavelength_nm", None)
+                == self.sim_app_config.selected_laser_nm
+        )
+        panel.set_live_laser_output_confirmed(active)
 
     def _aotf_power_is_editable(self, *, armed):
         if getattr(self, "_sim_stage_position_closing", False) or SimMainWindow._slm_stop_failed(self):
@@ -300,6 +365,7 @@ class SlmFindSampleMixin:
         )
 
     def _on_aotf_laser_requested(self, checked):
+        post_sim9_pattern.cancel(self)
         config = SimMainWindow._aotf_config(self)
         if config is None:
             return
@@ -327,11 +393,13 @@ class SlmFindSampleMixin:
         cancel = Event()
 
         def operation():
-            if not cancel.is_set():
+            if not enabled or not cancel.is_set():
                 with command_stage("更新 Live Laser 功率" if enabled else "关闭 Live Laser"):
                     set_laser(wavelength, enabled, percent, cancel_event=cancel)
-            if cancel.is_set():
-                controller.stop_immediate_live()
+            if enabled and cancel.is_set():
+                # This lane owns light, not the selected RO. The GUI dispatch
+                # still performs full cleanup for a genuine teardown request.
+                controller.abort_aotf_live()
 
         def failed(message):
             logger.error("Live Laser failed: %s", message)
@@ -430,6 +498,7 @@ class SlmFindSampleMixin:
 
     def _reset_immediate_ro_dropdown(self):
         """正常停止保留有效板载图案。断开、缓存失效时调用方先清空列表。"""
+        self._sim_dark_post_sim9_ro_index = None
         if getattr(self, "sim_immediate_ro_items", None):
             SimMainWindow.refresh_immediate_ro_dropdown(self)
             return
@@ -482,6 +551,7 @@ class SlmFindSampleMixin:
         count = combo.count() if hasattr(combo, "count") else 0
         if count <= 0:
             return
+        self._sim_dark_post_sim9_ro_index = None
         combo.blockSignals(True)
         try:
             combo.setCurrentIndex(0)
@@ -504,6 +574,10 @@ class SlmFindSampleMixin:
         if SimMainWindow._aotf_config(self) is not None:
             hint = "Pattern changes do not change Live Laser state. Use SIM Camera Settings to control the laser."
             combo.setToolTip(f"{hint}\n{current_text}" if current_text else hint)
+            return
+        dark_index = getattr(self, "_sim_dark_post_sim9_ro_index", None)
+        if dark_index is not None and combo.currentData() == dark_index:
+            combo.setToolTip(f"{current_text}\n采集后已载入，未自动开启激光。再次手动选择可按原流程出光。")
             return
         if current_text == "Test Pattern":
             current_text = "Test Pattern（全白）"
@@ -785,6 +859,12 @@ class SlmFindSampleMixin:
             )
         )
         self.ui.btn_SLM_connection.setText("Disconnect SLM" if self.sim_slm_connected else "Connect SLM")
+        set_confirmed_button_style(
+            self.ui.btn_SLM_connection, self.sim_slm_connected
+            and not (closing or pending or command == "SLM disconnect")
+            and getattr(self, "_slm_connect_thread", None) is None
+            and not getattr(self, "_sim_slm_connection_unconfirmed", False),
+        )
         # 全白测试图案可在板载半径未知时使用。
         immediate_combo = getattr(self.ui, "cmb_SLM_immediateRO", None)
         if immediate_combo is not None:
@@ -881,6 +961,7 @@ class SlmFindSampleMixin:
                 self._sim_pattern_error = ""
                 self._sim_slm_needs_daq_reset = False
                 self.sim_slm_connected = False
+                self._sim_slm_connection_unconfirmed = False
                 self.sim_immediate_live_active = False
                 self._sim_preview_pattern_stop_failed = False
                 self.sim_immediate_active_ro_index = None
@@ -893,6 +974,7 @@ class SlmFindSampleMixin:
                 self.refresh_sim_slm_devices()
 
             def _disconnect_error(message):
+                self._sim_slm_connection_unconfirmed = True
                 if controller.is_immediate_live_engaged:
                     self._sim_alignment_disconnect_pending = True
                     self._sim_preview_pattern_stop_failed = True
@@ -991,6 +1073,7 @@ class SlmFindSampleMixin:
 
         def _on_slm_success(result):
             self.sim_slm_connected = True
+            self._sim_slm_connection_unconfirmed = False
             self._sim_slm_needs_daq_reset = "daq_reset_error" in result
             if self._sim_slm_needs_daq_reset:
                 self._sim_slm_failed_daq_device = reset_device
@@ -1015,6 +1098,7 @@ class SlmFindSampleMixin:
 
         def _on_slm_error(msg):
             self.sim_slm_connected = bool(controller.slm_adapter.is_connected())
+            self._sim_slm_connection_unconfirmed = False
             self._sim_slm_needs_daq_reset = self.sim_slm_connected
             if self.sim_slm_connected:
                 self._sim_slm_failed_daq_device = reset_device
@@ -1065,6 +1149,9 @@ class SlmFindSampleMixin:
             return None
         if not SimMainWindow._sim_runtime_ready(self):
             return None
+        post_sim9_pattern.cancel(self, flm_only=True)
+        if getattr(self, "_sim_dark_post_sim9_ro_index", None) is not None:
+            self._select_immediate_ro_none_without_clearing()
         backend = getattr(self.sim_app_config, "backend", None)
         if (
             SimMainWindow._async_sim_hardware_available(self)
@@ -1167,6 +1254,7 @@ class SlmFindSampleMixin:
     # ---- immediate-live（找样品）下拉 + 激光联动 ----------------------------
     def refresh_immediate_ro_dropdown(self):
         """仅显示兼容当前波长的 immediate RO，并静默选回「无图案」。"""
+        self._sim_dark_post_sim9_ro_index = None
         combo = getattr(self.ui, "cmb_SLM_immediateRO", None)
         if combo is None:
             return
@@ -1198,6 +1286,7 @@ class SlmFindSampleMixin:
 
     def on_immediate_ro_changed(self, _index=None):
         """Select an immediate SLM pattern; only legacy DIO couples it to light."""
+        post_sim9_pattern.cancel(self)  # Explicit pattern choice wins over a late TIFF callback.
         if getattr(self, "_zscan_move_in_progress", False):
             return
         combo = getattr(self.ui, "cmb_SLM_immediateRO", None)
@@ -1382,12 +1471,43 @@ class SlmFindSampleMixin:
         _finished()
         return True
 
-    def _activate_immediate_now(self, ro_index, wavelength):
+    def _activate_immediate_now(self, ro_index, wavelength, *, dark_default=False, dark_flm=None):
         """激活所选图案；v25 自动开光，AOTF 模式只切换 SLM。"""
         if (getattr(self, "_aotf_queued_power_seq", None) is not None
                 or SimMainWindow._sim_runtime_busy(self) or SimMainWindow._slm_stop_failed(self)):
             return False
         controller = self.sim_acquisition_controller
+
+        def apply_pattern(cancel=None):
+            if dark_flm is not None:
+                profile, daq_config = dark_flm
+                return controller.activate_dark_flm_preview_running_order(
+                    ro_index, int(wavelength), expected_profile=profile, expected_daq=daq_config, cancel_event=cancel,
+                )
+            if dark_default:
+                return controller.activate_immediate_running_order(
+                    ro_index, int(wavelength), cancel_event=cancel, require_dark_aotf=True
+                )
+            return SimMainWindow._activate_selected_sim_pattern(
+                controller, ro_index, int(wavelength), cancel_event=cancel
+            )
+
+        def record_active():
+            is_live = dark_flm is None and ro_index is not None
+            self.sim_immediate_live_active = is_live
+            self.sim_immediate_active_ro_index = ro_index if is_live else None
+            self.sim_immediate_active_wavelength = int(wavelength) if is_live else None
+            self._sim_dark_post_sim9_ro_index = ro_index if dark_flm is not None else None
+            if dark_default:
+                combo = self.ui.cmb_SLM_immediateRO
+                row = combo.findData(ro_index)
+                if row >= 0:
+                    blocked = combo.blockSignals(True)
+                    try:
+                        combo.setCurrentIndex(row)
+                    finally:
+                        combo.blockSignals(blocked)
+                    self._update_immediate_ro_dropdown_tooltip()
 
         def _activation_error(message):
             logger.error("Failed to activate SLM illumination: %s", message)
@@ -1427,19 +1547,17 @@ class SlmFindSampleMixin:
             def _activate():
                 if cancel.is_set():
                     return None
-                result = SimMainWindow._activate_selected_sim_pattern(
-                    controller, ro_index, int(wavelength), cancel_event=cancel
-                )
-                if cancel.is_set():
+                result = apply_pattern(cancel)
+                if cancel.is_set() and dark_flm is None:
                     controller.stop_immediate_live()
                 return result
 
             def _activated(result):
-                if not result or cancel.is_set():
+                if not result or cancel.is_set() or (dark_flm is not None and (
+                    getattr(self, "_sim_stage_position_closing", False) or controller is not self.sim_acquisition_controller
+                )):
                     return
-                self.sim_immediate_live_active = ro_index is not None
-                self.sim_immediate_active_ro_index = ro_index
-                self.sim_immediate_active_wavelength = int(wavelength) if ro_index is not None else None
+                record_active()
 
             SimMainWindow._start_sim_hardware_command(
                 self,
@@ -1450,13 +1568,13 @@ class SlmFindSampleMixin:
             )
             return None
         try:
-            SimMainWindow._activate_selected_sim_pattern(controller, ro_index, int(wavelength))
+            result = apply_pattern()
         except Exception as exc:
             _activation_error(str(exc))
             return False
-        self.sim_immediate_live_active = ro_index is not None
-        self.sim_immediate_active_ro_index = ro_index
-        self.sim_immediate_active_wavelength = int(wavelength) if ro_index is not None else None
+        if dark_default and not result:
+            return False
+        record_active()
         SimMainWindow.update_sim_slm_controls(self)
         return True
 

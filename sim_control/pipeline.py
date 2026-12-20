@@ -50,6 +50,7 @@ import tifffile
 
 from .illumination_na import effective_reconstruction_config, mask_radius_from_running_order_name
 from .models import AcquisitionBatch, DecisionResult, FeatureResult, ReconstructionConfig, ReconstructionResult
+from .sim9_group_tiff import GroupedSim9Tiff
 from .tiff_timing import SIM9_TIMING_KEY, tiff_timing_options
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -197,7 +198,7 @@ def _publish_staged_raw_stack(staging_path: Path, target: Path) -> Path:
     raise FileExistsError(f"{target.name} 以及 _2 到 _{_RAW_STACK_PUBLISH_MAX_SUFFIX} 都已存在")
 
 
-def _publish_raw_stack_exclusively(stack: np.ndarray, target: Path, *, timing=None) -> Path:
+def _publish_raw_stack_exclusively(stack: np.ndarray | GroupedSim9Tiff, target: Path, *, timing=None) -> Path:
     """SIM9 原图独占发布：先写同目录临时文件，再独占地改名成 ``target``，返回实际写出的路径。
 
     - 目标名已被占用（文件或目录）就依次试 ``<stem>_2<suffix>``、``_3``……，到
@@ -217,12 +218,14 @@ def _publish_raw_stack_exclusively(stack: np.ndarray, target: Path, *, timing=No
             mode="w+b", dir=target.parent, prefix=".sim-raw-", suffix=".tmp", delete=False,
         ) as staging:
             staging_path = Path(staging.name)
-            tifffile.imwrite(
-                staging,
-                stack,
-                photometric="minisblack",
-                **tiff_timing_options(timing),
-            )
+            options = tiff_timing_options(timing)
+            if isinstance(stack, GroupedSim9Tiff):
+                # Stream this one complete stack page-by-page to the private
+                # same-directory file without duplicating the image buffer.
+                tifffile.imwrite(staging, stack.iter_pages(), shape=stack.shape, dtype=np.uint16,
+                                 photometric="minisblack", **options)
+            else:
+                tifffile.imwrite(staging, stack, photometric="minisblack", **options)
         staging_complete = True
     finally:
         if staging_path is not None and not staging_complete:
@@ -281,13 +284,16 @@ class RawStackSaveWorker(QObject):
             self.signal_stack_save_failed.emit(task_id, str(exc))
 
     @pyqtSlot(object, str)
-    def slot_save_to_path(self, batch: AcquisitionBatch, path: str) -> None:
+    def slot_save_to_path(self, batch: AcquisitionBatch | GroupedSim9Tiff, path: str) -> None:
         if not str(path or "").strip():
             self.slot_save(batch)
             return
         task_id = str(getattr(batch, "task_id", "") or "")
         try:
-            task_id, stack = self._validated_stack(batch)
+            if isinstance(batch, GroupedSim9Tiff):
+                stack = batch
+            else:
+                task_id, stack = self._validated_stack(batch)
             requested_path = Path(path)
             requested_path.parent.mkdir(parents=True, exist_ok=True)
             # 目标名已被占用时改存 _2、_3……；界面只拿信号里的实际路径显示和打印。

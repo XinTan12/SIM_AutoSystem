@@ -218,6 +218,72 @@ class SaveNumberingWindowTests(unittest.TestCase):
         self.assertEqual(window.sim_save_next_number, 7)
         self.assertEqual(window._reserve_next_sim_save_spec()["number"], 7)
 
+    def test_deferred_raw_reservation_commits_only_after_publication(self):
+        window, _save, _dialogs = self.window()
+        folder = self.root / "raw"
+        folder.mkdir()
+        SimMainWindow._apply_sim_save_settings(window, save_settings(folder), reason="test")
+        wait_scan_done(window)
+
+        failed = window._reserve_next_sim_save_spec(commit_on_publish=True)
+        pending = window._reserve_next_sim_save_spec(commit_on_publish=True)
+        self.assertEqual((failed["number"], pending["number"]), (1, 2))
+        self.assertEqual(window.sim_save_next_number, 1)
+        window._settle_sim_save_reservation(failed)
+        retried = window._reserve_next_sim_save_spec(commit_on_publish=True)
+        self.assertEqual(retried["number"], 1)
+
+        window._assign_sim_raw_save_spec_to_task("retry", retried)
+        window._clear_sim_raw_pending_save_path("retry", published=True)
+        self.assertEqual(window.sim_save_next_number, 2)
+        window._on_main_save_path_start_number_changed(1)
+        window._settle_sim_save_reservation(pending, published=True)
+        self.assertEqual(window.sim_save_next_number, 1)
+        retry = window._reserve_next_sim_save_spec(commit_on_publish=True)
+        later = window._reserve_next_sim_save_spec(commit_on_publish=True)
+        self.assertEqual((retry["number"], later["number"]), (1, 3))
+        window._settle_sim_save_reservation(retry)
+        window._settle_sim_save_reservation(later)
+
+    def test_complete_z_stack_with_report_warning_still_consumes_its_number(self):
+        window, _save, _dialogs = self.window()
+        folder = self.root / "stack"
+        folder.mkdir()
+        SimMainWindow._apply_sim_save_settings(window, save_settings(folder), reason="test")
+        wait_scan_done(window)
+
+        for name, expected in (("1_stack.partial-z3of3.tif", 1), ("1_stack.tif", 2)):
+            spec = window._reserve_next_sim_save_spec(commit_on_publish=True)
+            self.assertEqual(spec["number"], 1)
+            window._assign_sim_raw_save_spec_to_task(name, spec)
+            touch(folder, name)
+            result = types.SimpleNamespace(task_id=name, status="failed", completed_layers=3,
+                                           total_layers=3, output_paths=(folder / name,))
+            with mock.patch.object(SimMainWindow, "poll_sim_stage_position"):
+                window.slot_handle_sim_z_stack_result(result)
+            self.assertEqual(window.sim_save_next_number, expected)
+
+    def test_recovered_complete_autofocus_raw_commits_despite_acquisition_failure(self):
+        window, _save, _dialogs = self.window()
+        folder = self.root / "focus"
+        folder.mkdir()
+        SimMainWindow._apply_sim_save_settings(window, save_settings(folder), reason="test")
+        wait_scan_done(window)
+        spec = window._reserve_next_sim_save_spec(commit_on_publish=True)
+        spec["_raw_recovery_path"] = str(folder / "1_raw.tif")
+        window._assign_sim_raw_save_spec_to_task("capture", spec)
+
+        window.slot_handle_sim_acquisition_status("z_position_completed_batch_preserved", {
+            "task_id": "capture", "output_paths": [str(folder / "other.tif")],
+        })
+        self.assertEqual(window.sim_save_next_number, 1)
+        touch(folder, "1_raw.tif")
+        window.slot_handle_sim_acquisition_status("z_position_completed_batch_preserved", {
+            "task_id": "capture", "output_paths": [spec["_raw_recovery_path"]],
+        })
+        window._clear_sim_raw_pending_save_path("capture")
+        self.assertEqual(window.sim_save_next_number, 2)
+
     def test_reservation_uses_the_recorded_folder_not_the_control(self):
         window, _save, _dialogs = self.window()
         folder = self.root / "recorded"

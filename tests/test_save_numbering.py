@@ -92,6 +92,12 @@ def test_scan_returns_largest_number_of_numbered_tif_files_in_this_level_only(tm
     assert scan_folder_max_number(str(tmp_path)) == ScanResult("ok", 37)
 
 
+def test_preserved_partial_z_stack_does_not_advance_scan(tmp_path):
+    (tmp_path / "5_SIM9.tif").touch()
+    (tmp_path / "6_SIM9.partial-z2of4.tif").touch()
+    assert scan_folder_max_number(tmp_path).max_number == 5
+
+
 def test_scan_empty_folder_is_ok_without_number(tmp_path):
     assert scan_folder_max_number(tmp_path) == ScanResult("ok", None)
 

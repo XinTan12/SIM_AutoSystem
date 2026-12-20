@@ -200,13 +200,15 @@ def test_auto_smooths_each_new_frame_once_and_restores_full_gray_range(live):
     ui.check_auto.setChecked(True)
     first = window._contrast_window
     assert first[0] == pytest.approx(1020.475)
-    assert first[1] == pytest.approx(5074.525)
+    assert first[1] == pytest.approx(5095 + 0.05 * (5095 - first[0]))
     assert window._histogram is histogram
 
     second = frame + 4000
     window.set_frame(second, 30)
     smoothed = window._contrast_window
-    assert smoothed == pytest.approx((first[0] + 1000, first[1] + 1000))
+    # Upper limit expands fully on the first bright frame, no white clipping.
+    assert smoothed == pytest.approx((first[0] + 1000, first[1] + 4000))
+    assert window._lut[second.max()] < 255
     window.set_frame(second, 29)
     window.resize(900, 640)
     ui.button_fit.click()
@@ -418,3 +420,58 @@ def test_histogram_updates_last_changed_shape_without_another_frame(live, monkey
     window.clear_frame()
     assert not window._histogram_timer.isActive()
     assert window._histogram is None
+
+
+def test_sparse_highlights_missed_by_sample_and_percentile(live):
+    _, window = live
+    window.show()
+    window.ui.check_auto.setChecked(True)
+    # The stride-4 sample only sees columns divisible by four.
+    frame = np.full((512, 512), 100, np.uint16)
+    frame[16:24, 9] = 1200
+    frame[24:32, 9] = 2400
+    frame[32:40, 9] = 3600
+    raw = frame.copy()
+    window.set_frame(frame, 30)
+    lut = window._lut
+    assert 0 < lut[1200] < lut[2400] < lut[3600] < 255
+    window.ui.check_auto.setChecked(False)
+    assert int(window._lut[3600]) == int(3600 * 255 / 65535)
+    np.testing.assert_array_equal(frame, raw)
+
+
+def test_first_brighter_frame_preserves_gradient_and_rejects_hot_pixel(live):
+    _, window = live
+    window.show()
+    window.ui.check_auto.setChecked(True)
+    dim = np.tile(np.arange(100, 356, dtype=np.uint16), (256, 1))
+    window.set_frame(dim, 30)
+    bright = dim.copy()
+    bright[2:8, 10:16] = 8000
+    bright[8:14, 10:16] = 12000
+    bright[200, 11] = 65535
+    window.set_frame(bright, 30)
+    lut = window._lut
+    assert 0 < lut[8000] < lut[12000] < 255
+    assert lut[12000] > 220
+    indicator = window.ui.label_max_raw
+    assert "1 / 65,536" in indicator.toolTip()
+    assert indicator.property("atRawLimit")
+    upper = window._contrast_window[1]
+    window.set_frame(dim, 30)
+    assert dim.max() < window._contrast_window[1] < upper
+    assert 150 < window._lut[dim.max()] < 240
+    assert not indicator.property("atRawLimit")
+    assert not indicator.toolTip()
+
+
+def test_full_scale_frame_is_not_black_and_clear_removes_warning(live):
+    _, window = live
+    window.show()
+    window.ui.check_auto.setChecked(True)
+    window.set_frame(np.full((32, 32), 65535, np.uint16), 20)
+    assert window._lut[65535] > 240
+    assert "1,024 / 1,024" in window.ui.label_max_raw.toolTip()
+    window.clear_frame()
+    assert not window.ui.label_max_raw.toolTip()
+    assert not window.ui.label_max_raw.property("atRawLimit")

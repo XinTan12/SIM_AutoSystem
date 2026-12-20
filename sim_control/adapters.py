@@ -1030,6 +1030,24 @@ class _R11CommLib:
         self._check(self.dll.R11_RpcSysGetSerialNum(ctypes.byref(value)), "R11_RpcSysGetSerialNum")
         return int(value.value)
 
+    def get_microcode_identity(self) -> tuple[str, str]:
+        """Read the AN0027AD §§3.17–3.18 microcode identity without changing the board."""
+        get_version = self.dll.R11_RpcMicroGetCodeVersion
+        get_version.argtypes = [ctypes.POINTER(ctypes.c_uint16)]
+        get_version.restype = ctypes.c_int
+        version = (ctypes.c_uint16 * 4)()
+        self._check(get_version(version), "R11_RpcMicroGetCodeVersion")
+
+        get_timestamp = self.dll.R11_RpcMicroGetCodeTimestamp
+        get_timestamp.argtypes = [ctypes.c_char_p, ctypes.c_uint8]
+        get_timestamp.restype = ctypes.c_int
+        stamp = ctypes.create_string_buffer(64)
+        self._check(get_timestamp(stamp, len(stamp)), "R11_RpcMicroGetCodeTimestamp")
+        if not stamp.value:
+            raise HardwareError("R11 did not return its microcode timestamp.")
+        build, svn, minor, major = version
+        return f"{major}.{minor}.{svn}.{build}", stamp.value.decode("ascii", errors="strict")
+
     def get_bitplane_count(self) -> int:
         """读取 repertoire 暴露的 bitplane 总数（决定 ``program_patterns`` 是否合法）。"""
         value = ctypes.c_uint32()
@@ -1291,7 +1309,9 @@ class NIDaqAdapter:
             logger.debug("Failed to list NI-DAQmx port0 outputs.", exc_info=True)
             return []
 
-    def play_waveform(self, device_name: str, plan: WaveformPlan, stop_event: Any | None = None) -> None:
+    def play_waveform(
+        self, device_name: str, plan: WaveformPlan, stop_event: Any | None = None, *, strict_stop: bool = False,
+    ) -> None:
         """用 NI-DAQmx 输出 packed port0 uint32 波形。
 
         副作用：
@@ -1320,6 +1340,8 @@ class NIDaqAdapter:
                 # 4) 单通道 stream writer：禁用 auto_start，必须显式 ``task.start()`` 才输出。
                 writer = DigitalSingleChannelWriter(task.out_stream, auto_start=False)
                 writer.write_many_sample_port_uint32(plan.packed_port_values.astype(np.uint32, copy=False))
+                if strict_stop and stop_event is not None and stop_event.is_set():
+                    return
                 task.start()
                 # 5) 计算等待超时：至少 5 秒，且不少于波形时长 + 2 秒安全余量。
                 deadline = time.monotonic() + max(5.0, plan.duration_s + 2.0)
@@ -1328,7 +1350,9 @@ class NIDaqAdapter:
                     if stop_event is not None and stop_event.is_set():
                         try:
                             task.stop()
-                        except Exception:
+                        except Exception as exc:
+                            if strict_stop:
+                                raise HardwareError(f"定时 DIO 停止未确认: {exc}") from exc
                             logger.warning("Failed to stop NI task after stop_event was set.", exc_info=True)
                         return
                     # 5b) 任务正常结束 → 直接 return。
@@ -1378,14 +1402,18 @@ class NIDaqAdapter:
 
     def write_aotf_static(
         self, device_name: str, *, off_mask: int, mask: int, off_voltage: float, voltage: float,
-        cancel_event: Event | None = None,
+        cancel_event: Event | None = None, gates_only: bool = False,
     ) -> bool:
-        """Keep Live AO0 and port0 in the same bounded NI child process."""
+        """Keep AO0 and the selected digital lines in the same bounded NI child process."""
         if not self._available:
             raise HardwareError("nidaqmx is not available; cannot set AOTF outputs.")
+        if os.name == "nt":
+            from .ni_formal_aotf import ensure_formal_worker_released
+
+            ensure_formal_worker_released()
         return self._immediate_port.write_aotf(
             device_name, off_mask=off_mask, mask=mask, off_voltage=off_voltage, voltage=voltage,
-            cancel_event=cancel_event,
+            cancel_event=cancel_event, gates_only=gates_only,
         )
 
     def aotf_static_alive(self, device_name: str) -> bool:
@@ -1415,6 +1443,20 @@ class NIDaqAdapter:
         self, device_name: str, plan: WaveformPlan, *, off_mask: int, off_voltage: float,
         voltage: float, stop_event: Event | None = None,
     ) -> None:
+        """Isolate formal Windows NI calls from the long-lived camera/SLM process."""
+        if os.name == "nt":
+            from .ni_formal_aotf import run_formal_aotf
+
+            run_formal_aotf(device_name, plan, off_mask=off_mask, off_voltage=off_voltage,
+                            voltage=voltage, stop_event=stop_event)
+        else:
+            self._play_aotf_waveform_in_driver(device_name, plan, off_mask=off_mask, off_voltage=off_voltage,
+                                               voltage=voltage, stop_event=stop_event)
+
+    def _play_aotf_waveform_in_driver(
+        self, device_name: str, plan: WaveformPlan, *, off_mask: int, off_voltage: float,
+        voltage: float, stop_event: Event | None = None,
+    ) -> None:
         """Pre-set and hold AO0 through existing hardware-clocked exposure pulses."""
         if not self._available:
             raise HardwareError("nidaqmx is not available; cannot play AOTF waveforms.")
@@ -1424,27 +1466,70 @@ class NIDaqAdapter:
         check_aotf_voltage(voltage)
         if stop_event is not None and stop_event.is_set():
             return
+        faults: list[tuple[str, Exception]] = []
+
+        def attempt(phase, operation):
+            try:
+                with command_stage(f"AOTF NI · {phase}"):
+                    return True, operation()
+            except Exception as exc:
+                faults.append((phase, exc))
+                return False, None
+
+        def gate_off(phase):
+            created, task = attempt(f"{phase} · 创建 DO 任务", nidaqmx.Task)
+            if not created:
+                return False
+            confirmed = False
+            try:
+                configured, _ = attempt(f"{phase} · 配置 port0", lambda: task.do_channels.add_do_chan(
+                    f"{device_name}/port0", line_grouping=LineGrouping.CHAN_FOR_ALL_LINES,
+                ))
+                if configured:
+                    confirmed, _ = attempt(f"{phase} · 写入门控关断", lambda: _write_sample(task, off_mask))
+            finally:
+                released, _ = attempt(f"{phase} · 释放 DO 任务", task.close)
+            return confirmed and released
+
         try:
             with ni_driver_access():
-                # The native driver reservation spans the whole handoff. The
-                # timed DO task cannot coexist with the preliminary static DO task.
-                self._write_aotf_port_mask(device_name, off_mask)
-                with nidaqmx.Task() as ao_task:
-                    ao_task.ao_channels.add_ao_voltage_chan(f"{device_name}/ao0", min_val=0.0, max_val=5.0)
+                # One native reservation covers the whole transaction. Do not
+                # arm AO0 before the initial gate write *and task release*.
+                if gate_off("采集前关门控"):
                     try:
-                        _write_ao(ao_task, voltage)
                         if stop_event is None or not stop_event.is_set():
-                            self.play_waveform(device_name, plan, stop_event=stop_event)
+                            created, ao = attempt("创建 AO0 任务", nidaqmx.Task)
+                            if created:
+                                try:
+                                    configured, _ = attempt("配置 AO0", lambda: ao.ao_channels.add_ao_voltage_chan(
+                                        f"{device_name}/ao0", min_val=0.0, max_val=5.0,
+                                    ))
+                                    if configured:
+                                        try:
+                                            ready, _ = attempt("预置 AO0", lambda: _write_ao(ao, voltage))
+                                            if ready and (stop_event is None or not stop_event.is_set()):
+                                                attempt("播放定时 DIO 曝光波形", lambda: self.play_waveform(
+                                                    device_name, plan, stop_event=stop_event, strict_stop=True,
+                                                ))
+                                        finally:
+                                            attempt("AO0 写关光电压", lambda: _write_ao(ao, off_voltage))
+                                finally:
+                                    attempt("释放 AO0 任务", ao.close)
                     finally:
-                        # Try both output clears even if the first one fails.
-                        try:
-                            self._write_aotf_port_mask(device_name, off_mask)
-                        finally:
-                            _write_ao(ao_task, off_voltage)
+                        # Never create another on-demand DO task while the AO
+                        # task is intentionally still open. Even if AO blanking
+                        # or release fails, independently attempt the safe mask.
+                        gate_off("采集后关门控")
         except Exception as exc:
-            if isinstance(exc, HardwareError):
-                raise
-            raise HardwareError(f"Failed to play or clear AOTF waveform: {exc}") from exc
+            faults.append(("NI 驱动访问或释放", exc))
+        if faults:
+            details = "\n".join(
+                f"AOTF NI · {device_name} · {phase}: {exc}" for phase, exc in faults
+            )
+            first_failure = faults[0][1]
+            # Keep the first native traceback and every failed cleanup stage.
+            logger.error("%s", details, exc_info=(type(first_failure), first_failure, first_failure.__traceback__))
+            raise HardwareError(details) from first_failure
 
     def set_all_low(self, device_name: str) -> None:
         """把 port0 一次性写 0，确保所有 SIM TTL 归位低电平。
@@ -2413,6 +2498,18 @@ class FusionBtCameraAdapter:
             self._camera_config.timeout_ms,
             int(frame_count * max(exposure_us / 1000.0 + 50.0, 10.0) + 1000.0),
         )
+        def transferred_count(transfer):
+            raw_count = int(transfer.nFrameCount)
+            # A continuous SIM9 snapshot owns exactly one slot per planned
+            # trigger. Do not publish ring-buffer data after a native overrun.
+            if frame_count > 9 and raw_count > frame_count:
+                newest = getattr(transfer, "nNewestFrameIndex", "unavailable")
+                raise HardwareError(
+                    f"DCAM reported {raw_count} frames for a {frame_count}-frame "
+                    f"continuous capture (newest slot: {newest}); frame order is unverified."
+                )
+            return min(max(raw_count, 0), frame_count)
+
         started_at = time.monotonic()
         # 2) 主循环：直到拿够 frame_count 帧。
         while captured < frame_count:
@@ -2423,7 +2520,7 @@ class FusionBtCameraAdapter:
             transfer = self._dcam_camera.cap_transferinfo()
             if transfer is False:
                 raise HardwareError(f"Failed to query DCAM transfer info: {self._dcam_camera.lasterr().name}")
-            transferred = min(max(int(transfer.nFrameCount), 0), frame_count)
+            transferred = transferred_count(transfer)
             if transferred > captured:
                 while captured < transferred:
                     captured += 1
@@ -2457,7 +2554,7 @@ class FusionBtCameraAdapter:
                 transfer = self._dcam_camera.cap_transferinfo()
                 if transfer is False:
                     raise HardwareError(f"Failed to query DCAM transfer info: {self._dcam_camera.lasterr().name}")
-                transferred = min(max(int(transfer.nFrameCount), 0), frame_count)
+                transferred = transferred_count(transfer)
                 # 2g) 期间已有新帧到达 → 继续主循环 emit 它们。
                 if transferred > captured:
                     continue
@@ -2561,6 +2658,14 @@ class KopinSlmAdapter:
 
     def connection_info(self) -> dict[str, Any]:
         return dict(self._device_info)
+
+    def read_wrap_hardware_identity(self) -> dict[str, int | str]:
+        """Read fresh serial/microcode identity for a real wrap certification."""
+        if not self._device_open:
+            raise HardwareError("Connect to an SLM before reading its hardware identity.")
+        serial = self._sdk.get_serial_number()
+        version, timestamp = self._sdk.get_microcode_identity()
+        return {"serial_number": serial, "microcode_version": version, "microcode_timestamp": timestamp}
 
     def read_repertoire_name(self) -> str:
         """Read the current board name through R11 rather than the connect cache."""

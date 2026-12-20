@@ -17,10 +17,13 @@ if __name__ == "__main__":
     raise SystemExit(_microfluidics_main())
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import sys
 from PyQt5.QtCore import (
     QEvent,
     QMetaObject,
+    QSettings,
+    QSignalBlocker,
     QObject,
     QSize,
     QThread,
@@ -55,6 +58,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import CellSorting_ui
 from sim_control.main_window import SimMainWindow
+from sim_control.sim9_group_tiff import MAX_SIM9_GROUPS
 from sim_control.main_window.helpers import (
     _ConnectWorker,
     _GuiCallbackBridge,
@@ -74,6 +78,14 @@ def _collect_system_param_keys() -> tuple[str, ...]:
 
 
 _SYSTEM_PARAM_KEYS = _collect_system_param_keys()
+_DEFAULT_SMC_PORT = "COM10"
+_SMC_PORT_SETTING = "hardware/smc_port"
+
+
+def _smc_port_preferences() -> QSettings:
+    # Physical serial names are local to this Windows profile; experiment
+    # import/export must not change which device the Connect button targets.
+    return QSettings("SIM_AutoSystem", "SIM-Microfluidics")
 
 
 def _microfluidics_settings_errors(raw) -> list[str]:
@@ -221,6 +233,146 @@ class MainWindow(SimMainWindow):
         setup_scrollable_cellsorting_ui(
             self, self.ui, after_setup=lambda: self._setup_sim_panel(self.ui.panel_sim)
         )
+        self._install_sim9_group_count()
+
+    def _install_config_menu(self):
+        super()._install_config_menu()
+        menu = self._config_menu_button.menu()
+        menu.addSeparator()
+        action = menu.addAction("导出 SIM9 回卷验收信息…", self._export_sim9_wrap_context)
+        action.setObjectName("actionExportSlmWrapContext")
+
+    def _export_sim9_wrap_context(self):
+        from sim_control.slm_wrap_context import export_wrap_context, read_wrap_context
+
+        title = "SIM9 回卷验收：只读导出"
+        controller = self.sim_acquisition_controller
+        if controller is None or controller.backend.simulation_mode or not self.sim_slm_connected:
+            qw.QMessageBox.information(self, title, "请先连接实机 SLM；不需要连接相机或开启激光。")
+            return
+        if (self._sim_runtime_busy() or self._immediate_live_active_or_pending()
+                or self._slm_stop_failed()):
+            qw.QMessageBox.information(self, title, "请待当前任务结束并确认 Live Laser 关光，再导出。")
+            return
+        try:
+            profile = controller.require_slm_repertoire()
+        except Exception as error:
+            qw.QMessageBox.warning(self, title, str(error))
+            return
+        directory = qw.QFileDialog.getExistingDirectory(self, "选择验收导出目录")
+        if not directory:
+            return
+        if (self.sim_acquisition_controller is not controller or self._sim_runtime_busy()
+                or self._immediate_live_active_or_pending() or self._slm_stop_failed()):
+            qw.QMessageBox.warning(self, title, "设备状态已改变，请重新导出。")
+            return
+        config = deepcopy(self.sim_app_config)
+        if config.daq != controller.daq_config:
+            qw.QMessageBox.warning(self, title, "DAQ 线位尚未同步，暂不导出。")
+            return
+        # The diagnostic and reference read the same saved camera/timing snapshot.
+        # The reference remains non-qualifying; it is not an optical or TTL measurement.
+        immediate = set(controller._immediate_ro_indices)
+
+        def export():
+            payload = read_wrap_context(
+                controller.slm_adapter, profile, config.daq, config.timing,
+                wavelength_nm=int(config.selected_laser_nm), exposure_us=int(config.camera.exposure_us),
+                immediate_indices=immediate,
+            )
+            return str(export_wrap_context(directory, payload))
+
+        def success(folder):
+            if not getattr(self, '_sim_stage_position_closing', False):
+                qw.QMessageBox.information(
+                    self, title, f"已保存只读信息和 18/45 触发参考：\n{folder}\n"
+                    "参考不是实测。请在 DAQ 页运行无激光回卷验收，并另行记录实际光学相位。",
+                )
+
+        def error(detail):
+            if not getattr(self, '_sim_stage_position_closing', False):
+                qw.QMessageBox.warning(self, title, str(detail))
+
+        if not self._start_sim_hardware_command(export, success, error, "SLM wrap read-only export"):
+            qw.QMessageBox.information(self, title, "硬件命令仍在执行，请稍后再导出。")
+
+    def _install_sim9_group_count(self):
+        """Add the manual burst control only to the microfluidics panel."""
+        ui = self.ui
+        grid = ui.layout_sim_acquisition_actions
+        button = ui.btn_sim9_acquire
+        self._sim9_idle_button_text = button.text()
+        row, column, row_span, column_span = grid.getItemPosition(grid.indexOf(button))
+        grid.removeWidget(button)
+        action_row = qw.QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.addWidget(button, 1)
+        ui.lbl_sim9_group_count = qw.QLabel("Groups", button.parentWidget())
+        ui.lbl_sim9_group_count.setObjectName("lbl_sim9_group_count")
+        ui.spin_sim9_group_count = qw.QSpinBox(button.parentWidget())
+        ui.spin_sim9_group_count.setObjectName("spin_sim9_group_count")
+        ui.spin_sim9_group_count.setRange(1, MAX_SIM9_GROUPS)
+        ui.spin_sim9_group_count.setValue(1)
+        ui.spin_sim9_group_count.setKeyboardTracking(False)
+        ui.lbl_sim9_group_count.setBuddy(ui.spin_sim9_group_count)
+        ui.spin_sim9_group_count.valueChanged.connect(self._sync_sim9_group_count_enabled)
+        action_row.addWidget(ui.lbl_sim9_group_count)
+        action_row.addWidget(ui.spin_sim9_group_count)
+        grid.addLayout(action_row, row, column, row_span, column_span)
+
+    def _sync_sim9_group_count_enabled(self, _value=None):
+        count = getattr(self.ui, "spin_sim9_group_count", None)
+        if count is None:
+            return
+        z_scan = getattr(self.sim_app_config, "z_scan", None)
+        z_enabled = bool(getattr(z_scan, "enabled", False))
+        batch = getattr(self, "_sim9_batch", None)
+        busy = (
+            getattr(self, "sim_acquisition_in_progress", False)
+            or batch is not None
+            or getattr(self, "_sim_stage_position_closing", False)
+        )
+        count.setEnabled(not (z_enabled or busy))
+        backend = getattr(self.sim_app_config, "backend", None)
+        real_multi = count.value() > 1 and getattr(backend, "simulation_mode", True) is False
+        label = self.ui.lbl_sim9_group_count
+        if real_multi:
+            from sim_control.slm_wrap_qualification import SLM_WRAP_CERTIFICATE
+            label.setText("Groups · 实验" if not SLM_WRAP_CERTIFICATE.is_file() else "Groups")
+        else:
+            label.setText("Groups")
+        label.setToolTip("无实测验收时按实验模式保存，SLM 换组相位未经验证。" if real_multi else "")
+        count.setToolTip(
+            "Z-Scan supports one SIM9 group per click. Disable Z-Scan to edit the group count."
+            if z_enabled else (
+                "Use one NI waveform and save one TIFF (5 groups = 45 pages). "
+                "Without measured qualification the wrap phase is unverified and tagged in the TIFF. "
+                "Image size can limit the group count."
+            )
+        )
+        button = self.ui.btn_sim9_acquire
+        if batch is not None:
+            writing = batch.phase == "writing"
+            button.setText(
+                "正在保存…" if writing else
+                f"停止连拍（{batch.total * 9} 帧）"
+            )
+            button.setEnabled(not (
+                writing or batch.cancelled or getattr(self, "_sim_stage_position_closing", False)
+            ))
+            self._sim9_batch_button_override = True
+        elif getattr(self, "_sim9_batch_button_override", False):
+            button.setText(self._sim9_idle_button_text)
+            button.setEnabled(not getattr(self, "_sim_stage_position_closing", False))
+            self._sim9_batch_button_override = False
+
+    def update_sim_camera_action_buttons(self):
+        super().update_sim_camera_action_buttons()
+        self._sync_sim9_group_count_enabled()
+
+    def on_main_zscan_setting_changed(self, *args):
+        super().on_main_zscan_setting_changed(*args)
+        self._sync_sim9_group_count_enabled()
 
     def _init_system_display(self):
         """高速相机显示定时器（原 __init__ 里的这一段）。"""
@@ -244,6 +396,8 @@ class MainWindow(SimMainWindow):
         self.ui.btn_refresh.clicked.connect(self.btn_refresh_camera_function)           # 刷新单片机和相机接口的按钮连接    
         self.ui.spb_pixelWidth.valueChanged.connect(self.spb_ROI_value_changed_function)#相机ROI设置宽必须为8的倍数，高必须为2的倍数
         self.ui.spb_pixelHeight.valueChanged.connect(self.spb_ROI_value_changed_function)
+        self.ui.cmb_singleChip.setPlaceholderText("选择串口")
+        self.ui.cmb_singleChip.activated[str].connect(self._remember_smc_port_selection)
         self.ui.grp_videoSave_2.setVisible(False)
 
         """fastCamare保存视频模块"""
@@ -414,6 +568,7 @@ class MainWindow(SimMainWindow):
         self._legacy_camera_refresh_worker = None
         self._legacy_camera_refresh_bridge = None
         self._mcu_stop_pending = None
+        self._mcu_connected_thread = None
         self._mcu_stop_bridge = None
         #sCMOS 连接按钮初始化
         "sCMOS图像处理的相关参数预设"
@@ -612,7 +767,8 @@ class MainWindow(SimMainWindow):
         try:
             # Hardware Connection 模块
             ui.cmb_fastCamera.setCurrentIndex(parsed['cmb_fastCamera'])
-            ui.cmb_singleChip.setCurrentIndex(parsed['cmb_singleChip'])
+            # Legacy config stores only an unstable row index. The SMC Port
+            # is restored by name in the serial discovery callback instead.
             ui.spb_ringBufferCapacity.setValue(parsed['spb_ringBufferCapacity'])
             # Camera Settings 模块 Fast Camera
             ui.spb_pixelWidth.setValue(parsed['spb_pixelWidth'])
@@ -1132,6 +1288,37 @@ class MainWindow(SimMainWindow):
             self.ui.btn_collectedROI_view.setStyleSheet("background-color: #E7DDFF")   
 
     # Hardvare Connection 模块
+    def _remember_smc_port_selection(self, port_name):
+        """Only an explicit selection replaces the remembered serial name."""
+        if _window_closing(self) or not port_name or port_name not in self.portName:
+            return
+        settings = _smc_port_preferences()
+        settings.setValue(_SMC_PORT_SETTING, port_name)
+        settings.sync()
+        if settings.status() != QSettings.NoError:
+            print("未能保存 SMC Port 选择。")
+
+    def _apply_smc_port_choices(self, port_names):
+        # An already opening/connected serial session keeps its UI choice.
+        if _window_closing(self) or self.MCUTriggerThread is not None:
+            return
+        names = list(dict.fromkeys(port_names))
+        self.portName = names
+        combo = self.ui.cmb_singleChip
+        previous = _smc_port_preferences().value(_SMC_PORT_SETTING, "", type=str).strip()
+        available = {name.upper(): index for index, name in enumerate(names)}
+        index = available.get(previous.upper(), available.get(_DEFAULT_SMC_PORT, -1))
+        # A provisional default/blank selection must not overwrite a missing
+        # remembered device. A user can explicitly select a new port at any time.
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItems(names)
+            combo.setCurrentIndex(index)
+        combo.setToolTip(
+            f"上次选择的 {previous} 当前不可用。" if previous and previous.upper() not in available
+            else "仅选择串口，不会自动连接。"
+        )
+
     def btn_refresh_camera_function(self):
         """扫描并更新串口列表及旧版 MindVision 相机列表。
 
@@ -1158,10 +1345,13 @@ class MainWindow(SimMainWindow):
             # 的设备枚举把主线程拖住；结果只在 GUI 回调中写控件。
             available_ports = QSerialPortInfo.availablePorts()
             port_names = [port.portName() for port in available_ports]
-            return {
-                "ports": port_names,
-                "cameras": list(mvsdk.CameraEnumerateDevice()),
-            }
+            try:
+                cameras = list(mvsdk.CameraEnumerateDevice())
+            except Exception as exc:
+                # The independent SMC serial choices remain usable without
+                # a responding optional legacy Fast Camera.
+                return {"ports": port_names, "cameras": [], "camera_error": str(exc)}
+            return {"ports": port_names, "cameras": cameras}
 
         thread = QThread()
         worker = _ConnectWorker(_enumerate_devices)
@@ -1171,15 +1361,12 @@ class MainWindow(SimMainWindow):
 
         def _success(payload):
             payload = dict(payload or {})
-            new_ports = list(payload.get("ports", []))
-            if len(self.portName) != len(new_ports) or set(self.portName) != set(new_ports):
-                self.portName = new_ports
-                self.ui.cmb_singleChip.clear()
-                self.ui.cmb_singleChip.addItems(self.portName)
+            MainWindow._apply_smc_port_choices(self, payload.get("ports", ()))
 
             self.cameraList = list(payload.get("cameras", []))
             if not self.cameraList:
-                print("No camera was found!")
+                message = payload.get("camera_error")
+                print(f"高速相机枚举失败: {message}" if message else "No camera was found!")
                 return
             for camera_info in self.cameraList:
                 try:
@@ -1268,6 +1455,9 @@ class MainWindow(SimMainWindow):
             return
         #选择相机
         index = self.ui.cmb_fastCamera.currentIndex()
+        if not 0 <= index < len(self.cameraList):
+            print("未找到可用高速相机；MCU 串口连接不受影响。")
+            return
         camera_info = self.cameraList[index]
         #读取相机参数
         camera_para = {} 
@@ -1394,6 +1584,7 @@ class MainWindow(SimMainWindow):
         if self._mcu_stop_pending is thread:
             return
         self._mcu_stop_pending = thread
+        self._mcu_connected_thread = None
         bridge_parent = self if isinstance(self, QObject) else None
         bridge = _GuiCallbackBridge(
             on_finished=lambda t=thread: MainWindow._on_mcu_finished(self, t),
@@ -1455,14 +1646,19 @@ class MainWindow(SimMainWindow):
             return
         if self.MCUTriggerThread is not None:
             return
+        port_name = self.ui.cmb_singleChip.currentText().strip()
+        if not port_name:
+            qw.QMessageBox.warning(self, "SMC Port", "请先选择可用的 SMC 串口。")
+            return
         #单片机串口的参数设置
         self.MCU_parameter = {}
-        self.MCU_parameter['comPort'] = self.ui.cmb_singleChip.currentText()
+        self.MCU_parameter['comPort'] = port_name
         self.MCU_parameter['baud']  = "115200"
         self.MCU_parameter['data']  = "8"  
         self.MCU_parameter['stop']  = "1"
         self.MCU_parameter['check'] = "0"
         #创建单片机控制子线程的类
+        self._mcu_connected_thread = None
         self.MCUTriggerThread = MCUTriggerThread.MCUTriggerThread()
         #连接打开串口的信号和槽函数
         self.MCUTriggerThread.worker.signal_btn_portConnect.connect(self.MCUTriggerThread.worker.slot_btn_portConnect)
@@ -1480,12 +1676,13 @@ class MainWindow(SimMainWindow):
         #Release+Sort信号连接
         self.signal_btn_triggerReleaseSort.connect(self.MCUTriggerThread.worker.slot_btn_triggerReleaseSort)
         self.MCUTriggerThread.worker.signal_btn_triggerReleaseSort_finish.connect(self.slot_btn_triggerReleaseSort_finish)
-        #启动单片机子线程
-        self.MCUTriggerThread.start()
-        self.MCUTriggerThread.worker.signal_btn_portConnect.emit(self.MCU_parameter)
-        self.update_image_processing_para()#调用一次参数
-        #连接单片机trigger参数发送的信号
+        # 把目前界面上的毫秒参数排在打开串口之前；这一步不需要高速相机，
+        # 并且 MCU 就绪通知不会早于这份参数。
         self.signal_updataMCURecevieParameter.connect(self.MCUTriggerThread.worker.slot_MCU_updata_receive_parameter)
+        self.MCUTriggerThread.start()
+        self.updata_MCU_tirgger_para()
+        self.MCUTriggerThread.worker.signal_btn_portConnect.emit(self.MCU_parameter)
+        self.update_image_processing_para()
         #连接关闭视频保存模式的函数
         self.MCUTriggerThread.worker.signal_closeVideoSavingModel.connect(self.slot_closeVideoSavingModel)
         #连接手动rinse微流控管道的按钮
@@ -1581,20 +1778,43 @@ class MainWindow(SimMainWindow):
         self.ui.spb_frameRate.setEnabled(True)
 
     #按钮状态
+    @staticmethod
+    def _mcu_manual_ready(window):
+        thread = getattr(window, "MCUTriggerThread", None)
+        return bool(
+            thread is not None and thread is getattr(window, "_mcu_connected_thread", None)
+            and thread is not getattr(window, "_mcu_stop_pending", None)
+            and thread.isRunning() and not _window_closing(window)
+        )
+
+    @staticmethod
+    def _mcu_signal_is_current(window):
+        thread = getattr(window, "MCUTriggerThread", None)
+        if thread is None or thread is getattr(window, "_mcu_stop_pending", None):
+            return False
+        sender = getattr(window, "sender", None)
+        return not callable(sender) or sender() is getattr(thread, "worker", None)
+
     @pyqtSlot(object)
     def slot_btn_portConnect_MCU_state(self, state):
         """单片机串口状态槽函数"""
         """单片机连接正确自动启动相机连接功能"""
-        print("单片机串口打开状态",state)
-        if state == 1 and _window_closing(self):
-            # 关窗期间迟到的“已连接”：不自动连高速相机，也不再放开触发按钮
+        print("单片机串口打开状态", state)
+        if _window_closing(self) or not MainWindow._mcu_signal_is_current(self):
             return
-        
-        if state == 0: #提示错误
-            qw.QMessageBox.warning(self,'错误信息','串口已被占用，打开失败')
+        if state in (0, 2):
+            self._mcu_connected_thread = None
+            for button in (self.ui.btn_triggerCapture, self.ui.btn_triggerRelease, self.ui.btn_triggerReleaseSort):
+                button.setEnabled(False)
+            if state == 0:
+                qw.QMessageBox.warning(self, "错误信息", "MCU 串口打开失败，请检查所选串口及占用。")
         elif state == 1:
-            #COM口连接没问题启动相机连接程序
-            self.connection_camera_function()            
+            self._mcu_connected_thread = self.MCUTriggerThread
+            # 高速相机可选。连接失败不能截断已就绪的 MCU 界面。
+            try:
+                self.connection_camera_function()
+            except Exception as exc:
+                print(f"高速相机连接失败，MCU 保持就绪：{exc}")
             self.ui.btn_portConnect.setStyleSheet("background-color: #4EEE94")
             self.ui.cmb_fastCamera.setEnabled(False)
             self.ui.cmb_singleChip.setEnabled(False)
@@ -2116,18 +2336,19 @@ class MainWindow(SimMainWindow):
     # Trigger Control 模块
     def btn_triggerCapture_function(self):
         """"Trigger信号相关函数"""
-        if _window_closing(self):
+        if not MainWindow._mcu_manual_ready(self):
             return
         #self.ui.btn_triggerCapture.setEnabled(False)
         self.signal_btn_triggerCapture.emit()
 
     @pyqtSlot()
-    def slot_btn_triggerCapture_finish(self):   
-        self.ui.btn_triggerCapture.setEnabled(True)
+    def slot_btn_triggerCapture_finish(self):
+        if MainWindow._mcu_signal_is_current(self):
+            self.ui.btn_triggerCapture.setEnabled(MainWindow._mcu_manual_ready(self))
 
     def btn_triggerReleaseSort_function(self):
         """"Trigger信号相关函数"""
-        if _window_closing(self):
+        if not MainWindow._mcu_manual_ready(self):
             return
         # 禁用按钮，防止重复点击
         self.ui.btn_triggerReleaseSort.setEnabled(False)
@@ -2135,11 +2356,12 @@ class MainWindow(SimMainWindow):
 
     @pyqtSlot()
     def slot_btn_triggerReleaseSort_finish(self):
-        self.ui.btn_triggerReleaseSort.setEnabled(True)
+        if MainWindow._mcu_signal_is_current(self):
+            self.ui.btn_triggerReleaseSort.setEnabled(MainWindow._mcu_manual_ready(self))
 
     def btn_triggerRelease_function(self):# 默认值为0，表示仅仅进行release Trigger
         """"Release信号相关函数"""
-        if _window_closing(self):
+        if not MainWindow._mcu_manual_ready(self):
             return
         # 禁用按钮，防止重复点击
         self.ui.btn_triggerRelease.setEnabled(False)
@@ -2147,7 +2369,8 @@ class MainWindow(SimMainWindow):
 
     @pyqtSlot()
     def slot_btn_triggerRelease_finish(self):
-        self.ui.btn_triggerRelease.setEnabled(True)
+        if MainWindow._mcu_signal_is_current(self):
+            self.ui.btn_triggerRelease.setEnabled(MainWindow._mcu_manual_ready(self))
 
     @pyqtSlot()
     def slot_btn_triggerFunction_function(self):

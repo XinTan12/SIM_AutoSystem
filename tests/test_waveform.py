@@ -330,3 +330,65 @@ class WaveformValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_continuous_sim9_waveform_uniform_and_dark():
+    import numpy as np
+
+    from sim_control.models import DaqLineConfig, TimingConfig
+    from sim_control.waveform import NIDaqWaveformBuilder, build_formal_sim9_waveform, parse_line_name
+
+    daq = DaqLineConfig()
+    plan = build_formal_sim9_waveform(
+        NIDaqWaveformBuilder(), daq_config=daq, timing=TimingConfig(inter_frame_gap_us=500),
+        laser_wavelength_nm=561, exposure_us=1000, group_count=5, slm_wrap_guard_us=1900,
+    )
+    packed = plan.packed_port_values
+    assert packed[0] == packed[-1] == 0
+
+    def edges(role):
+        mask = 1 << parse_line_name(getattr(daq, role))[2]
+        state = ((packed & mask) != 0).astype(np.int8)
+        delta = np.diff(state)
+        return np.flatnonzero(delta == 1) + 1, np.flatnonzero(delta == -1) + 1
+
+    assert [edge.tolist() for edge in edges("slm_enable_line")] == [[1], [len(packed) - 1]]
+    cam_start, cam_end = edges("camera_trigger_line")
+    trigger, trigger_end = edges("slm_trigger_line")
+    finish, finish_end = edges("slm_finish_line")
+    assert len(cam_start) == len(cam_end) == len(trigger) == len(finish) == 45
+    np.testing.assert_array_equal(np.diff(cam_start), [3200] * 44)
+    np.testing.assert_array_equal(cam_end - cam_start, [1000] * 45)
+    np.testing.assert_array_equal(cam_start - trigger, [300] * 45)
+    np.testing.assert_array_equal(finish, cam_end)
+    np.testing.assert_array_equal(finish_end - finish, [50] * 45)
+    np.testing.assert_array_equal(trigger_end - trigger, [50] * 45)
+    for actual, expected in zip(edges("laser_561_line"), (cam_start, cam_end)):
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_continuous_sim9_rejects_missing_guard_and_oversized_waveform():
+    import pytest
+
+    from sim_control.models import DaqLineConfig, TimingConfig
+    from sim_control.waveform import NIDaqWaveformBuilder, build_formal_sim9_waveform
+
+    kwargs = dict(daq_config=DaqLineConfig(), timing=TimingConfig(), laser_wavelength_nm=561,
+                  exposure_us=10_000_000, group_count=5)
+    with pytest.raises(ValueError, match="wrap guard"):
+        build_formal_sim9_waveform(NIDaqWaveformBuilder(), **kwargs)
+    with pytest.raises(ValueError, match="budget"):
+        build_formal_sim9_waveform(NIDaqWaveformBuilder(), slm_wrap_guard_us=2000, **kwargs)
+
+
+def test_continuous_sim9_certified_guard_does_not_round_down():
+    from sim_control.models import DaqLineConfig, TimingConfig
+    from sim_control.waveform import NIDaqWaveformBuilder, build_formal_sim9_waveform
+
+    plan = build_formal_sim9_waveform(
+        NIDaqWaveformBuilder(), daq_config=DaqLineConfig(),
+        timing=TimingConfig(sample_rate_hz=400_000, inter_frame_gap_us=1000),
+        laser_wavelength_nm=561, exposure_us=1000, group_count=2, slm_wrap_guard_us=1901,
+    )
+    assert plan.metadata["inter_frame_gap_samples"] == 761
+    assert plan.metadata["inter_frame_gap_samples"] * 1_000_000 >= 1901 * plan.sample_rate_hz

@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+from sim_control.main_window import post_sim9_pattern
+
 import copy
 from PyQt5.QtCore import QObject, QThread, Qt, QTimer
 import PyQt5.QtWidgets as qw
 
+from sim_control.button_style import set_confirmed_button_style
 from sim_control.sim_camera_presets import (
     DEFAULT_SIM_CAMERA_SIZE,
     SIM_CAMERA_SIZE_PRESETS,
@@ -281,7 +284,8 @@ class CameraPreviewMixin:
         has_devices = bool(self.sim_available_cameras)
         single_capture = SimMainWindow._single_capture_camera_busy(self)
         camera_fault = getattr(self, "_single_capture_camera_fault", False)
-        busy = (self.sim_acquisition_in_progress or single_capture or getattr(self, "_zscan_move_in_progress", False)
+        busy = (getattr(self, "_sim9_batch", None) is not None or self.sim_acquisition_in_progress
+                or single_capture or getattr(self, "_zscan_move_in_progress", False)
                 or SimMainWindow._widefield_cleanup_pending(self))
         connecting = getattr(self, "_cam_connect_thread", None) is not None
         disconnecting = (
@@ -306,9 +310,7 @@ class CameraPreviewMixin:
         self.ui.btn_sCMOS_connection.setText(
             "Disconnect SIM Camera" if self.sim_camera_connected else "Connect SIM Camera"
         )
-        self.ui.btn_sCMOS_connection.setStyleSheet(
-            "background-color: #4EEE94" if self.sim_camera_connected else "background-color: #E1E1E1"
-        )
+        set_confirmed_button_style(self.ui.btn_sCMOS_connection, self.sim_camera_connected)
         camera_transition = connecting or disconnecting or closing
         if self.sim_camera_connected:
             live_enabled = (
@@ -476,6 +478,7 @@ class CameraPreviewMixin:
         wavelength_changed = new_wavelength != old_wavelength
 
         if wavelength_changed:
+            post_sim9_pattern.cancel(self)
             # 旧光源已关闭，按新波长过滤图案。选择正式 RO 不会点灯。
             refresh_dropdown = getattr(self, "refresh_immediate_ro_dropdown", None)
             if callable(refresh_dropdown):
@@ -595,13 +598,19 @@ class CameraPreviewMixin:
 
     def _on_sim_live_view_closed(self):
         if SimMainWindow._aotf_panel_owns_laser(self) and not self.sim_camera_connected:
-            SimMainWindow._stop_panel_laser(self)
+            if not SimMainWindow._dismiss_aotf_panel_output(self):
+                SimMainWindow._stop_panel_laser(self)
             return
         # Disconnected v25 Settings has no illumination owner.
         if self.sim_camera_connected and getattr(self, "_cam_connect_thread", None) is None:
-            self._abort_sim_live_view()
+            self._abort_sim_live_view(closing_panel=True)
 
-    def _abort_sim_live_view(self):
+    def _abort_sim_live_view(self, *, closing_panel=False):
+        if not closing_panel:
+            post_sim9_pattern.cancel(self)  # Explicit Abort takes precedence over a late TIFF ACK.
+        batch = getattr(self, "_sim9_batch", None)
+        if batch is not None:
+            batch.resume_preview = False
         SimMainWindow._cancel_sim_live_request(self)
         if (getattr(self, "sim_acquisition_in_progress", False)
                 or getattr(self, "_sim_camera_disconnecting", False)
@@ -611,6 +620,13 @@ class CameraPreviewMixin:
             # The active task owns the hardware. Only withdraw its Live resume request.
             SimMainWindow._clear_sim_preview_display(self)
             self.update_sim_camera_action_buttons()
+            return
+        if closing_panel and SimMainWindow._dismiss_aotf_panel_output(self):
+            # _cancel_sim_live_request already advanced the generation. Mark
+            # only this intentional stop, never a later preview failure.
+            self._aotf_panel_stop_generation = self._sim_preview_request_generation
+            self.stop_sim_preview(wait=False, clear_restart=True, clear_display=True,
+                                  stop_immediate_live=False, invalidate_request=False)
             return
         active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
         if not SimMainWindow._sim_alignment_engaged(self) and callable(active_or_pending):
@@ -625,6 +641,8 @@ class CameraPreviewMixin:
         immediate-live 两阶段据此判断"是否真正发起"（不要用 sim_preview_active——它早于
         真正 preview_started 即被置位）；激光只在收到 preview_started 后才点亮。
         """
+        if getattr(self, "_sim9_batch", None) is not None:
+            return False
         if (not getattr(self, "sim_preview_active", False)
                 and SimMainWindow._aotf_panel_owns_laser(self)
                 and not SimMainWindow._stop_panel_laser(self)):
@@ -884,6 +902,8 @@ class CameraPreviewMixin:
             SimMainWindow._update_single_capture_button(self)
             return
         if status == "preview_stopped":
+            panel_stop = getattr(self, "_aotf_panel_stop_generation", None)
+            self._aotf_panel_stop_generation = None
             SimMainWindow._set_aotf_preview_ready(self, False)
             # 信号源头清 confirmed：覆盖异常停止 / worker 自退出 / error 后 finally 发 stopped。
             self.sim_preview_started_confirmed = False
@@ -916,6 +936,10 @@ class CameraPreviewMixin:
                 # planned restart 但 restart 没真正发起（静默失败）→ 立即关激光（[P1] 看门狗即时分支）。
                 if planned and not restarted and callable(stop_immediate):
                     stop_immediate()
+                return
+            if (not live_requested and panel_stop is not None
+                    and panel_stop == self._sim_preview_request_generation
+                    and SimMainWindow._dismiss_aotf_panel_output(self)):
                 return
             # 非预期停止（无重启）：若处于 immediate-live 且非 planned restart，关激光复位下拉。
             if (
@@ -1179,6 +1203,7 @@ class CameraPreviewMixin:
         if not SimMainWindow._sim_runtime_ready(self, lambda: SimMainWindow.btn_sCMOS_connection_function(self)):
             return
         if self.sim_camera_connected:
+            post_sim9_pattern.cancel(self)
             SimMainWindow._cancel_sim_live_request(self)
             active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
             if (SimMainWindow._aotf_config(self) is not None

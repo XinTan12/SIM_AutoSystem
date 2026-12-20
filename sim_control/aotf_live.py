@@ -17,6 +17,16 @@ logger = logging.getLogger(__name__)
 PATTERN_TIMEOUT_S = 5.0
 
 
+def _record_shutdown_error(detail: str, operation_error: Exception | None) -> HardwareError:
+    error = HardwareError(detail)
+    if operation_error is not None:
+        # A failed job can still carry a previously validated image or Z-return outcome.
+        for name in ("completed_batch", "z_return_outcome"):
+            if hasattr(operation_error, name):
+                setattr(error, name, getattr(operation_error, name))
+    return error
+
+
 @contextmanager
 def record_scope(payload: dict[str, Any]) -> Iterator[None]:
     """Hold one immutable Record snapshot across all layers and autofocus shots."""
@@ -26,14 +36,32 @@ def record_scope(payload: dict[str, Any]) -> Iterator[None]:
         return
     daq = payload["daq_adapter"]
     daq.begin_record(payload["task"].laser_wavelength_nm, percent)
+    operation_error: Exception | None = None
     try:
         yield
+    except Exception as exc:
+        operation_error = exc
+        raise
     finally:
-        # Before success/cancel is reported to the GUI. A failed reset is a
-        # failed job, not a warning that can be followed by another exposure.
-        daq.end_record()
+        # Acquisition may classify a simultaneous user stop as cancellation;
+        # preserve the chained NI error if AOTF has to report a shutdown fault.
+        operation_detail = str(operation_error) if operation_error is not None else ""
+        cause = getattr(operation_error, "__cause__", None)
+        if isinstance(cause, HardwareError) and str(cause) not in operation_detail:
+            operation_detail += f"\n{cause}"
+        # Successful best-effort cleanup does not clear an earlier fault.
+        try:
+            daq.end_record()
+        except Exception as shutdown_error:
+            detail = f"AOTF 关光未确认，须重试关光。清理错误：{shutdown_error}"
+            if operation_error is not None:
+                detail = f"采集错误：{operation_detail}\n{detail}"
+            raise _record_shutdown_error(detail, operation_error) from shutdown_error
         if daq.shutdown_pending:
-            raise HardwareError("AOTF 关光未确认，须重试关光。")
+            detail = "AOTF 故障仍锁定，须重试关光。"
+            if operation_error is not None:
+                raise _record_shutdown_error(f"采集错误：{operation_detail}\n{detail}", operation_error) from operation_error
+            raise HardwareError(detail)
 
 
 class AotfLiveSession:

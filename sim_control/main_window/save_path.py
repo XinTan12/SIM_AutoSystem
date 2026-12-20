@@ -79,6 +79,8 @@ class SaveLocationState:
     request_counter: int = 0
     inflight: tuple | None = None
     reserved_max: dict[str, int] = field(default_factory=dict)
+    pending_numbers: dict[tuple[str, int], object] = field(default_factory=dict)
+    late_published_numbers: set[tuple[str, int]] = field(default_factory=set)
 
 
 class SavePathMixin:
@@ -616,8 +618,9 @@ class SavePathMixin:
 
     def _reserve_next_sim_save_spec(
         self, z_scan_config=None, mask_radius_mm=None, objective_id=None, *, expected_location=None,
+        commit_on_publish=False,
     ):
-        """Atomically consume one GUI save number for raw or Z-Scan artifacts.
+        """Reserve a filename number; provisional SIM9 numbers are not yet consumed.
 
         文件夹取保存位置状态里记的，不再从控件读。``expected_location`` 是检查通过时拿到的
         ``_sim_save_location_token``：给了而保存位置（文件夹或编号代次）已经变了，就抛 ``RuntimeError``
@@ -656,16 +659,48 @@ class SavePathMixin:
                 mask_radius_mm if mask_radius_mm is not None else SimMainWindow._current_sim_mask_radius(self)
             ),
         }
-        self.sim_save_next_number = number + 1
         if state is not None:
             key = _save_folder_key(save_spec["folder"])
+            while (key, number) in state.pending_numbers or (key, number) in state.late_published_numbers:
+                number += 1
+            save_spec["number"] = number
+            if commit_on_publish:
+                token = object()
+                state.pending_numbers[key, number] = token
+                save_spec["_reservation"] = (state, state.generation, key, number, token)
+                return save_spec
             state.reserved_max[key] = max(state.reserved_max.get(key, 0), number)
+        SimMainWindow._advance_sim_save_number(self, number)
+        return save_spec
+
+    def _advance_sim_save_number(self, number):
+        current = self._coerce_sim_save_next_number(getattr(self, "sim_save_next_number", 1))
+        if number < current:
+            return
+        self.sim_save_next_number = number + 1
         self._refresh_sim_save_path_preview()
         try:
             SimMainWindow._submit_sim_config_snapshot(self)
         except Exception as exc:
             print(f"SIM raw save numbering persistence failed: {exc}")
-        return save_spec
+
+    def _settle_sim_save_reservation(self, save_spec, *, published=False):
+        reservation = (save_spec or {}).get("_reservation")
+        if reservation is None:
+            return
+        state, generation, key, number, token = reservation
+        if state.pending_numbers.get((key, number)) is not token:
+            return
+        del state.pending_numbers[key, number]
+        if not published:
+            return
+        state.reserved_max[key] = max(state.reserved_max.get(key, 0), number)
+        if state.generation == generation and _save_folder_key(state.folder) == key:
+            SimMainWindow._advance_sim_save_number(self, number)
+        else:
+            # The destination may already have been scanned before this write landed.
+            # Keep the current UI cursor, but do not reuse this published prefix.
+            state.late_published_numbers.add((key, number))
 
     def _assign_sim_raw_save_spec_to_task(self, task_id, save_spec):
         task_id = str(task_id or "")
@@ -677,10 +712,11 @@ class SavePathMixin:
             self._sim_raw_pending_save_specs = pending_specs
         pending_specs[task_id] = dict(save_spec)
 
-    def _clear_sim_raw_pending_save_path(self, task_id):
+    def _clear_sim_raw_pending_save_path(self, task_id, *, published=False):
         try:
             pending_specs = getattr(self, "_sim_raw_pending_save_specs", None)
         except RuntimeError:
             return
         if hasattr(pending_specs, "pop"):
-            pending_specs.pop(str(task_id or ""), None)
+            spec = pending_specs.pop(str(task_id or ""), None)
+            SimMainWindow._settle_sim_save_reservation(self, spec, published=published)

@@ -122,6 +122,9 @@ class ButtonSpy:
     def setText(self, text):
         self.text = text
 
+    def styleSheet(self):
+        return self.style or ""
+
     def setStyleSheet(self, style):
         self.style = style
 

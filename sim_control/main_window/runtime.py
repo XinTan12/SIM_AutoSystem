@@ -63,6 +63,9 @@ class _SimHardwareDispatch:
         self.gui_done = False
         self.succeeded = False
         self.after_dark = None
+        self.after_pattern = None
+        self.pattern_loaded = False
+        self.panel_off_requested = False
         self._result = None
         self._lock = threading.Lock()
         self._state = self.PENDING
@@ -301,6 +304,8 @@ class RuntimeMixin:
                     if success:
                         on_success(payload)
                         record.succeeded = True
+                        if title == "immediate-live activation":
+                            record.pattern_loaded = bool(payload)
                     elif record.on_error is not None:
                         record.on_error(payload)
                 except Exception as exc:
@@ -535,6 +540,36 @@ class RuntimeMixin:
         command.after_dark = confirmed
         return True
 
+    def _defer_aotf_sim9_until_pattern_loaded(self, command, resume):
+        """Keep one SIM9 request on the exact in-flight AOTF pattern command."""
+        if (command is None or getattr(self, "_sim_hardware_command_dispatch", None) is not command
+                or command.title != "immediate-live activation"
+                or command.thread is not getattr(self, "_sim_hardware_command_thread", None)
+                or command.gui_done or SimMainWindow._aotf_config(self) is None):
+            return False
+        if command.after_pattern is not None:
+            return True  # Duplicate clicks do not replace the first power or request.
+        owner = self.sim_acquisition_controller
+        generation = getattr(self, "_sim_preview_request_generation", 0)
+        wavelength = self.sim_app_config.selected_laser_nm
+
+        def pattern_loaded():
+            if (owner is self.sim_acquisition_controller
+                    and not getattr(self, "_sim_stage_position_closing", False)
+                    and not getattr(self, "_sim_camera_disconnecting", False)
+                    and not getattr(self, "_sim_aotf_camera_disconnect_pending", False)
+                    and not getattr(self, "_sim_alignment_disconnect_pending", False)
+                    and not getattr(self, "_sim_live_stop_pending", False)
+                    and generation == getattr(self, "_sim_preview_request_generation", 0)
+                    and wavelength == self.sim_app_config.selected_laser_nm
+                    and not SimMainWindow._slm_stop_failed(self)):
+                # Pattern completion alone says nothing about laser-off. Resume
+                # the regular stop/ACK pipeline, never the confirmed-dark path.
+                resume()
+
+        command.after_pattern = pattern_loaded
+        return True
+
     def _on_sim_hardware_command_thread_finished(self, thread):
         if getattr(self, "_sim_hardware_command_thread", None) is not thread:
             return
@@ -551,6 +586,9 @@ class RuntimeMixin:
         self._sim_hardware_command_dispatch = None
         preview_cancel = getattr(self, "_sim_preview_activation_cancel", None)
         self._sim_preview_activation_cancel = None
+        after_pattern = getattr(record, "after_pattern", None)
+        if after_pattern is not None:
+            record.after_pattern = None
         SimMainWindow._release_sim_hardware_command_thread(self, thread, worker, bridge, record)
         try:
             deferred_live_stop = getattr(self, "_sim_live_stop_pending", False)
@@ -580,24 +618,31 @@ class RuntimeMixin:
                 resume, record.after_dark = record.after_dark, None
                 resume()
             elif not deferred_live_stop and preview_cancel is not None and preview_cancel.is_set():
-                self.stop_immediate_live_mode()
+                if not (getattr(record, "panel_off_requested", False)
+                        and SimMainWindow._dismiss_aotf_panel_output(self)):
+                    self.stop_immediate_live_mode()
+            elif (after_pattern is not None and getattr(record, "pattern_loaded", False)
+                    and (preview_cancel is None or not preview_cancel.is_set())):
+                after_pattern()
         finally:
             # 做完上面这些后续动作（关光重试、待断开的 SLM、宽场续步等）之后，推进补同步（命令槽位已清空）；
             # 同一处也推动进行中的 Load 收尾（C5）。上面任何一个分支提前返回都要走到这里。
             SimMainWindow._advance_pending_daq_resync(self)
+            SimMainWindow._sim9_batch_command_released(self, record)
 
     def btn_sCMOS_refresh_function(self):
         if getattr(self, "_sim_stage_position_closing", False):
             return
         self.refresh_sim_camera_devices(show_dialog_on_error=True)
 
-    def _sim_runtime_busy(self, *, stopping_illumination=False):
+    def _sim_runtime_busy(self, *, stopping_illumination=False, owning_sim9_batch=False):
         """SIM 硬件 worker 是否正忙——忙时拒绝 Load 配置，避免 UI/config/硬件状态分裂。
 
         仅重试关光允许相机单帧任务已经结束但相机仍需重连。实际在途的任务始终互斥。
         """
         return bool(
-            getattr(self, "sim_acquisition_in_progress", False)
+            (not owning_sim9_batch and getattr(self, "_sim9_batch", None) is not None)
+            or getattr(self, "sim_acquisition_in_progress", False)
             or SimMainWindow._single_capture_camera_busy(self)
             or (not stopping_illumination and getattr(self, "_single_capture_camera_fault", False))
             or (not stopping_illumination and getattr(self, "_sim_aotf_camera_disconnect_pending", False))
@@ -901,6 +946,7 @@ class RuntimeMixin:
         return self.ensure_sim_runtime()
 
     def set_sim_camera_controls_enabled(self, enabled):
+        enabled = bool(enabled and getattr(self, "_sim9_batch", None) is None)
         self.ui.spb_sCMOS_exposureTime.setEnabled(enabled)
         if hasattr(self.ui, "cmb_sCMOS_bitDepth"):
             self.ui.cmb_sCMOS_bitDepth.setEnabled(enabled)

@@ -295,6 +295,26 @@ def test_autofocus_records_prescan_best_sim9_and_return_without_focus_image_diag
     assert batch.metadata["z_scan"]["return_outcome"]["succeeded"]
 
 
+@pytest.mark.parametrize("final_low_ok", [True, False])
+def test_autofocus_does_not_reuse_earlier_low_confirmation_for_final_sim9(final_low_ok):
+    stage, records = Stage(), RecordSink()
+    camera, daq = Camera(stage), Daq(stage)
+    low, attempts = daq.set_all_low, []
+
+    def record_low(device):
+        after_formal_run = bool(camera.arms and camera.arms[-1][0] == 9)
+        attempts.append(after_formal_run)
+        if after_formal_run and not final_low_ok:
+            raise OSError("injected final SIM9 low-write failure")
+        low(device)
+
+    daq.set_all_low = record_low
+    batch = run_single_acquisition(**autofocus_kwargs(stage, camera, daq, records))
+    assert batch.stack.shape == (9, 4, 5)  # The existing image/save contract is unchanged.
+    assert attempts[-2:] == [False, True]
+    assert batch.metadata["daq_port_low_confirmed"] is final_low_ok
+
+
 def test_best_sim9_post_failure_carries_complete_batch_for_save_only_path():
     stage, records = Stage(), RecordSink()
     camera, daq = Camera(stage), Daq(stage)

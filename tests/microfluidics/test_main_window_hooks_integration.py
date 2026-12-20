@@ -622,8 +622,14 @@ def legacy_main(monkeypatch):
 
 
 @pytest.fixture
-def harness(app, legacy_main, tmp_path):
+def harness(app, legacy_main, tmp_path, tmp_path_factory, monkeypatch):
+    from PyQt5.QtCore import QSettings
+
     environment = Harness(legacy_main, tmp_path)
+    environment.smc_settings = QSettings(str(tmp_path_factory.mktemp("smc_settings") / "hardware.ini"), QSettings.IniFormat)
+    # Old connection tests represent an operator who already selected COM7.
+    environment.smc_settings.setValue(legacy_main._SMC_PORT_SETTING, "COM7")
+    monkeypatch.setattr(legacy_main, "_smc_port_preferences", lambda: environment.smc_settings)
     try:
         yield environment
     finally:
@@ -720,7 +726,7 @@ def test_mcu_function_trigger_slot_requests_one_sim_formal_acquisition(harness):
 def test_mcu_worker_function_signal_requests_sim_acquisition_on_gui_thread(harness):
     """场景 2（信号路径）：单片机 worker 线程发出 Function 触发信号，GUI 线程里请求一次 SIM 正式采集。
 
-    连接时串口号取自下拉框（启动枚举出的第一个端口），在单片机线程里打开；
+    连接时串口号取自下拉框（上次保存的 COM7），在单片机线程里打开；
     状态 1 回到 GUI 后用枚举出的第一台高速相机建相机线程。
     """
     window = harness.build_window()

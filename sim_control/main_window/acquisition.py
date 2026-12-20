@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+from sim_control.main_window import post_sim9_pattern
+
 import copy
 import html
-from PyQt5.QtCore import QMetaObject, QThread, Qt, pyqtSlot
+from PyQt5.QtCore import QMetaObject, QThread, QTimer, Qt, pyqtSlot
 from PyQt5.QtGui import QFont, QFontMetrics
 import PyQt5.QtWidgets as qw
 import time
@@ -18,6 +20,7 @@ from sim_control.controller import WHITE_TEST_PATTERN
 from sim_control.models import DEFAULT_SIM_OBJECTIVE_ID, SimTaskConfig, ZScanConfig, new_task_id
 from sim_control.pipeline import RawStackSaveWorker, ReconstructionWorker
 from sim_control.preview import SingleCaptureResult
+from sim_control.sim9_group_tiff import GroupedSim9Tiff, MAX_SIM9_GROUP_BYTES
 from sim_control.main_window.helpers import (
     logger,
     SIM_PREVIEW_EXPOSURE_US,
@@ -142,12 +145,27 @@ class AcquisitionMixin:
 
     @pyqtSlot(object)
     def _route_raw_stack_save(self, batch):
+        if SimMainWindow._sim9_batch_collect(self, batch):
+            return
+        SimMainWindow._queue_sim_raw_stack_save(self, batch)
+
+    def _queue_sim_raw_stack_save(self, batch):
         task_id = str(getattr(batch, "task_id", "") or "")
         pending_specs = getattr(self, "_sim_raw_pending_save_specs", {})
         path = ""
-        save_spec = pending_specs.pop(task_id, None) if hasattr(pending_specs, "pop") and task_id else None
+        if task_id in getattr(self, "sim_raw_stack_save_finished_task_ids", ()):
+            return
+        save_spec = pending_specs.get(task_id) if hasattr(pending_specs, "get") and task_id else None
+        if isinstance(batch, GroupedSim9Tiff) and not save_spec:
+            raise RuntimeError("合并 TIFF 缺少已锁定的保存位置和编号。")
+        if isinstance(save_spec, dict) and "_reservation" in save_spec:
+            if save_spec.get("_writing"):
+                return
+            save_spec["_writing"] = True
+        elif save_spec is not None:
+            pending_specs.pop(task_id, None)
         if isinstance(save_spec, dict):
-            stack_shape = getattr(getattr(batch, "stack", None), "shape", ())
+            stack_shape = getattr(getattr(batch, "stack", batch), "shape", ())
             roi_width = int(stack_shape[2]) if len(stack_shape) >= 3 else None
             roi_height = int(stack_shape[1]) if len(stack_shape) >= 3 else None
             metadata = getattr(batch, "metadata", None)
@@ -176,10 +194,18 @@ class AcquisitionMixin:
                 roi_height=roi_height,
             )
             folder = self._normal_sim_save_folder(save_spec.get("folder"))
+            if isinstance(batch, GroupedSim9Tiff):
+                name = Path(filename)
+                filename = f"{name.stem}_{batch.shape[0] // 9}x9{name.suffix}"
             path = str(Path(folder) / filename)
         self.signal_request_raw_save.emit(batch, path)
 
     def shutdown_sim_raw_stack_save_worker(self):
+        # A reservation may still belong to the capture worker or queued GUI handoff.
+        # Keep the save route connected until a terminal result settles the number.
+        specs = self.__dict__.get("_sim_raw_pending_save_specs", {})
+        if any("_reservation" in spec for spec in specs.values()):
+            return
         self.disconnect_sim_raw_stack_save_worker_from_controller()
         worker = getattr(self, "sim_raw_stack_save_worker", None)
         thread = getattr(self, "sim_raw_stack_save_thread", None)
@@ -323,6 +349,7 @@ class AcquisitionMixin:
             return False
         if not SimMainWindow._sim_save_folder_gate(self, manual=True, what="单帧采集已拒绝"):
             return False
+        post_sim9_pattern.cancel(self, flm_only=True)
         request_id = new_task_id("single")
         job = {"id": request_id, "phase": "capture"}
         self._single_capture_job = job
@@ -472,7 +499,9 @@ class AcquisitionMixin:
                     or SimMainWindow._widefield_cleanup_pending(self))
 
     def _manual_capture_owns_hardware(self):
-        return SimMainWindow._widefield_owns_hardware(self) or SimMainWindow._single_capture_camera_unavailable(self)
+        return (getattr(self, "_sim9_batch", None) is not None
+                or SimMainWindow._widefield_owns_hardware(self)
+                or SimMainWindow._single_capture_camera_unavailable(self))
 
     def _set_manual_capture_inputs_enabled(self, enabled):
         for name in ("cmb_sCMOS_laser", "btn_main_daq_test", "btn_sim9_acquire"):
@@ -564,6 +593,7 @@ class AcquisitionMixin:
             SimMainWindow._finish_widefield_ui(self)
             qw.QMessageBox.warning(self, "宽场采集", "未能确认找样品照明已关闭。请在 SLM 下拉框选择「无图案」。")
             return False
+        post_sim9_pattern.cancel(self, flm_only=True)
         self._select_immediate_ro_none_without_clearing()
         self.sim_resume_preview_after_acquisition = bool(self.sim_preview_requested)
         self.sim_preview_requested = False
@@ -661,6 +691,13 @@ class AcquisitionMixin:
             print(message)
 
     def trigger_sim_raw_9frame_acquisition(self, trigger_source="manual"):
+        if trigger_source == "sim9_button":
+            groups = getattr(getattr(self, "ui", None), "spin_sim9_group_count", None)
+            if groups is not None:
+                if getattr(self, "_sim9_batch", None) is not None:
+                    return SimMainWindow._sim9_batch_cancel(self)
+                if groups.value() > 1:
+                    return SimMainWindow._sim9_batch_begin(self, groups.value())
         return SimMainWindow.trigger_sim_formal_acquisition(
             self,
             trigger_source=trigger_source,
@@ -674,15 +711,32 @@ class AcquisitionMixin:
 
     def trigger_sim_formal_acquisition(
         self, trigger_source="manual", raw_only=False, *, _record_percent=None, _illumination_confirmed=False,
+        _sim9_batch_request=None,
     ):
+        batch = _sim9_batch_request
+        if batch is not None and not SimMainWindow._sim9_batch_valid(self, batch):
+            return False
+        if batch is None and self.__dict__.get("_sim9_batch") is not None:
+            return False
         # 关窗开始后不再开始新任务（手动和单片机触发都一样）；放在最前面，先于任何硬件和界面状态的改动。
         if getattr(self, "_sim_stage_position_closing", False):
             return False
         if SimMainWindow._block_during_sim_alignment(self):
             return False
-        if SimMainWindow._sim_runtime_busy(self):
-            print(f"SIM acquisition blocked ({trigger_source}): SIM hardware is busy.")
-            return False
+        pending_pattern = None
+        busy = (SimMainWindow._sim_runtime_busy(self, owning_sim9_batch=True)
+                if batch is not None else SimMainWindow._sim_runtime_busy(self))
+        if busy:
+            command = getattr(self, "_sim_hardware_command_dispatch", None)
+            if (
+                raw_only and not str(trigger_source).startswith("mcu") and not _illumination_confirmed
+                and SimMainWindow._aotf_config(self) is not None
+                and getattr(command, "title", None) == "immediate-live activation"
+            ):
+                pending_pattern = command
+            else:
+                print(f"SIM acquisition blocked ({trigger_source}): SIM hardware is busy.")
+                return False
         if self.sim_acquisition_in_progress:
             print("SIM acquisition skipped because another acquisition is still running.")
             return
@@ -728,12 +782,17 @@ class AcquisitionMixin:
         ):
             return False
         save_location = SimMainWindow._sim_save_location_token(self)
-        if _record_percent is None:
+        if _record_percent is None and batch is None:
             _record_percent = SimMainWindow._snapshot_record_percent(self)
         record_nm = self.sim_app_config.selected_laser_nm if _record_percent is not None else None
         confirmed_owner = getattr(self, "sim_acquisition_controller", None)
 
         def resume_request(*, illumination_confirmed=False):
+            if batch is not None:
+                if getattr(self, "_sim9_batch", None) is not batch or batch.cancelled:
+                    return False
+                batch.wait_command = None
+                return SimMainWindow._sim9_batch_dispatch(self, batch, illumination_confirmed=illumination_confirmed)
             if _illumination_confirmed and confirmed_owner is not getattr(self, "sim_acquisition_controller", None):
                 return False
             # Never apply a percentage captured for one laser to a different
@@ -750,19 +809,30 @@ class AcquisitionMixin:
             message = "找样品照明尚未确认关闭，SIM9 未启动。请检查 DAQ，并在 SLM 页点击「重试关光」。"
             if detail:
                 message += f"\n{detail}"
-            qw.QMessageBox.warning(self, "SIM SLM", message)
+            if batch is not None:
+                batch.error = message
+            else:
+                qw.QMessageBox.warning(self, "SIM SLM", message)
 
         # Formal TTL must not share the port with the static Live task. A pending
         # stop isn't a failure: submit only after its specific successful ACK.
         if SimMainWindow._slm_stop_failed(self):
             warn_not_dark()
             return False
+        if pending_pattern is not None:
+            deferred = SimMainWindow._defer_aotf_sim9_until_pattern_loaded(self, pending_pattern, resume_request)
+            if deferred and batch is not None:
+                batch.wait_command = pending_pattern
+            return deferred
         stop_immediate = getattr(self, "stop_immediate_live_mode", None)
+        post_sim9_pattern.cancel(self)  # A newer hardware task supersedes any unfinished GUI default.
         if not _illumination_confirmed and callable(stop_immediate):
             stop_immediate(reset_dropdown=False)
             if SimMainWindow._defer_until_illumination_off(
                 self, lambda: resume_request(illumination_confirmed=True), warn_not_dark,
             ):
+                if batch is not None:
+                    batch.wait_command = getattr(self, "_sim_hardware_command_dispatch", None)
                 return True
         active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
         if SimMainWindow._slm_stop_failed(self) or (callable(active_or_pending) and active_or_pending()):
@@ -771,12 +841,18 @@ class AcquisitionMixin:
         select_none = getattr(self, "_select_immediate_ro_none_without_clearing", None)
         if callable(select_none):
             select_none()
-        self.sync_sim_camera_config_from_ui(save_to_disk=False)
+        if batch is None or batch.config_snapshot is None:
+            self.sync_sim_camera_config_from_ui(save_to_disk=False)
         if record_nm is not None and record_nm != self.sim_app_config.selected_laser_nm:
             return False
-        if not SimMainWindow._sim_runtime_ready(self, resume_request):
-            return
+        if not SimMainWindow._sim_runtime_ready(self, resume_request if batch is None else None):
+            return False if batch is not None else None
+        if batch is not None and not SimMainWindow._sim9_batch_valid(self, batch):
+            return False
         if not getattr(self, "sim_slm_connected", False):
+            if batch is not None:
+                batch.error = "请先连接 SLM。"
+                return False
             qw.QMessageBox.information(
                 self,
                 "SIM SLM",
@@ -786,30 +862,52 @@ class AcquisitionMixin:
         try:
             repertoire_profile = self.sim_acquisition_controller.require_slm_repertoire()
         except Exception as exc:
-            qw.QMessageBox.warning(self, "SIM SLM", str(exc))
+            if batch is not None:
+                batch.error = str(exc)
+            else:
+                qw.QMessageBox.warning(self, "SIM SLM", str(exc))
             return False
+        if batch is not None:
+            if batch.repertoire_profile is not None and batch.repertoire_profile != repertoire_profile:
+                batch.error = "SLM 图案库已改变，已停止连拍。"
+                return False
+            batch.repertoire_profile = repertoire_profile
         self.sim_preview_restart_timer.stop()
         original_preview_requested = bool(getattr(self, "sim_preview_requested", False))
         original_restart_requested = bool(getattr(self, "sim_preview_restart_requested", False))
         preview_should_resume = bool(
             getattr(self, "sim_preview_requested", self.sim_preview_active or self.sim_preview_restart_requested)
         )
-        self.sim_resume_preview_after_acquisition = (
-            preview_should_resume
-        )
+        if batch is not None:
+            if batch.config_snapshot is None:
+                batch.resume_preview = batch.resume_preview or preview_should_resume
+            self.sim_resume_preview_after_acquisition = False
+        else:
+            self.sim_resume_preview_after_acquisition = preview_should_resume
         self.sim_preview_requested = False
         self.sim_preview_restart_requested = False
         if self.sim_preview_active or self.sim_preview_stop_in_progress:
-            if not self.stop_sim_preview(wait=True):
+            if batch is not None:
+                if not self.stop_sim_preview(wait=False, stop_immediate_live=False):
+                    batch.phase = "preview"
+                    deadline = time.monotonic() + 5
+                    QTimer.singleShot(25, lambda: SimMainWindow._sim9_batch_wait_preview(self, batch, deadline))
+                    return True
+            elif not self.stop_sim_preview(wait=True):
                 self.sim_resume_preview_after_acquisition = False
                 self.sim_preview_requested = original_preview_requested
                 self.sim_preview_restart_requested = original_restart_requested
+                if batch is not None:
+                    batch.error = "实时预览尚未完成停止，请稍后重试。"
+                    return False
                 qw.QMessageBox.warning(
                     self,
                     "SIM Preview",
                     "SIM preview is still stopping. Please retry after it stops.",
                 )
                 return
+        if batch is not None and not SimMainWindow._sim9_batch_valid(self, batch):
+            return False
         self.sim_acquisition_in_progress = True
         self.update_sim_camera_action_buttons()
         self.set_sim_camera_controls_enabled(False)
@@ -817,6 +915,7 @@ class AcquisitionMixin:
         if callable(set_zscan_controls):
             set_zscan_controls(False)
         self.sim_current_task_id = ""
+        series_save_spec = None
         try:
             if raw_only and z_scan_mode != "z_stack":
                 ensure_raw_save = getattr(self, "ensure_sim_raw_stack_save_worker", None)
@@ -843,10 +942,21 @@ class AcquisitionMixin:
                 if callable(connect_reconstruction):
                     connect_reconstruction()
             self.sim_current_acquisition_raw_only = bool(raw_only)
-            app_config_snapshot = app_config_from_dict(app_config_to_dict(self.sim_app_config))
+            if batch is not None and batch.config_snapshot is not None:
+                app_config_snapshot = copy.deepcopy(batch.config_snapshot)
+            else:
+                app_config_snapshot = app_config_from_dict(app_config_to_dict(self.sim_app_config))
+                if batch is not None:
+                    batch.config_snapshot = copy.deepcopy(app_config_snapshot)
+            if batch is not None:
+                pixels = int(app_config_snapshot.camera.roi_width) * int(app_config_snapshot.camera.roi_height)
+                if pixels * 9 * 2 * batch.total > MAX_SIM9_GROUP_BYTES:
+                    limit = max(1, MAX_SIM9_GROUP_BYTES // (pixels * 9 * 2))
+                    raise ValueError(f"此 ROI 的连拍缓存上限为 {limit} 组（512 MiB）。请减少组数或缩小 ROI。")
             task = SimTaskConfig(
                 laser_wavelength_nm=app_config_snapshot.selected_laser_nm,
                 record_percent=_record_percent,
+                continuous_group_count=batch.total if batch is not None else 1,
                 mask_radius_mm=float(repertoire_profile.mask_radius_mm),
                 pattern_files=list(app_config_snapshot.pattern_files),
                 running_order_name=self.sim_app_config.selected_running_order,
@@ -862,7 +972,6 @@ class AcquisitionMixin:
                 "z_scan_enabled": z_scan_mode == "autofocus",
                 "reconstruction_config": app_config_snapshot.reconstruction,
             }
-            series_save_spec = None
             series_paths = (None, None)
             reserve_series_spec = getattr(self, "_reserve_next_sim_save_spec", None)
             build_series_paths = getattr(self, "_sim_z_scan_series_output_paths", None)
@@ -871,6 +980,7 @@ class AcquisitionMixin:
                     z_scan_config=app_config_snapshot.z_scan,
                     mask_radius_mm=task.mask_radius_mm,
                     expected_location=save_location,
+                    commit_on_publish=bool(raw_only),
                 )
                 series_paths = build_series_paths(
                     series_save_spec,
@@ -878,12 +988,15 @@ class AcquisitionMixin:
                     app_config=app_config_snapshot,
                 )
             elif raw_only and callable(reserve_series_spec):
-                # SIM9 原图的编号在启动采集之前预留，拿到任务号后再绑定；预留时再核对一次保存位置，
-                # 变了就按启动失败处理（这时还没启动采集）。
-                series_save_spec = reserve_series_spec(
-                    z_scan_config=app_config_snapshot.z_scan,
-                    expected_location=save_location,
-                )
+                if batch is None or batch.save_spec is None:
+                    series_save_spec = reserve_series_spec(
+                        z_scan_config=app_config_snapshot.z_scan,
+                        expected_location=save_location,
+                        commit_on_publish=True,
+                    )
+                    if batch is not None:
+                        batch.save_spec = series_save_spec
+                        self._assign_sim_raw_save_spec_to_task(batch.publication_id, series_save_spec)
             if raw_only:
                 raw_reconstruction_config = copy.copy(app_config_snapshot.reconstruction)
                 raw_reconstruction_config.enabled = False
@@ -924,16 +1037,28 @@ class AcquisitionMixin:
                     start_kwargs["raw_output_path"] = SimMainWindow._sim_raw_output_path_for_spec(
                         self, series_save_spec, app_config_snapshot
                     )
+                    if raw_only and series_save_spec is not None:
+                        series_save_spec["_raw_recovery_path"] = str(start_kwargs["raw_output_path"])
                 self.sim_current_task_id = self.sim_acquisition_controller.start_single_acquisition(
                     task,
                     **start_kwargs,
                 )
-            if raw_only and z_scan_mode != "z_stack":
+            if raw_only:
                 assign_raw_spec = getattr(self, "_assign_sim_raw_save_spec_to_task", None)
-                if series_save_spec is not None and callable(assign_raw_spec):
+                if batch is None and series_save_spec is not None and callable(assign_raw_spec):
                     assign_raw_spec(self.sim_current_task_id, series_save_spec)
+            if batch is not None:
+                batch.task_id = str(self.sim_current_task_id)
+                batch.phase = "capturing"
+            if raw_only and trigger_source == "sim9_button":
+                post_sim9_pattern.arm(
+                    self, self.sim_current_task_id, batch.publication_id if batch else self.sim_current_task_id,
+                    task.laser_wavelength_nm, repertoire_profile,
+                )
             print(f"SIM acquisition started from {trigger_source}: {self.sim_current_task_id}")
+            return True if batch is not None else None
         except Exception as e:
+            SimMainWindow._settle_sim_save_reservation(self, series_save_spec)
             self.sim_acquisition_in_progress = False
             clear_raw_path = getattr(self, "_clear_sim_raw_pending_save_path", None)
             if callable(clear_raw_path):
@@ -949,9 +1074,17 @@ class AcquisitionMixin:
             if self.sim_resume_preview_after_acquisition and self.sim_camera_connected:
                 self.sim_resume_preview_after_acquisition = False
                 self.start_sim_preview()
+            if batch is not None:
+                batch.error = str(e)
+                return False
             qw.QMessageBox.warning(self, "SIM Acquisition Error", str(e))
 
     def slot_handle_sim_acquisition_status(self, status, payload):
+        if status == "sim9_z_stack_daq_cleanup":
+            post_sim9_pattern.observe_flm_daq_cleanup(
+                self, payload.get("task_id"), payload.get("daq_device"), payload.get("low_confirmed"),
+            )
+            return
         if status in {"widefield_starting", "widefield_layer_accepted"}:
             SimMainWindow.slot_handle_sim_widefield_status(self, status, payload)
         update_runtime = getattr(self, "update_sim_runtime_status_widgets", None)
@@ -1012,6 +1145,14 @@ class AcquisitionMixin:
                     "z_position_completed_batch_preserved": "完整 SIM9 已保留；采集已终止",
                 }[status])
                 label.setToolTip("\n".join(dict.fromkeys(details)))
+            if status == "z_position_completed_batch_preserved":
+                task_id = str(payload.get("task_id", ""))
+                spec = getattr(self, "_sim_raw_pending_save_specs", {}).get(task_id) or {}
+                requested = spec.get("_raw_recovery_path")
+                if requested and requested in {str(path) for path in payload.get("output_paths", ())}:
+                    self._clear_sim_raw_pending_save_path(task_id, published=True)
+            print(f"SIM acquisition status: {status} {payload}")
+        elif status in {"waveform_ready", "waveform_warning"}:
             print(f"SIM acquisition status: {status} {payload}")
         elif status == "camera_timing_fallback_warning":
             # 非阻塞告警：camera_config_applied payload 已让 Summary 显示具体回退原因；
@@ -1049,6 +1190,12 @@ class AcquisitionMixin:
         completed_layers = int(getattr(result, "completed_layers", 0))
         total_layers = int(getattr(result, "total_layers", 0))
         output_paths = tuple(str(path) for path in (getattr(result, "output_paths", ()) or ()))
+        published = (
+            total_layers > 0 and completed_layers == total_layers
+            and any(Path(path).suffix.lower() in {".tif", ".tiff"}
+                    and ".partial-z" not in Path(path).name for path in output_paths)
+        )
+        SimMainWindow._clear_sim_raw_pending_save_path(self, task_id, published=published)
         return_outcome = _zscan_return_outcome_payload(result)
         self.sim_current_task_id = task_id
         update_runtime = getattr(self, "update_sim_runtime_status_widgets", None)
@@ -1066,7 +1213,11 @@ class AcquisitionMixin:
             )
         self.poll_sim_stage_position(force=True)
 
+        if status != "complete" or not published:
+            post_sim9_pattern.event(self, task_id, "failed")
         if status == "complete":
+            if published:
+                post_sim9_pattern.event(self, task_id, "stack_published")
             self.sim_acquisition_in_progress = False
             self.update_sim_camera_action_buttons()
             self.set_sim_camera_controls_enabled(self.sim_camera_connected)
@@ -1085,6 +1236,8 @@ class AcquisitionMixin:
             saved_text = output_paths[0] if output_paths else "(no output path reported)"
             return_text = _zscan_return_message(result)
             return_line = f"\n{return_text}" if return_text else ""
+            if self.__dict__.get("_sim_stage_position_closing", False):
+                return
             qw.QMessageBox.information(
                 self,
                 "SIM Z-Stack",
@@ -1094,7 +1247,7 @@ class AcquisitionMixin:
             if self.sim_resume_preview_after_acquisition and self.sim_camera_connected:
                 self.sim_resume_preview_after_acquisition = False
                 self.start_sim_preview()
-        elif status == "cancelled" and output_paths:
+        elif status == "cancelled" and output_paths and not self.__dict__.get("_sim_stage_position_closing", False):
             return_text = _zscan_return_message(result)
             return_line = f"\n{return_text}" if return_text else ""
             qw.QMessageBox.information(
@@ -1105,6 +1258,8 @@ class AcquisitionMixin:
             )
 
     def slot_handle_sim_acquisition_ready(self, payload):
+        if SimMainWindow._sim9_batch_stale_signal(self, (payload or {}).get("task_id", ""), capture=True):
+            return
         self.sim_acquisition_in_progress = False
         self.update_sim_camera_action_buttons()
         self.set_sim_camera_controls_enabled(self.sim_camera_connected)
@@ -1144,7 +1299,8 @@ class AcquisitionMixin:
             )
             if raw_only:
                 finished_task_ids = getattr(self, "sim_raw_stack_save_finished_task_ids", set())
-                if task_id not in finished_task_ids:
+                batch = self.__dict__.get("_sim9_batch")
+                if task_id not in finished_task_ids and (batch is None or batch.task_id != str(task_id)):
                     update_runtime("raw_stack_saving", {"task_id": task_id})
             else:
                 update_runtime("reconstruction_starting", {"task_id": task_id})
@@ -1152,6 +1308,13 @@ class AcquisitionMixin:
         restore_routing = getattr(self, "_restore_sim_post_acquisition_routing_after_raw_only", None)
         if callable(restore_routing):
             restore_routing()
+        if SimMainWindow._sim9_batch_event(self, task_id, "ready"):
+            return
+        cleanup = payload.get("metadata") or {}
+        post_sim9_pattern.observe_flm_daq_cleanup(
+            self, task_id, cleanup.get("daq_device"), cleanup.get("daq_port_low_confirmed"),
+        )
+        post_sim9_pattern.event(self, task_id, "ready")
         if self.sim_resume_preview_after_acquisition and self.sim_camera_connected:
             self.sim_resume_preview_after_acquisition = False
             self.start_sim_preview()
@@ -1180,7 +1343,7 @@ class AcquisitionMixin:
     def slot_handle_sim_raw_stack_saved(self, task_id, path):
         task_id = str(task_id)
         path = str(path)
-        self._clear_sim_raw_pending_save_path(task_id)
+        self._clear_sim_raw_pending_save_path(task_id, published=True)
         finished_task_ids = getattr(self, "sim_raw_stack_save_finished_task_ids", None)
         if finished_task_ids is None:
             finished_task_ids = set()
@@ -1194,6 +1357,12 @@ class AcquisitionMixin:
         if status_label is not None:
             status_label.setToolTip(path)
         print(f"SIM raw stack saved: {path}")
+        if SimMainWindow._sim9_batch_event(self, task_id, "saved", path):
+            return
+        if path:
+            post_sim9_pattern.event(self, task_id, "saved")
+        if self.__dict__.get("_sim_stage_position_closing", False):
+            return
         summary = getattr(self, "sim_last_raw_acquisition_summary", None) or {}
         matched = summary.get("task_id") == task_id
         shape = summary.get("stack_shape") if matched else None
@@ -1332,6 +1501,7 @@ class AcquisitionMixin:
         return width
 
     def slot_handle_sim_raw_stack_save_failed(self, task_id, message):
+        post_sim9_pattern.event(self, task_id, "failed")
         task_id = str(task_id)
         message = str(message)
         self._clear_sim_raw_pending_save_path(task_id)
@@ -1344,14 +1514,24 @@ class AcquisitionMixin:
         if callable(update_runtime):
             update_runtime("raw_stack_save_failed", {"task_id": task_id, "message": message})
         print(f"SIM raw stack save failed: {task_id} {message}")
+        if SimMainWindow._sim9_batch_event(self, task_id, "save_failed", message):
+            return
         message_lines = message.splitlines()
         display_message = message_lines[0] if message_lines else "SIM raw stack save failed."
-        qw.QMessageBox.warning(self, "SIM9 Frames Save Error", display_message)
+        if not self.__dict__.get("_sim_stage_position_closing", False):
+            qw.QMessageBox.warning(self, "SIM9 Frames Save Error", display_message)
 
     def slot_handle_sim_acquisition_failed(self, task_id, message):
+        post_sim9_pattern.event(self, task_id, "failed")
+        if SimMainWindow._sim9_batch_stale_signal(self, task_id, capture=True):
+            return
         self.sim_acquisition_in_progress = False
         self._sim_z_stack_acquisition_pending = {}
-        self._clear_sim_raw_pending_save_path(task_id)
+        batch = self.__dict__.get("_sim9_batch")
+        in_batch = batch is not None and batch.task_id == str(task_id)
+        writer_inflight = bool(in_batch and self._sim_raw_pending_save_specs.get(str(task_id), {}).get("_writing"))
+        if not writer_inflight:
+            self._clear_sim_raw_pending_save_path(task_id)
         restore_routing = getattr(self, "_restore_sim_post_acquisition_routing_after_raw_only", None)
         if callable(restore_routing):
             restore_routing()
@@ -1365,6 +1545,8 @@ class AcquisitionMixin:
         if callable(update_runtime):
             update_runtime("acquisition_failed", {"task_id": task_id})
         print(f"SIM acquisition failed: {task_id} {message}")
+        if SimMainWindow._sim9_batch_event(self, task_id, "failed", message, writer_inflight=writer_inflight):
+            return
         if self.sim_resume_preview_after_acquisition and self.sim_camera_connected:
             self.sim_resume_preview_after_acquisition = False
             self.start_sim_preview()
@@ -1373,7 +1555,8 @@ class AcquisitionMixin:
         appended_warning_lines = set()
         for line in message_lines[1:]:
             if (
-                line.startswith("SIM9: ")
+                line.startswith(("SIM9: ", "AOTF NI ·", "AOTF 关光未确认", "AOTF 故障仍锁定"))
+                or line.lstrip().startswith(("Status Code:", "Device Specified:", "Task Name:"))
                 or "SLM may still be on z-scan RO" in line
                 or "formal SIM running order could not be restored" in line
             ):
@@ -1402,12 +1585,20 @@ class AcquisitionMixin:
                     display_message += f"\nPartial Z-stack saved to: {retained_text}"
         if return_warning and return_warning not in display_message:
             display_message += f"\n{return_warning}"
-        qw.QMessageBox.warning(self, "SIM Acquisition Error", display_message)
+        if not self.__dict__.get("_sim_stage_position_closing", False):
+            qw.QMessageBox.warning(self, "SIM Acquisition Error", display_message)
 
     def slot_handle_sim_acquisition_cancelled(self, task_id, message):
+        post_sim9_pattern.event(self, task_id, "failed")
+        if SimMainWindow._sim9_batch_stale_signal(self, task_id, capture=True):
+            return
         self.sim_acquisition_in_progress = False
         self._sim_z_stack_acquisition_pending = {}
-        self._clear_sim_raw_pending_save_path(task_id)
+        batch = self.__dict__.get("_sim9_batch")
+        in_batch = batch is not None and batch.task_id == str(task_id)
+        writer_inflight = bool(in_batch and self._sim_raw_pending_save_specs.get(str(task_id), {}).get("_writing"))
+        if not writer_inflight:
+            self._clear_sim_raw_pending_save_path(task_id)
         restore_routing = getattr(self, "_restore_sim_post_acquisition_routing_after_raw_only", None)
         if callable(restore_routing):
             restore_routing()
@@ -1421,6 +1612,8 @@ class AcquisitionMixin:
         if callable(update_runtime):
             update_runtime("acquisition_cancelled", {"task_id": task_id})
         print(f"SIM acquisition cancelled: {task_id} {message}")
+        if SimMainWindow._sim9_batch_event(self, task_id, "cancelled", message, writer_inflight=writer_inflight):
+            return
         return_warning = str(
             getattr(self, "_zscan_last_return_failure_message", "") or ""
         )

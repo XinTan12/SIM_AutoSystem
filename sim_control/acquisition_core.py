@@ -56,9 +56,10 @@ from .models import (
     normalize_mask_radius_mm,
 )
 from .protocols import CameraAdapter, DaqAdapter, SlmAdapter
+from .sim9_group_tiff import MAX_SIM9_GROUPS, MAX_SIM9_GROUP_BYTES
 from .tiff_timing import SIM9_TIMING_KEY, build_sim9_timing, dcam_raw_timing_snapshot
 from .z_acquisition_monitor import ZAcquisitionMonitor
-from .waveform import NIDaqWaveformBuilder, validate_daq_line_config
+from .waveform import NIDaqWaveformBuilder, build_formal_sim9_waveform, validate_daq_line_config
 from .z_scan_core import (
     FocusFrameCallback,
     ZReturnOutcome,
@@ -212,8 +213,11 @@ def run_single_acquisition(
     z_scan_plan: ZScanPlan | None = None,
     position_record_sink: Any | None = None,
     position_monitor: Any | None = None,
+    slm_wrap_qualification: dict[str, Any] | None = None,
 ) -> AcquisitionBatch:
     """Capture SIM9, owning a position session when autofocus is enabled."""
+    if task.continuous_group_count != 1 and z_scan_config is not None and z_scan_config.enabled:
+        raise HardwareError("Continuous SIM9 is unavailable with Z-Scan.")
     radius = normalize_mask_radius_mm(task.mask_radius_mm)
     prepared_name = str(pattern_result.metadata.get("running_order_name") or "")
     names = [str(task.running_order_name or ""), prepared_name]
@@ -233,6 +237,7 @@ def run_single_acquisition(
         formal_running_order_restore=formal_running_order_restore,
         on_focus_frame=on_focus_frame, z_scan_plan=z_scan_plan,
         position_record_sink=position_record_sink, position_monitor=position_monitor,
+        slm_wrap_qualification=slm_wrap_qualification,
     )
     if position_monitor is None and z_scan_config is not None and z_scan_config.enabled:
         if stage_adapter is None:
@@ -279,6 +284,7 @@ def _run_single_acquisition_impl(
     z_scan_plan: ZScanPlan | None = None,
     position_record_sink: Any | None = None,
     position_monitor: Any | None = None,
+    slm_wrap_qualification: dict[str, Any] | None = None,
 ) -> AcquisitionBatch:
     """同步运行一次 9 帧 SIM 采集；不依赖 Qt。
 
@@ -306,17 +312,31 @@ def _run_single_acquisition_impl(
     if task_id is None:
         task_id = new_task_id()
 
+    group_count = task.continuous_group_count
+    if type(group_count) is not int or not 1 <= group_count <= MAX_SIM9_GROUPS:
+        raise ValueError('Expected an integral SIM9 group count within the supported range.')
+    expected_frames = 9 * group_count
+    wrap_source = (slm_wrap_qualification or {}).get("source")
+    physical_wrap = group_count > 1 and wrap_source in {"local_operator_attested_measurement", "unverified_wrap"}
+    if group_count > 1 and not (physical_wrap or wrap_source == "simulation_only"):
+        raise HardwareError("Continuous SIM9 requires explicit physical or simulation wrap timing provenance.")
+    if group_count > 1 and int(task.camera.roi_width) * int(task.camera.roi_height) * expected_frames * 2 > MAX_SIM9_GROUP_BYTES:
+        raise HardwareError('Continuous SIM9 exceeds the 512 MiB raw image cap.')
+
     # 2) 广播"采集开始"事件，便于 GUI 切换状态显示。
     on_status("acquisition_starting", {"task_id": task_id, "laser_wavelength_nm": task.laser_wavelength_nm})
 
+    formal_ro_name = getattr(task, "running_order_name", "") or str(pattern_result.metadata.get("running_order_name", ""))
+
     def build_plan(timing):
-        return waveform_builder.build(
-            daq_config=daq_config,
-            timing=timing,
-            laser_wavelength_nm=task.laser_wavelength_nm,
-            exposure_us=task.camera.exposure_us,
-            frame_count=9,
-            include_role_matrix=False,
+        return build_formal_sim9_waveform(
+            waveform_builder, daq_config=daq_config, timing=timing,
+            laser_wavelength_nm=task.laser_wavelength_nm, exposure_us=task.camera.exposure_us,
+            lit_pair=pattern_result.slm_lit_pair_timing, running_order_name=formal_ro_name,
+            running_order_index=pattern_result.metadata.get("running_order_index"),
+            repertoire_name=str(pattern_result.metadata.get("repertoire_name") or ""),
+            **({"group_count": group_count, "slm_wrap_guard_us": slm_wrap_qualification["guard_us"]}
+               if group_count > 1 else {}),
         )
 
     # Preflight the waveform before any autofocus motion. Announce only the
@@ -368,8 +388,13 @@ def _run_single_acquisition_impl(
                 exc_info=True,
             )
 
+    daq_port_low_confirmed = False
+
     def make_capture_hardware_safe_for_return() -> None:
         """Best-effort camera/DAQ cleanup which must precede any Return move."""
+        nonlocal daq_port_low_confirmed
+        # Autofocus also cleans up before its final SIM9 capture.
+        daq_port_low_confirmed = False
 
         try:
             camera.disarm()
@@ -379,6 +404,8 @@ def _run_single_acquisition_impl(
             daq.set_all_low(daq_config.device_name)
         except Exception:
             logger.warning("Failed to set DAQ outputs low before Z-scan Return.", exc_info=True)
+        else:
+            daq_port_low_confirmed = True
 
     formal_dcam_timing = None
     formal_gap_us = None
@@ -606,13 +633,15 @@ def _run_single_acquisition_impl(
             "daq_call_finished_monotonic_s": daq_call_finished_s,
             "daq_call_time_basis": "time.perf_counter",
         }
+        if task.record_percent is None:
+            metadata["daq_port_low_confirmed"] = daq_port_low_confirmed
         if position_diagnostics is not None:
             metadata["z_position"] = dict(position_diagnostics)
         hardware_timestamp_reader = getattr(camera, "get_last_hardware_timestamps", None)
         if callable(hardware_timestamp_reader):
             try:
                 values = hardware_timestamp_reader()
-                if values is not None and len(values) == 9 and all(np.isfinite(float(v)) for v in values):
+                if values is not None and len(values) == expected_frames and all(np.isfinite(float(v)) for v in values):
                     metadata["frame_hardware_timestamps_s"] = [float(v) for v in values]
             except Exception:
                 logger.warning("Could not obtain optional DCAM hardware timestamps.", exc_info=True)
@@ -620,6 +649,7 @@ def _run_single_acquisition_impl(
             metadata[SIM9_TIMING_KEY] = build_sim9_timing(
                 acquisition_started_utc, metadata.get("frame_hardware_timestamps_s"), timestamps,
                 plan, daq_config.camera_trigger_line, dcam_timing_raw=formal_dcam_timing,
+                slm_wrap_qualification=slm_wrap_qualification,
             )
         if z_scan_result is not None:
             metadata["z_scan"] = {
@@ -660,18 +690,42 @@ def _run_single_acquisition_impl(
         # the gap when required by this capture's readback, never shorten a safe plan.
         final_gap_us = max(planned_gap_us, formal_gap_us) if formal_gap_us is not None else planned_gap_us
         if final_gap_us != planned_gap_us or planned_exposure_us != int(task.camera.exposure_us):
+            # Drop the initial packed waveform before allocating a replacement.
+            del plan
             plan = build_plan(replace(task.timing, inter_frame_gap_us=final_gap_us))
+        if group_count > 1:
+            context = (formal_dcam_timing or {}).get("camera_context", {})
+            width = int(context.get("roi_width_px") or task.camera.roi_width)
+            height = int(context.get("roi_height_px") or task.camera.roi_height)
+            if expected_frames * width * height * 2 > MAX_SIM9_GROUP_BYTES:
+                raise HardwareError('Applied camera ROI exceeds the continuous SIM9 image cap.')
+            if physical_wrap and (task.camera.exposure_us != slm_wrap_qualification.get("exposure_us")
+                                  or task.timing.sample_rate_hz != slm_wrap_qualification.get("sample_rate_hz")):
+                raise HardwareError('The final waveform no longer matches the SLM wrap parameters.')
+        gap_model = plan.metadata.get("slm_lit_pair_timing")
+        actual_gap_samples = plan.metadata.get("inter_frame_gap_samples")
         on_status("waveform_ready", {
             "task_id": task_id, "sample_count": plan.sample_count, "duration_s": plan.duration_s,
-            "inter_frame_gap_us": final_gap_us,
+            "inter_frame_gap_us": (actual_gap_samples * 1_000_000 / plan.sample_rate_hz
+                                   if actual_gap_samples is not None else final_gap_us),
+            "slm_lit_pair_timing": gap_model,
         })
         for warning in getattr(plan, "warnings", []):
             on_status("waveform_warning", {"task_id": task_id, "message": warning})
         _raise_if_cancelled(stop_event)
-        # 6b) arm：相机进入"等待外触发"状态，frame_count 必须与 9 一致。
+        # A source-based floor is only useful for the selected board RO.
+        selected_index = pattern_result.metadata.get("running_order_index")
+        verify_selected = getattr(slm, "verify_selected_running_order", None)
+        if physical_wrap and (type(selected_index) is not int or not callable(verify_selected)):
+            raise HardwareError('The selected R11 Running Order cannot be verified before continuous SIM9.')
+        if physical_wrap and (not gap_model or gap_model.get("source") == "unavailable"):
+            raise HardwareError("Continuous SIM9 requires a matched local F180 timing model.")
+        if gap_model and gap_model["source"] != "unavailable" and type(selected_index) is int and callable(verify_selected):
+            verify_selected(selected_index)
+        # 6b) 一次 arm 定长缓存，随后播放与请求帧数完全一致的一个有限波形。
         if position_monitor is not None:
             position_monitor.start_capture()
-        camera.arm(frame_count=9)
+        camera.arm(frame_count=expected_frames)
         _raise_if_cancelled(stop_event)
         # 6c) 激活 SLM 图案或 Running Order。
         slm.activate_prepared_patterns()
@@ -679,6 +733,7 @@ def _run_single_acquisition_impl(
         #       （EXT_RUN）前预期为 0x54 MHW，真正的 ACT 发生在波形播放期间。
         #       查询失败只记 warning，不影响采集；旧 fake/adapter 无此方法则跳过。
         activation_state_reader = getattr(slm, "get_running_order_activation_state", None)
+        activation_state = None
         if callable(activation_state_reader):
             try:
                 activation_state = activation_state_reader()
@@ -693,6 +748,8 @@ def _run_single_acquisition_impl(
                         "name": activation_state.get("name", ""),
                     },
                 )
+        if physical_wrap and (not isinstance(activation_state, Mapping) or activation_state.get("code") != 0x54):
+            raise HardwareError("SLM 尚未确认处于 0x54 MHW 待触发状态，未启动连续波形。")
         _raise_if_cancelled(stop_event)
         # 6d) 播放 DAQ 波形：USB-6423 输出同步 TTL；播放期间相机/SLM 协同工作。
         try:
@@ -710,10 +767,10 @@ def _run_single_acquisition_impl(
                 raise AcquisitionCancelled("Acquisition cancelled.") from exc
             raise
         _raise_if_cancelled(stop_event)
-        # 6e) 从相机读取 9 帧 stack 与时间戳；取消语义同上。
+        # 6e) 从同一次相机 arm 读取全部帧及其时间戳；取消语义同上。
         try:
             stack, timestamps = camera.read_frame_sequence(
-                frame_count=9,
+                frame_count=expected_frames,
                 pattern_files=pattern_result.pattern_files,
                 laser_wavelength_nm=task.laser_wavelength_nm,
                 frame_callback=emit_frame_captured,
@@ -721,7 +778,7 @@ def _run_single_acquisition_impl(
             )
             if position_monitor is not None:
                 position_monitor.mark_event("frames_returned")
-            validated_stack = _validate_acquisition_result(stack, timestamps, expected_frames=9)
+            validated_stack = _validate_acquisition_result(stack, timestamps, expected_frames=expected_frames)
         except Exception as exc:
             if _stop_requested(stop_event):
                 raise AcquisitionCancelled("Acquisition cancelled.") from exc
@@ -756,7 +813,7 @@ def _run_single_acquisition_impl(
                 raise HardwareError(f"{exc}\nSIM9: {detail}") from exc
             raise
         if position_monitor is not None:
-            position_monitor.complete_capture(9)
+            position_monitor.complete_capture(expected_frames)
             position_diagnostics = finish_position_record(position_monitor)
         _raise_if_cancelled(stop_event)
     except Exception as exc:
@@ -804,7 +861,7 @@ def _run_single_acquisition_impl(
 
     # 8) stack/timestamps 必须满足项目协议；任意不符立即抛 HardwareError。
     try:
-        validated_stack = _validate_acquisition_result(stack, timestamps, expected_frames=9)
+        validated_stack = _validate_acquisition_result(stack, timestamps, expected_frames=expected_frames)
     except Exception as exc:
         if z_scan_initial_z_um is not None:
             attach_z_return_outcome(exc, z_return_outcome)

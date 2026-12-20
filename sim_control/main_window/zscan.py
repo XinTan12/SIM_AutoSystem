@@ -434,6 +434,7 @@ class ZScanMixin:
 
     def _set_zscan_formal_controls_enabled(self, enabled):
         """Interlock every Z-Scan control while a formal acquisition is active."""
+        enabled = bool(enabled and getattr(self, "_sim9_batch", None) is None)
         self._set_zscan_inputs_enabled(enabled)
         run_button = getattr(self.ui, "btn_main_zscan_run", None)
         if run_button is not None:

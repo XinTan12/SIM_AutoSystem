@@ -90,6 +90,10 @@ from .models import (
 )
 from .illumination_na import effective_reconstruction_config, mask_radius_from_running_order_name
 from .runtime_diagnostics import command_stage, command_trace_scope
+from .slm_lit_pair_source import resolve_slm_lit_pair_timing
+from .slm_wrap_qualification import resolve_physical_slm_wrap
+from .sim_adapters import SimulatedCameraAdapter, SimulatedDaqAdapter, SimulatedSlmAdapter
+from .sim9_group_tiff import MAX_SIM9_GROUPS
 from .slm_repertoire import (
     SlmRepertoireProfile,
     read_slm_repertoire,
@@ -572,6 +576,18 @@ class SimAcquisitionWorker(QObject):
 
         try:
             expected_profile = payload.get("slm_repertoire_profile")
+            wrap_qualification = None
+            if task.continuous_group_count > 1:
+                if (is_z_stack or z_scan_enabled or payload.get("prepare_only")
+                        or not payload.get("prepare_running_order")):
+                    raise HardwareError("Continuous SIM9 requires a formal, non-Z-Scan Running Order.")
+                sim_wrap = payload.get("simulation_mode") is True
+                if sim_wrap:
+                    physical_daq = getattr(daq, "_daq", daq)
+                    if not (isinstance(camera, SimulatedCameraAdapter)
+                            and isinstance(slm, SimulatedSlmAdapter)
+                            and isinstance(physical_daq, SimulatedDaqAdapter)):
+                        raise HardwareError("Simulation wrap timing cannot be used with real adapters.")
             try:
                 validate_slm_repertoire(slm, expected_profile)
                 if task.mask_radius_mm != expected_profile.mask_radius_mm:
@@ -659,10 +675,27 @@ class SimAcquisitionWorker(QObject):
                 if ro_index is None:
                     # 没匹配到 RO → 抛错让 GUI 提示用户检查 SLM 烧录内容。
                     raise HardwareError("; ".join(warnings) or "No matching SLM running order found.")
+                if task.continuous_group_count > 1:
+                    if sim_wrap:
+                        # This is a purely synthetic pulse floor, not a measured R11 parameter.
+                        wrap_qualification = {"guard_us": 1, "source": "simulation_only"}
+                    else:
+                        wrap_qualification = resolve_physical_slm_wrap(
+                            slm, daq_config, expected_profile, ro_index, ro_name,
+                            task.camera.exposure_us, sample_rate_hz=task.timing.sample_rate_hz,
+                            edge_pulse_us=task.timing.edge_pulse_us,
+                            slm_enable_guard_us=task.timing.slm_enable_guard_us,
+                        )
                 # 5a) 规整成统一 PatternPreparationResult，下游 acquisition_core 才能消费。
                 try:
                     result = slm.select_running_order(ro_index)
                     pattern_result = _coerce_running_order_pattern_result(result, ro_index, ro_name)
+                    if wrap_qualification is not None and (
+                        result.get("activation_type") != 0x04
+                        or result.get("running_order_index") != ro_index
+                        or result.get("running_order_name") != ro_name
+                    ):
+                        raise HardwareError("Continuous SIM9 requires explicit ACT_HARDWARE and matching SLM RO readback.")
                 except Exception as exc:
                     emit_status("slm_repertoire_invalid", {"message": str(exc)})
                     raise
@@ -672,6 +705,20 @@ class SimAcquisitionWorker(QObject):
                     "running_order_selected",
                     _running_order_payload(result, pattern_result, ro_index, ro_name, warnings),
                 )
+            selected_ro_index = pattern_result.metadata.get("running_order_index")
+            selected_ro_name = str(pattern_result.metadata.get("running_order_name") or "")
+            # Resolve from the validated board inventory and this exact RO, not
+            # a path, a mask radius alone, or an old expected camera bucket.
+            lit_pair = None
+            if type(selected_ro_index) is int and selected_ro_name:
+                lit_pair = resolve_slm_lit_pair_timing(
+                    expected_profile, selected_ro_index, selected_ro_name,
+                    **({"required_f180_sha256": wrap_qualification["archive_sha256"]}
+                       if wrap_qualification is not None and not sim_wrap else {}),
+                )
+            if wrap_qualification is not None and not sim_wrap and lit_pair is None:
+                raise HardwareError("Continuous SIM9 requires the matching supported nine-step HWA h program.")
+            pattern_result = replace(pattern_result, slm_lit_pair_timing=lit_pair)
             if is_z_stack:
                 if z_scan_config is None or not z_scan_enabled:
                     raise ValueError("Z-stack acquisition requires an enabled z_scan_config.")
@@ -900,6 +947,7 @@ class SimAcquisitionWorker(QObject):
                     on_focus_frame=on_focus_frame if focus_writer_started else None,
                     position_record_sink=position_writer,
                     z_scan_plan=z_scan_plan,
+                    **({'slm_wrap_qualification': wrap_qualification} if wrap_qualification else {}),
                 )
             objective_id = payload.get("objective_id")
             if objective_id is not None:
@@ -972,10 +1020,16 @@ class SimAcquisitionWorker(QObject):
                     camera.disarm()
                 except Exception:
                     logger.warning("Failed to disarm camera during Z-stack worker cleanup.", exc_info=True)
+                low_confirmed = False
                 try:
                     daq.set_all_low(daq_config.device_name)
                 except Exception:
                     logger.warning("Failed to set DAQ low during Z-stack worker cleanup.", exc_info=True)
+                else:
+                    low_confirmed = True
+                emit_status("sim9_z_stack_daq_cleanup", {
+                    "task_id": task_id, "daq_device": daq_config.device_name, "low_confirmed": low_confirmed,
+                })
 
 
     def _finish_position_report(
@@ -1854,6 +1908,12 @@ class SimAcquisitionController(QObject):
         return bool(self._aotf_session is not None and self._aotf_session.enabled)
 
     @property
+    def confirmed_live_laser_wavelength_nm(self) -> int | None:
+        if not self.live_laser_enabled or self._shutdown_requested:
+            return None
+        return self.daq_adapter.confirmed_live_output_nm
+
+    @property
     def aotf_pattern_wavelength_nm(self) -> int | None:
         return None if self._aotf_session is None else self._aotf_session.pattern_nm
 
@@ -2182,7 +2242,8 @@ class SimAcquisitionController(QObject):
             return self._illuminate_immediate_pattern(device, line_index, cancel_event, result)
 
     def activate_immediate_running_order(
-        self, ro_index: int, wavelength_nm: int, *, cancel_event: threading.Event | None = None
+        self, ro_index: int, wavelength_nm: int, *, cancel_event: threading.Event | None = None,
+        require_dark_aotf: bool = False,
     ) -> dict[str, Any]:
         """选中并激活 immediate RO；AOTF 模式只换图，不自动出光。
 
@@ -2196,6 +2257,9 @@ class SimAcquisitionController(QObject):
         self._require_widefield_released()
         if self.is_busy or self._shutdown_requested:
             raise HardwareError("Stop acquisition before activating immediate live.")
+        if require_dark_aotf and (self._aotf_session is None or self.is_immediate_live_engaged):
+            # Automatic post-acquisition patterns must never enter the legacy light-on path.
+            raise HardwareError("Automatic SLM pattern selection requires an idle, dark AOTF session.")
         if self._aotf_session is not None:
             if ro_index is None:
                 if self.aotf_standalone_wavelength_nm is None:
@@ -2209,9 +2273,26 @@ class SimAcquisitionController(QObject):
         with self._switch_immediate_illumination() as lowered_device:
             return self._activate_verified_immediate_ro(ro_index, wavelength_nm, lowered_device, cancel_event)
 
+    def activate_dark_flm_preview_running_order(
+        self, ro_index: int, wavelength_nm: int, *, expected_profile: SlmRepertoireProfile,
+        expected_daq: DaqLineConfig, cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Load an FLM preview pattern after this SIM9 run confirmed its existing all-low write.
+
+        The GUI owns that task-bound acknowledgement and the serial hardware lane.
+        This endpoint rechecks the runtime and cannot write NI or acquire a live-laser lease.
+        """
+        self._require_widefield_released()
+        if (self.red_laser_nm != 647 or self._aotf_session is not None or self._shutdown_requested
+                or self.is_busy or self.is_immediate_live_engaged):
+            raise HardwareError("Automatic dark 3dir requires idle, unilluminated SIM-FLM.")
+        if self.repertoire_profile is not expected_profile or self.daq_config != expected_daq:
+            raise HardwareError("SIM-FLM repertoire or DAQ configuration changed after the acquisition.")
+        return self._activate_verified_immediate_ro(ro_index, wavelength_nm, None, cancel_event, slm_only=True)
+
     def _activate_verified_immediate_ro(
         self, ro_index: int, wavelength_nm: int, lowered_device: str | None,
-        cancel_event: threading.Event | None,
+        cancel_event: threading.Event | None, *, slm_only: bool = False,
     ) -> dict[str, Any]:
         if cancel_event is not None and cancel_event.is_set():
             return {}
@@ -2233,9 +2314,13 @@ class SimAcquisitionController(QObject):
                 f"Immediate RO '{ro_name}' wavelength ({parsed_wavelength}) does not match "
                 f"selected {wavelength_nm} nm; refusing to drive laser."
             )
-        device, line_index = self._immediate_laser_line(wavelength_nm)
-        if self._aotf_session is None and not self._preflight_immediate_daq(device, lowered_device, cancel_event):
-            return {}
+        if slm_only:
+            if parsed is None or parsed["slot"] != "3dir":
+                raise HardwareError("Automatic dark selection requires a 3dir Running Order.")
+        else:
+            device, line_index = self._immediate_laser_line(wavelength_nm)
+            if self._aotf_session is None and not self._preflight_immediate_daq(device, lowered_device, cancel_event):
+                return {}
         if cancel_event is not None and cancel_event.is_set():
             return {}
         try:
@@ -2277,7 +2362,7 @@ class SimAcquisitionController(QObject):
         with command_stage("激活 SLM 图案"):
             self.slm_adapter.activate_prepared_patterns()
         selected = {"running_order_index": ro_index, "running_order_name": ro_name, "wavelength_nm": wavelength_nm}
-        if self._aotf_session is not None:
+        if slm_only or self._aotf_session is not None:
             return selected
         return self._illuminate_immediate_pattern(device, line_index, cancel_event, selected)
 
@@ -2551,6 +2636,16 @@ class SimAcquisitionController(QObject):
             # task execution time.  Keep ``start_um`` only as a legacy schema
             # field; never dispatch a persisted machine coordinate to hardware.
             selected_z_scan_config = replace(selected_z_scan_config, start_um=None)
+        groups = task.continuous_group_count
+        if type(groups) is not int or not 1 <= groups <= MAX_SIM9_GROUPS:
+            raise ValueError("Unsupported continuous SIM9 group count.")
+        if groups > 1:
+            if int(self.red_laser_nm) != 638:
+                raise HardwareError('Continuous SIM9 is available only for SIM microfluidics.')
+            if acquisition_mode != "single" or selected_z_scan_enabled or prepare_only or not prepare_running_order:
+                raise HardwareError("Continuous SIM9 is available only as formal, non-Z-Scan raw acquisition.")
+            if bool((reconstruction_config or self.reconstruction_config).enabled):
+                raise HardwareError("Continuous SIM9 is raw-only; reconstruct individual 9-frame groups separately.")
         if acquisition_mode not in {"single", "z_stack"}:
             raise ValueError(f"Unsupported acquisition mode: {acquisition_mode!r}")
         if (
@@ -2636,6 +2731,7 @@ class SimAcquisitionController(QObject):
         payload = {
             "task_id": task_id,
             "task": task_snap,
+            "simulation_mode": bool(self.backend.simulation_mode),
             "record_percent": record_percent,
             "daq_config": daq_snap,
             "pattern_result": pattern_result,
@@ -2687,6 +2783,15 @@ class SimAcquisitionController(QObject):
         for stop_event in list(self._active_stop_events.values()):
             stop_event.set()
         self.signal_status_changed.emit("stop_requested", {})
+
+    def stop_task(self, task_id: str) -> bool:
+        """Request cancellation only for the matching outstanding task."""
+        stop_event = self._active_stop_events.get(str(task_id))
+        if stop_event is None:
+            return False
+        stop_event.set()
+        self.signal_status_changed.emit("stop_requested", {"task_id": str(task_id)})
+        return True
 
     def _clear_stop_event_for_summary(self, payload: dict[str, Any]) -> None:
         """signal_acquisition_summary_ready 的清理回调；避免 controller 接收 raw stack。"""

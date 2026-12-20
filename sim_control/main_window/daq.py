@@ -5,14 +5,19 @@
 
 from __future__ import annotations
 
+from sim_control.main_window import post_sim9_pattern
+
 import copy
 import logging
 from PyQt5.QtCore import QObject, QThread, Qt, pyqtSlot, QTimer
 import PyQt5.QtWidgets as qw
 import time
 from threading import Event
+from sim_control.adapters import find_best_running_order
 from sim_control.config_store import app_config_from_dict, app_config_to_dict
-from sim_control.daq_testing import DaqTestRunner, _PulseTestWorker, build_daq_test_target_items
+from sim_control.daq_testing import (
+    DaqTestRunner, SLM_WRAP_QUALIFICATION_TEST_ID, _PulseTestWorker, build_daq_test_target_items,
+)
 from sim_control.gui import read_daq_config_from_line_combos
 from sim_control.models import LASER_ROLE_MAP
 from sim_control.main_window.helpers import _ConnectWorker, _GuiCallbackBridge
@@ -21,6 +26,7 @@ from sim_control.waveform import parse_line_name, validate_daq_line_config
 
 
 logger = logging.getLogger(__name__)
+
 
 DAQ_UNSYNCED_REASON = "DAQ 线位还没有同步到硬件控制，请点 Refresh 重试"
 DAQ_CONTROLS_UNSYNCED_TEXT = "DAQ 控件没有同步成功，请点 Refresh 重试"
@@ -464,6 +470,7 @@ class DaqMixin:
             combo.clear()
             for target_id, label in build_daq_test_target_items(
                 self.sim_app_config.daq, aotf_enabled=SimMainWindow._aotf_config(self) is not None,
+                include_slm_wrap_qualification=SimMainWindow._main_daq_wrap_test_available(self),
             ):
                 combo.addItem(label, target_id)
             index = combo.findData(selected)
@@ -709,6 +716,7 @@ class DaqMixin:
         SimMainWindow._apply_main_daq_edit(self, config)
 
     def _apply_main_daq_edit(self, candidate):
+        post_sim9_pattern.cancel(self, flm_only=True)
         if candidate == self.sim_app_config.daq:
             return
         try:
@@ -774,6 +782,102 @@ class DaqMixin:
             if test_button is not None:
                 test_button.setEnabled(False)
 
+    def _main_daq_wrap_test_available(self):
+        return (
+            getattr(self.ui, "spin_sim9_group_count", None) is not None
+            and SimMainWindow._aotf_config(self) is not None
+        )
+
+    def _main_daq_wrap_idle_reason(self):
+        """A dark approval never authorizes stopping or waiting for other operations."""
+        owner = getattr(self, "sim_acquisition_controller", None)
+        active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
+        if (
+            getattr(owner, "live_laser_enabled", False) is True
+            or getattr(self, "_sim_live_stop_pending", False)
+            or SimMainWindow._slm_stop_failed(self)
+            or (callable(active_or_pending) and active_or_pending())
+        ):
+            return "Turn off Live Laser and finish any active SLM pattern operation, then click Test again."
+        if any(getattr(self, name, False) for name in (
+            "sim_preview_requested", "sim_preview_active", "sim_preview_stop_in_progress",
+            "sim_preview_restart_requested", "sim_preview_planned_restart",
+        )):
+            return "Stop SIM Camera Live/preview first, then click Test again."
+        return ""
+
+    def _main_daq_wrap_test_signature(self, daq_config):
+        """Bind a dark-test approval to one runtime and one exact formal RO."""
+        cfg = self.sim_app_config
+        owner = self.sim_acquisition_controller
+        profile = owner.require_slm_repertoire()
+        excluded = set(getattr(owner, "_immediate_ro_indices", None) or ())
+        index, name, warnings = find_best_running_order(
+            list(profile.running_orders),
+            wavelength_nm=int(cfg.selected_laser_nm),
+            exposure_us=int(cfg.camera.exposure_us),
+            exclude_indices=excluded,
+            mask_radius_mm=profile.mask_radius_mm,
+        )
+        if index is None:
+            raise ValueError("; ".join(warnings) or "No matching formal Running Order.")
+        return owner, profile, index, name, copy.deepcopy((
+            daq_config, cfg.camera, cfg.timing, cfg.aotf, cfg.backend, cfg.selected_laser_nm, excluded,
+        ))
+
+    def _confirm_main_daq_wrap_test(self, ro_name):
+        dialog = qw.QDialog(self)
+        dialog.setWindowTitle("SLM Wrap Qualification (dark)")
+        layout = qw.QVBoxLayout(dialog)
+        explanation = qw.QLabel(
+            f"Running Order: {ro_name}\n"
+            "Use 18 triggers first, then 45. This diagnostic sends SLM control pulses only; "
+            "it does not expose the camera, enable a laser, or create a qualification certificate. "
+            "Record independent evidence that each new group starts at phase 1."
+        )
+        explanation.setWordWrap(True)
+        explanation.setMaximumWidth(510)
+        layout.addWidget(explanation)
+        form = qw.QFormLayout()
+        group_count = qw.QComboBox()
+        group_count.addItem("18 SLM triggers (2 groups, first trial)", 2)
+        group_count.addItem("45 SLM triggers (5 groups, verification)", 5)
+        trial_gap = qw.QDoubleSpinBox()
+        trial_gap.setRange(1.0, 1000.0)
+        trial_gap.setDecimals(3)
+        trial_gap.setValue(10.0)
+        trial_gap.setSuffix(" ms")
+        form.addRow("Trial length:", group_count)
+        form.addRow("Trial FINISH-to-next-TRIGGER gap:", trial_gap)
+        layout.addLayout(form)
+        disclaimer = qw.QLabel("The trial gap is a test setting, not a verified safe minimum.")
+        disclaimer.setWordWrap(True)
+        layout.addWidget(disclaimer)
+        setup = qw.QLabel(
+            "At the instrument, close the physical shutter, check the interlock, verify the "
+            "sample path is dark, and set up independent pattern/optical monitoring."
+        )
+        setup.setWordWrap(True)
+        setup.setMaximumWidth(510)
+        layout.addWidget(setup)
+        dark = qw.QCheckBox("I verified the dark setup and monitoring at the instrument.")
+        layout.addWidget(dark)
+        buttons = qw.QDialogButtonBox(qw.QDialogButtonBox.Ok | qw.QDialogButtonBox.Cancel)
+        run = buttons.button(qw.QDialogButtonBox.Ok)
+        cancel = buttons.button(qw.QDialogButtonBox.Cancel)
+        run.setText("Run dark trial")
+        run.setAutoDefault(False)
+        run.setEnabled(False)
+        cancel.setDefault(True)
+        cancel.setFocus()
+        dark.toggled.connect(run.setEnabled)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec_() != qw.QDialog.Accepted or not dark.isChecked():
+            return None
+        return int(group_count.currentData()), int(round(trial_gap.value() * 1_000))
+
     def on_main_daq_test_clicked(self, *, _record_percent=None):
         """运行 DAQ 测试：运行中再点为取消；否则按 B1 安全互锁后台执行选中测试。"""
         # 1) 取消分支：worker 在跑 → cancel（置位 stop_event）。
@@ -816,6 +920,9 @@ class DaqMixin:
         if not target_id:
             self.ui.lbl_main_daq_status.setText("Please select a test target.")
             return
+        wrap = target_id == SLM_WRAP_QUALIFICATION_TEST_ID
+        if wrap and not SimMainWindow._main_daq_wrap_test_available(self):
+            return
         # 3) 校验 DAQ 配置（任一线位缺失即拒绝，不启动 worker）。
         try:
             daq_config = read_daq_config_from_line_combos(
@@ -826,43 +933,91 @@ class DaqMixin:
             qw.QMessageBox.critical(self, "DAQ Test", str(exc))
             return
         if SimMainWindow._aotf_config(self) is not None:
-            if (target_id not in {"sim_acquisition", "slm_activation_timing"}
+            if (target_id not in {"sim_acquisition", "slm_activation_timing", SLM_WRAP_QUALIFICATION_TEST_ID}
                     or daq_config != self.sim_app_config.daq
                     or SimMainWindow._slm_stop_failed(self)):
                 self.ui.lbl_main_daq_status.setText("AOTF: verify wiring, diagnostic target and shutdown.")
                 return
-            if _record_percent is None:
+            if not wrap and _record_percent is None:
                 _record_percent = SimMainWindow._snapshot_record_percent(self)
-        # 4) B1 安全互锁：先关找样品激光（set_line 整 port 写与诊断波形互斥，遵 2026-06-24）。
-        stop_immediate = getattr(self, "stop_immediate_live_mode", None)
-        if callable(stop_immediate):
-            stop_immediate(reset_dropdown=False)
-        record_nm = self.sim_app_config.selected_laser_nm if _record_percent is not None else None
 
-        def resume_test():
-            if (self.ui.cmb_main_daq_test_target.currentData() == target_id
-                    and (record_nm is None or self.sim_app_config.selected_laser_nm == record_nm)):
-                SimMainWindow.on_main_daq_test_clicked(self, _record_percent=_record_percent)
+        def wrap_current():
+            try:
+                current = read_daq_config_from_line_combos(
+                    self.main_daq_line_combos,
+                    device_name=self.ui.cmb_main_daq_device.currentText(),
+                )
+                return (
+                    SimMainWindow._main_daq_wrap_test_available(self)
+                    and current == daq_config == self.sim_app_config.daq
+                    and self.ui.cmb_main_daq_test_target.currentData() == target_id
+                    and not getattr(self, "_sim_stage_position_closing", False)
+                    and not SimMainWindow._daq_controls_locked(self)
+                    and not SimMainWindow._sim_runtime_busy(self)
+                    and not SimMainWindow._main_daq_wrap_idle_reason(self)
+                    and signature[0] is self.sim_acquisition_controller
+                    and signature == SimMainWindow._main_daq_wrap_test_signature(self, current)
+                )
+            except Exception:
+                return False
 
-        if SimMainWindow._defer_aotf_record(self, resume_test):
-            return
-        active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
-        if callable(active_or_pending) and active_or_pending():
-            qw.QMessageBox.warning(
-                self,
-                "DAQ Test",
-                "找样品激光仍在收尾，已阻止 DAQ 测试。请等待关光完成后重试。",
-            )
-            return
-        # 5) 就绪 controller + 共享 adapter。
-        if not SimMainWindow._sim_runtime_ready(self, resume_test):
-            return
+        wrap_options = {}
+        if wrap:
+            reason = SimMainWindow._main_daq_wrap_idle_reason(self)
+            if reason:
+                self.ui.lbl_main_daq_status.setText(reason)
+                return
+            if not SimMainWindow._sim_runtime_ready(self, None):
+                self.ui.lbl_main_daq_status.setText("Wait until the runtime is ready, then click Test again.")
+                return
+            try:
+                signature = SimMainWindow._main_daq_wrap_test_signature(self, daq_config)
+            except Exception as exc:
+                qw.QMessageBox.warning(self, "SLM Wrap Qualification", str(exc))
+                return
+            if not wrap_current():
+                self.ui.lbl_main_daq_status.setText("Wrap settings changed. Review and confirm again.")
+                return
+            options = SimMainWindow._confirm_main_daq_wrap_test(self, signature[3])
+            if options is None:
+                return
+            if (not wrap_current() or not SimMainWindow._sim_runtime_ready(self, None)
+                    or not wrap_current()):
+                self.ui.lbl_main_daq_status.setText("Wrap settings changed. Review and confirm again.")
+                return
+            groups, trial_guard_us = options
+            wrap_options = dict(wrap_groups=groups, wrap_trial_guard_us=trial_guard_us, wrap_dark_authorized=True)
+        else:
+            # 4) B1 安全互锁：先关找样品激光（set_line 整 port 写与诊断波形互斥，遵 2026-06-24）。
+            stop_immediate = getattr(self, "stop_immediate_live_mode", None)
+            if callable(stop_immediate):
+                stop_immediate(reset_dropdown=False)
+            record_nm = self.sim_app_config.selected_laser_nm if _record_percent is not None else None
+
+            def resume_test():
+                if (self.ui.cmb_main_daq_test_target.currentData() == target_id
+                        and (record_nm is None or self.sim_app_config.selected_laser_nm == record_nm)):
+                    SimMainWindow.on_main_daq_test_clicked(self, _record_percent=_record_percent)
+
+            if SimMainWindow._defer_aotf_record(self, resume_test):
+                return
+            active_or_pending = getattr(self, "_immediate_live_active_or_pending", None)
+            if callable(active_or_pending) and active_or_pending():
+                qw.QMessageBox.warning(
+                    self,
+                    "DAQ Test",
+                    "找样品激光仍在收尾，已阻止 DAQ 测试。请等待关光完成后重试。",
+                )
+                return
+            # 5) 就绪 controller + 共享 adapter。
+            if not SimMainWindow._sim_runtime_ready(self, resume_test):
+                return
         controller = getattr(self, "sim_acquisition_controller", None)
         if controller is None:
             qw.QMessageBox.warning(self, "DAQ Test", "SIM runtime unavailable. Cannot run DAQ test.")
             return
         profile = None
-        if str(target_id) in {"sim_acquisition", "slm_activation_timing"}:
+        if str(target_id) in {"sim_acquisition", "slm_activation_timing", SLM_WRAP_QUALIFICATION_TEST_ID}:
             try:
                 profile = controller.require_slm_repertoire()
             except Exception as exc:
@@ -870,21 +1025,24 @@ class DaqMixin:
                 return
         # 6) B1：暂停 live preview 让出相机/DAQ；记 resume 标志，测试结束后安全恢复。
         resume_preview = bool(
-            self.sim_camera_connected
+            not wrap and self.sim_camera_connected
             and not self.sim_acquisition_in_progress
             and (getattr(self, "sim_preview_requested", False) or self.sim_preview_active)
         )
-        if resume_preview or self.sim_preview_active or self.sim_preview_stop_in_progress:
+        if not wrap and (resume_preview or self.sim_preview_active or self.sim_preview_stop_in_progress):
             self.sim_preview_requested = False
             if not self.stop_sim_preview(wait=True):
                 qw.QMessageBox.warning(self, "DAQ Test", "SIM preview is still stopping. Please try again later.")
                 return
+        if wrap and not wrap_current():
+            self.ui.lbl_main_daq_status.setText("Wrap settings changed. Review and confirm again.")
+            return
         self._daq_test_resume_preview = resume_preview
         # 7) GUI 线程快照波长 + immediate RO 索引 + 配置（worker 内不读 Qt；排除 immediate RO）。
         selected_laser_nm = int(self.sim_app_config.selected_laser_nm)
         immediate_indices = set(getattr(controller, "_immediate_ro_indices", None) or ())
         config_snapshot = app_config_from_dict(app_config_to_dict(self.sim_app_config))
-        if config_snapshot.aotf is not None:
+        if config_snapshot.aotf is not None and _record_percent is not None:
             config_snapshot.aotf.record_percent[selected_laser_nm] = _record_percent
         runner = DaqTestRunner(
             camera_adapter=controller.camera_adapter,
@@ -907,8 +1065,10 @@ class DaqMixin:
                 selected_laser_nm=selected_laser_nm,
                 stop_event=stop_event,
                 acquisition_started_at_s=acquisition_started_at_s,
+                **wrap_options,
             )
 
+        post_sim9_pattern.cancel(self, flm_only=True)
         # 8) 进入运行态：按钮变 Cancel、禁用输入、状态提示。
         stop_event = Event()
         self._daq_test_btn_text = self.ui.btn_main_daq_test.text()

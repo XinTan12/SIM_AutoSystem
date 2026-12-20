@@ -26,6 +26,7 @@ class _SafeOutputs:
     device: str
     mask: int
     voltage: float
+    gates_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,18 @@ class AotfDaq:
     @property
     def shutdown_pending(self) -> bool:
         return self._blocked
+
+    @property
+    def confirmed_live_output_nm(self) -> int | None:
+        """The last acknowledged positive Live command; never wait on NI I/O."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._blocked or self._owned is None or not self._live_percent:
+                return None
+            return self._live_nm
+        finally:
+            self._lock.release()
 
     def check_live_health(self) -> None:
         """Poll, never wait for NI I/O, and latch a failed active Live session."""
@@ -173,7 +186,7 @@ class AotfDaq:
         try:
             return bool(self._daq.write_aotf_static(
                 safe.device, off_mask=safe.mask, mask=mask, off_voltage=safe.voltage,
-                voltage=voltage, cancel_event=cancel_event,
+                voltage=voltage, cancel_event=cancel_event, gates_only=safe.gates_only,
             ))
         except BaseException as exc:
             self._blocked = True
@@ -242,7 +255,7 @@ class AotfDaq:
             if self._live_nm not in (None, wavelength_nm):
                 self._clear(allow_uncommissioned_noop=False)
             try:
-                safe = self._safe_outputs()
+                safe = replace(self._safe_outputs(), gates_only=True)
                 voltage = self._request_power(wavelength_nm, percent)
             except Exception as initial:
                 if self._owned is not None:
@@ -308,7 +321,14 @@ class AotfDaq:
             if self._record is not None:
                 self._clear_outputs(self._owned or self._record.safe)
             else:
-                self._clear(allow_uncommissioned_noop=True)
+                # Explicit full reset retains its port-wide contract even if
+                # Live previously owned a smaller DAQ task.
+                if self._owned is not None and self._owned.gates_only:
+                    owned = self._owned
+                    self._clear_outputs(owned)
+                    self._clear_outputs(replace(owned, gates_only=False))
+                else:
+                    self._clear(allow_uncommissioned_noop=True)
 
     def play_waveform(self, device_name: str, plan: WaveformPlan, stop_event: Event | None = None) -> None:
         with self._lock:

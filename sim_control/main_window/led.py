@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from PyQt5.QtCore import QTimer
 import PyQt5.QtWidgets as qw
+from sim_control.button_style import set_confirmed_button_style
 from sim_control.led_power_controller import LedPowerController
 from sim_control.main_window.helpers import logger
 
@@ -91,6 +92,11 @@ class LedMixin:
         self.ui.btn_led_connect.setText("断开LED" if connected else "LED连接")
         self.ui.btn_led_connect.setEnabled(not blocked)
         self.ui.btn_led_power.setEnabled(not blocked and connected and enabled is not None)
+        set_confirmed_button_style(
+            self.ui.btn_led_power,
+            connected and enabled is True and not blocked
+            and not getattr(self, "_sim_stage_position_closing", False),
+        )
         self.ui.btn_led_power.setText(
             "LED：未知" if enabled is None and self._led_power_last_error
             else ("LED：ON" if enabled else "LED：OFF")

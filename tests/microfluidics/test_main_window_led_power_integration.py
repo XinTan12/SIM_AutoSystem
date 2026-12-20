@@ -104,6 +104,8 @@ class Host(QtWidgets.QWidget):
     _content_widget = legacy_main.MainWindow._content_widget
     # 微流控 _build_content 用它把共用 SIM 面板装进表单里的 panel_sim 容器。
     _setup_sim_panel = SimMainWindow._setup_sim_panel
+    _install_sim9_group_count = legacy_main.MainWindow._install_sim9_group_count
+    _sync_sim9_group_count_enabled = legacy_main.MainWindow._sync_sim9_group_count_enabled
 
     def __init__(self):
         super().__init__()

@@ -44,11 +44,14 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any
 import time
 import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .slm_lit_pair_source import SlmLitPairTiming
 
 from .aotf import AotfConfig
 from .z_stability import ZAcquisitionPositionSettings, ZStabilitySettings
@@ -375,6 +378,7 @@ class SimTaskConfig:
     timing: TimingConfig = field(default_factory=TimingConfig)
     mask_radius_mm: float = DEFAULT_MASK_RADIUS_MM
     record_percent: int | None = None  # Per-task snapshot, never a live preset.
+    continuous_group_count: int = 1  # Only manual MF raw capture may request multiple groups.
 
 
 @dataclass
@@ -393,6 +397,7 @@ class PatternPreparationResult:
     handles: list[int] = field(default_factory=list)
     prepared_at: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
+    slm_lit_pair_timing: SlmLitPairTiming | None = None
 
 
 @dataclass

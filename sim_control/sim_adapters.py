@@ -624,7 +624,7 @@ class SimulatedDaqAdapter:
 
     def write_aotf_static(
         self, device_name: str, *, off_mask: int, mask: int, off_voltage: float, voltage: float,
-        cancel_event: Any | None = None,
+        cancel_event: Any | None = None, gates_only: bool = False,
     ) -> bool:
         if cancel_event is not None and cancel_event.is_set():
             return False

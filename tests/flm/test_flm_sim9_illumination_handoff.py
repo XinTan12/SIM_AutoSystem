@@ -127,6 +127,12 @@ _CHECK = r"""
             window.sim_app_config.backend = original_backend
             window.stop_sim_preview = original_stop_preview
             window._sim_stage_position_closing = False
+            # start() above stands in for the entire worker. It must still emit
+            # a terminal result to release its provisional save number on close.
+            if tasks:
+                controller.signal_acquisition_cancelled.emit("sim9-test", "test cleanup")
+                wait_for(lambda: "sim9-test" not in window._sim_raw_pending_save_specs,
+                         "test cleanup: pending raw number was not released")
             window.sim_acquisition_in_progress = False
             window.sim_immediate_live_active = False
             controller._immediate_live_active = False

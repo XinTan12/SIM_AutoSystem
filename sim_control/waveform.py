@@ -33,7 +33,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from fractions import Fraction
 import math
 import re
 from typing import Any
@@ -84,6 +85,103 @@ class WaveformPlan:
     duration_s: float
     metadata: dict[str, Any]
     warnings: list[str]
+
+
+def build_formal_sim9_waveform(
+    builder, *, daq_config, timing, laser_wavelength_nm, exposure_us,
+    lit_pair=None, running_order_name="", running_order_index=None, repertoire_name="",
+    group_count=1, slm_wrap_guard_us=None,
+):
+    """Apply a local, identity-matched R11 FINISH-loop floor to the camera gap."""
+    if type(group_count) is not int or not 1 <= group_count <= 10:
+        raise ValueError("Invalid continuous SIM9 group count.")
+    if group_count > 1 and (type(slm_wrap_guard_us) is not int or slm_wrap_guard_us <= 0):
+        raise ValueError("Continuous SIM9 requires an explicit SLM wrap guard.")
+    model = None
+    base_gap_us = int(timing.inter_frame_gap_us)
+    rate = int(timing.sample_rate_hz)
+    if (lit_pair is not None and lit_pair.running_order_name == running_order_name
+            and rate > 0 and exposure_us > 0):
+        sample_us = Fraction(1_000_000, rate)
+        finish_sample = slm_trigger_to_exposure_delay_samples(rate) + NIDaqWaveformBuilder._us_to_samples(
+            exposure_us, rate,
+        )
+        # An engineering allowance of one existing command-pulse width.
+        # Not an R11 rearm specification. Allow FINISH recognition near the
+        # cycle boundary, and leave the same space after the modeled endpoint.
+        margin_samples = NIDaqWaveformBuilder._us_to_samples(timing.edge_pulse_us, rate)
+        finish_us = finish_sample * sample_us
+        margin_us = margin_samples * sample_us
+        period, wait = Fraction(lit_pair.loop_period_us), Fraction(lit_pair.preloop_us)
+
+        def iteration_end(finish_at):
+            # Strictly after FINISH; equality cannot safely assume that
+            # an asynchronous FINISH was recognized in the ending iteration.
+            passes = (finish_at - wait) // period + 1
+            return wait + max(1, passes) * period
+
+        nominal_ready_us = iteration_end(finish_us)
+        modeled_trigger_us = iteration_end(finish_us + margin_us) + margin_us
+        floor_samples = max(0, math.ceil(modeled_trigger_us / sample_us) - finish_sample)
+        base_gap_samples = NIDaqWaveformBuilder._us_to_samples(base_gap_us, rate)
+        if floor_samples > base_gap_samples:
+            # The existing builder accepts whole microseconds and rounds
+            # upward to samples. Keep the integer conversion conservative.
+            gap_us = math.ceil(floor_samples * sample_us)
+            timing = replace(timing, inter_frame_gap_us=max(base_gap_us, gap_us))
+        model = {
+            "source": lit_pair.source,
+            "repertoire_name": lit_pair.repertoire_name,
+            "running_order_name": running_order_name,
+            "preloop_us": float(wait),
+            "loop_period_us": float(period),
+            "nominal_ready_us_after_trigger": float(nominal_ready_us),
+            "modeled_min_next_trigger_us": float(modeled_trigger_us),
+            "engineering_margin_us": float(margin_us),
+            "required_finish_to_trigger_samples": floor_samples,
+            "slm_floor_applied": floor_samples > base_gap_samples,
+            "camera_based_gap_samples": base_gap_samples,
+            "hardware_verified": False,
+        }
+    elif running_order_name:
+        model = {"source": "unavailable", "running_order_name": running_order_name,
+                 "slm_floor_applied": False, "hardware_verified": False}
+
+    if model is not None:
+        if type(running_order_index) is int:
+            model["running_order_index"] = running_order_index
+        if repertoire_name and "repertoire_name" not in model:
+            model["repertoire_name"] = repertoire_name
+
+    continuous = {}
+    if group_count > 1:
+        # One uniform period must be safe even at the last-to-first RO transition.
+        timing = replace(timing, inter_frame_gap_us=max(
+            timing.inter_frame_gap_us, timing.edge_pulse_us, slm_wrap_guard_us,
+        ))
+        continuous = {"continuous_group_count": group_count}
+    plan = builder.build(
+        daq_config=daq_config, timing=timing, laser_wavelength_nm=laser_wavelength_nm,
+        exposure_us=exposure_us, frame_count=9 * group_count, include_role_matrix=False,
+        **continuous,
+    )
+    if continuous:
+        plan.metadata["slm_wrap_guard_us"] = slm_wrap_guard_us
+    if model is not None:
+        metadata = getattr(plan, "metadata", None)
+        selected_gap = metadata.get("inter_frame_gap_samples") if isinstance(metadata, dict) else None
+        if model["source"] != "unavailable" and (
+                selected_gap is None or selected_gap < model["required_finish_to_trigger_samples"]):
+            raise ValueError("The generated waveform does not meet the modeled SLM recovery interval.")
+        if isinstance(metadata, dict):
+            model["selected_finish_to_trigger_samples"] = int(selected_gap) if selected_gap is not None else None
+            metadata["slm_lit_pair_timing"] = model
+        if model["slm_floor_applied"]:
+            gap_ms = model["selected_finish_to_trigger_samples"] * 1000 / plan.sample_rate_hz
+            plan.warnings.append(f"已按匹配 RO 的 SLM 源码时序将帧间低电平延长到 {gap_ms:.3f} ms（非板卡实测）。")
+        elif model["source"] == "unavailable" and hasattr(plan, "warnings"):
+            plan.warnings.append("未匹配此 SLM Running Order 的循环时序；帧间隔仅按相机与现有设置，未验证 SLM 就绪。")
+    return plan
 
 
 def parse_line_name(line_name: str) -> tuple[str, int, int]:
@@ -154,6 +252,8 @@ class NIDaqWaveformBuilder:
         exposure_us: int,
         frame_count: int = 9,
         include_role_matrix: bool = True,
+        *,
+        continuous_group_count: int = 1,
     ) -> WaveformPlan:
         """生成一轮 SIM9 采集的 packed port 波形和诊断元数据。
 
@@ -188,6 +288,15 @@ class NIDaqWaveformBuilder:
         exposure_samples = self._us_to_samples(exposure_us, timing.sample_rate_hz)
         guard_samples = self._us_to_samples(timing.slm_enable_guard_us, timing.sample_rate_hz)
         delay_samples = slm_trigger_to_exposure_delay_samples(timing.sample_rate_hz)
+        if continuous_group_count > 1:
+            # Unlike a requested exposure, a minimum wait/pulse may never
+            # round down to less than its certified duration.
+            def ceil_samples(us):
+                return -(-(us * timing.sample_rate_hz) // 1_000_000)
+
+            edge_pulse_samples = ceil_samples(timing.edge_pulse_us)
+            guard_samples = ceil_samples(timing.slm_enable_guard_us)
+            gap_samples = max(ceil_samples(timing.inter_frame_gap_us), edge_pulse_samples)
         warnings: list[str] = []
 
         # 3) 曝光折算后必须 >0；过短样本（<10）发警告但仍继续，让真机给出最终判断。
@@ -214,6 +323,23 @@ class NIDaqWaveformBuilder:
         # 保留 FINISH 到下一 SLM trigger 的完整 gap，额外等待图案稳定后再曝光。
         per_frame_span = delay_samples + exposure_samples + gap_samples
         sample_count = (guard_samples * 2) + (frame_count * per_frame_span)
+        if type(continuous_group_count) is not int or not 1 <= continuous_group_count <= 10:
+            raise ValueError("Invalid continuous SIM9 group count.")
+        dark_padding = int(continuous_group_count > 1)
+        if dark_padding:
+            if frame_count != 9 * continuous_group_count:
+                raise ValueError("Continuous SIM9 requires nine frames per group.")
+            if (timing.slm_enable_guard_us <= R11_HARDWARE_ACTIVATION_MAX_US
+                    or edge_pulse_samples <= 0 or gap_samples < edge_pulse_samples
+                    or edge_pulse_samples >= delay_samples + exposure_samples):
+                raise ValueError("Continuous SIM9 requires complete SLM activation and FINISH guards.")
+            # Extra samples ensure explicitly dark output at both endpoints,
+            # without shortening the activation or trailing SLM guard.
+            sample_count += 2
+            bytes_per_sample = 4 + len(DAQ_ROLE_ORDER) * int(include_role_matrix)
+            if (timing.sample_rate_hz > 100_000_000 or sample_count > 100_000_000
+                    or sample_count * bytes_per_sample > 512 * 1024 * 1024):
+                raise ValueError("Continuous SIM9 waveform exceeds the NI sample or memory budget.")
         # 6) ``role_matrix`` 仅在诊断模式下分配；生产路径直接累加到 packed 数组。
         matrix = (
             {role: np.zeros(sample_count, dtype=np.uint8) for role in DAQ_ROLE_ORDER}
@@ -231,10 +357,11 @@ class NIDaqWaveformBuilder:
         # 9) 选择当前波长对应的激光 role；SLM enable 在整段波形里都保持高电平。
         #    红光 638/647 都经 LASER_ROLE_MAP 落到中性 ``laser_red_line``（line 12）。
         active_laser_role = LASER_ROLE_MAP[laser_wavelength_nm]
+        enable = slice(dark_padding, sample_count - dark_padding)
         if include_role_matrix:
-            matrix["slm_enable_line"][:] = 1
+            matrix["slm_enable_line"][enable] = 1
         else:
-            packed[:] |= line_bits["slm_enable_line"]
+            packed[enable] |= line_bits["slm_enable_line"]
 
         # 10) 记录 SLM trigger 与相机曝光的采样点，便于对照硬件时序。
         slm_trigger_starts = []
@@ -243,7 +370,7 @@ class NIDaqWaveformBuilder:
 
         # 11) 主循环：对每一帧分别填充曝光段（cam+laser）与 trigger/finish 单脉冲。
         for frame_index in range(frame_count):
-            trigger_start = guard_samples + (frame_index * per_frame_span)
+            trigger_start = dark_padding + guard_samples + (frame_index * per_frame_span)
             frame_start = trigger_start + delay_samples
             frame_end = frame_start + exposure_samples
             slm_trigger_starts.append(trigger_start)
@@ -296,6 +423,12 @@ class NIDaqWaveformBuilder:
             "frame_end_samples": frame_ends,
             "active_laser_role": active_laser_role,
         }
+        if dark_padding:
+            metadata.update(
+                continuous_group_count=continuous_group_count,
+                frames_per_group=9,
+                uniform_trigger_period_samples=per_frame_span,
+            )
         # 14) 警告列表去重 + 排序，使后续 ``on_status("waveform_warning", ...)`` 顺序稳定。
         return WaveformPlan(
             line_order=list(DAQ_ROLE_ORDER),

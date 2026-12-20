@@ -136,6 +136,7 @@ class NIStaticPort:
         self._session: _Session | None = None
         self._device_name: str | None = None
         self._retired = False
+        self._gates_only = False
         self._request_id = 0
 
     @property
@@ -143,7 +144,8 @@ class NIStaticPort:
         session = self._session
         return self._device_name if session is not None and session.process.poll() is None else None
 
-    def open(self, device_name: str, *, cancel_event: threading.Event | None = None) -> bool:
+    def open(self, device_name: str, *, cancel_event: threading.Event | None = None,
+             gates_only: bool = False) -> bool:
         _check_device_name(device_name)
         if cancel_event is not None and cancel_event.is_set():
             return False
@@ -153,13 +155,15 @@ class NIStaticPort:
                 raise HardwareError("上一项 NI DAQ 操作尚未退出，请稍后重试。")
             if self._device_name != device_name:
                 raise HardwareError("切换 NI DAQ 设备前必须先释放当前静态输出任务。")
+            if self._gates_only != gates_only:
+                raise HardwareError("Release the current NI static task before changing its output lines.")
             return True
 
         deadline = time.monotonic() + _OPEN_TIMEOUT
         try:
             self._create_task(deadline, cancel_event)
             self._request("configure", "配置 DAQ 端口", deadline, cancel_event=cancel_event,
-                          device_name=device_name)
+                          device_name=device_name, gates_only=gates_only)
         except _Cancelled:
             self._retire()
             return False
@@ -167,6 +171,7 @@ class NIStaticPort:
             self._retire()
             raise
         self._device_name = device_name
+        self._gates_only = gates_only
         return True
 
     def write(self, mask: int, *, cancel_event: threading.Event | None = None,
@@ -176,6 +181,8 @@ class NIStaticPort:
             return False
         if self.device_name is None:
             raise HardwareError("NI DAQ 静态输出任务未就绪。")
+        if self._gates_only:
+            raise HardwareError("The Live AOTF task cannot write the full port.")
         if mask:
             if before_write is None:
                 raise HardwareError("NI DAQ 写高缺少关光责任登记。")
@@ -194,7 +201,7 @@ class NIStaticPort:
 
     def write_aotf(
         self, device_name: str, *, off_mask: int, mask: int, off_voltage: float, voltage: float,
-        cancel_event: threading.Event | None = None,
+        cancel_event: threading.Event | None = None, gates_only: bool = False,
     ) -> bool:
         """Command both outputs in one child; once dispatched, await acknowledgement."""
         _check_aotf_output(off_mask, mask, off_voltage, voltage)
@@ -204,7 +211,9 @@ class NIStaticPort:
             # Only an explicit all-off request may recover on a new child.
             if self.device_name != device_name or self._retired:
                 raise HardwareError("AOTF 静态输出任务已失联，须先确认关光。")
-        elif not self.open(device_name, cancel_event=cancel_event):
+            if self._gates_only != gates_only:
+                raise HardwareError("Release the current NI static task before changing its output lines.")
+        elif not self.open(device_name, cancel_event=cancel_event, gates_only=gates_only):
             return False
         if cancel_event is not None and cancel_event.is_set():
             return False
@@ -347,7 +356,7 @@ def _decode_frame(line: bytes) -> dict:
     return message
 
 
-def _write_sample(task, mask: int) -> None:
+def _write_sample(task, mask: int | list[bool]) -> None:
     if task.write(mask, auto_start=True, timeout=_WRITE_TIMEOUT_IN_DRIVER) != 1:
         raise HardwareError("NI did not confirm one static output sample.")
 
@@ -368,6 +377,12 @@ def _serve(stdin: BinaryIO, stdout: BinaryIO) -> None:
     aotf_mask = None
     aotf_voltage = None
     aotf_confirmed = False
+    gates_only = False
+
+    def write_gates(mask: int) -> None:
+        # Keep the wire mask indexed by physical bit. DAQmx receives one
+        # boolean sample per configured physical channel, in line order.
+        _write_sample(task, [bool(mask & (1 << bit)) for bit in range(9, 13)] if gates_only else mask)
 
     def write_ao(voltage: float) -> None:
         nonlocal ao_task
@@ -396,9 +411,17 @@ def _serve(stdin: BinaryIO, stdout: BinaryIO) -> None:
 
                     device_name = request["device_name"]
                     _check_device_name(device_name)
-                    task.do_channels.add_do_chan(f"{device_name}/port0", line_grouping=LineGrouping.CHAN_FOR_ALL_LINES)
+                    gates_only = request.get("gates_only", False)
+                    if type(gates_only) is not bool:
+                        raise HardwareError("Invalid NI static output scope.")
+                    if gates_only:
+                        task.do_channels.add_do_chan(f"{device_name}/port0/line9:12",
+                                                     line_grouping=LineGrouping.CHAN_PER_LINE)
+                    else:
+                        task.do_channels.add_do_chan(f"{device_name}/port0",
+                                                     line_grouping=LineGrouping.CHAN_FOR_ALL_LINES)
                     configured = True
-                elif operation == "write" and configured and aotf_off is None:
+                elif operation == "write" and configured and not gates_only and aotf_off is None:
                     mask = request["mask"]
                     _check_mask(mask)
                     if mask and not low_confirmed:
@@ -422,13 +445,13 @@ def _serve(stdin: BinaryIO, stdout: BinaryIO) -> None:
                         # An unsuccessful gate clear still requires an attempt
                         # to blank AO, before replying with the failed status.
                         try:
-                            _write_sample(task, off_mask)
+                            write_gates(off_mask)
                         finally:
                             write_ao(off_voltage)
                     elif aotf_mask != mask:
-                        _write_sample(task, off_mask)
+                        write_gates(off_mask)
                         write_ao(voltage)
-                        _write_sample(task, mask)
+                        write_gates(mask)
                     elif aotf_voltage != voltage:
                         write_ao(voltage)
                     aotf_mask, aotf_voltage = mask, voltage
@@ -454,7 +477,7 @@ def _serve(stdin: BinaryIO, stdout: BinaryIO) -> None:
             try:
                 if task is not None:
                     if aotf_off is not None and not aotf_confirmed:
-                        _write_sample(task, aotf_off[0])
+                        write_gates(aotf_off[0])
                     elif maybe_high:
                         _write_sample(task, 0)
             finally:

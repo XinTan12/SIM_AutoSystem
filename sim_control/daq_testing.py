@@ -32,6 +32,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import numpy as np
@@ -40,10 +41,15 @@ import tifffile
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from .adapters import HardwareError, R11_ACTIVATION_STATE_ACTIVE, find_best_running_order
+from .aotf_daq import AotfDaq
+from .aotf_live import record_scope
+from .ni_static_port import AOTF_GATE_BITS
+from .slm_wrap_qualification import _f180_archive_sha256
 from .config_store import app_config_from_dict, app_config_to_dict
 from .models import AppConfig, DaqLineConfig, effective_inter_frame_gap_us
+from .slm_lit_pair_source import resolve_slm_lit_pair_timing
 from .slm_repertoire import SlmRepertoireProfile, validate_slm_repertoire, verify_running_order_selection
-from .waveform import NIDaqWaveformBuilder, parse_line_name
+from .waveform import NIDaqWaveformBuilder, build_formal_sim9_waveform, parse_line_name
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +75,7 @@ SIM_ACQUISITION_TEST_INTER_FRAME_GAP_US = 50_000
 # "SLM 激活时序测试"下拉项目 ID：DAQ 拉高 slm_enable 后轮询 R11 激活状态，
 # 实测 EXT_RUN -> ACT 的延迟上界（数据手册 tHWAT 规格为 5~500 µs）。
 SLM_ACTIVATION_TIMING_TEST_ID = "slm_activation_timing"
+SLM_WRAP_QUALIFICATION_TEST_ID = "slm_wrap_qualification"
 # 激活轮询超时：tHWAT 上限 500 µs + USB 轮询粒度（毫秒级），2 秒足够分辨异常。
 SLM_ACTIVATION_TIMING_TIMEOUT_S = 2.0
 # 测试下拉中可单独发短脉冲的 4 个激光角色（不含 SLM enable/trigger/finish 与相机触发线，避免误触发）。
@@ -130,6 +137,7 @@ def _clone_app_config(config: AppConfig) -> AppConfig:
 
 def build_daq_test_target_items(
     daq_config: DaqLineConfig, *, aotf_enabled: bool = False,
+    include_slm_wrap_qualification: bool = False,
 ) -> list[tuple[str, str]]:
     """根据当前 DAQ 配置生成"测试目标"下拉项目列表。
 
@@ -145,6 +153,8 @@ def build_daq_test_target_items(
     items.append((SIM_ACQUISITION_TEST_ID, "SIM采集"))
     # 3) SLM 激活时序诊断：实测 slm_enable(EXT_RUN) 拉高 -> RO ACT 的延迟上界。
     items.append((SLM_ACTIVATION_TIMING_TEST_ID, "SLM激活时序"))
+    if aotf_enabled and include_slm_wrap_qualification:
+        items.append((SLM_WRAP_QUALIFICATION_TEST_ID, "SLM wrap dark waveform (not qualification)"))
     return items
 
 
@@ -401,14 +411,18 @@ class DaqTestRunner:
 
             # 8) 用本次相机配置对应的有效 gap 构建波形，再 arm / play / read。
             waveform_builder = NIDaqWaveformBuilder()
-            plan = waveform_builder.build(
-                daq_config=daq_config,
-                timing=timing_config,
-                laser_wavelength_nm=laser_nm,
-                exposure_us=camera_config.exposure_us,
-                frame_count=9,
-                include_role_matrix=False,
+            lit_pair = resolve_slm_lit_pair_timing(profile, ro_index, ro_name)
+            verify_selected = getattr(self.slm_adapter, "verify_selected_running_order", None)
+            if lit_pair is not None and callable(verify_selected):
+                verify_selected(ro_index)
+            plan = build_formal_sim9_waveform(
+                waveform_builder, daq_config=daq_config, timing=timing_config,
+                laser_wavelength_nm=laser_nm, exposure_us=camera_config.exposure_us,
+                lit_pair=lit_pair, running_order_name=ro_name,
+                running_order_index=ro_index, repertoire_name=profile.repertoire_name,
             )
+            for warning in getattr(plan, "warnings", ()):
+                logger.warning("SIM acquisition test: %s", warning)
             stack, _timestamps = self._execute_sim_capture_sequence(
                 daq_config=daq_config,
                 plan=plan,
@@ -529,6 +543,101 @@ class DaqTestRunner:
             poll_count=poll_count,
         )
 
+    def _run_slm_wrap_dark_test(
+        self, daq_config, *, selected_laser_nm, stop_event, wrap_groups, wrap_trial_guard_us, wrap_dark_authorized,
+    ):
+        """Produce a finite SLM-only output for external measurement, not certification."""
+        if wrap_dark_authorized is not True:
+            raise HardwareError("SLM wrap test requires explicit on-site dark-output authorization.")
+        if (getattr(self.config, "system", None) != "microfluidics"
+                or getattr(self.config, "aotf", None) is None or not isinstance(self.daq_adapter, AotfDaq)):
+            raise HardwareError("SLM wrap dark output is only available with SIM microfluidics AOTF ownership.")
+        if daq_config != self.config.daq:
+            raise HardwareError("SLM wrap test DAQ routing differs from the configured routing.")
+        if type(wrap_groups) is not int or wrap_groups not in (2, 5):
+            raise ValueError("SLM wrap test requires exactly 2 or 5 groups.")
+        if type(wrap_trial_guard_us) is not int or not 1 <= wrap_trial_guard_us <= 1_000_000:
+            raise ValueError("SLM wrap test requires an explicit trial guard from 1 to 1,000,000 microseconds.")
+        if stop_event.is_set():
+            return "SLM wrap dark waveform cancelled; no qualification issued."
+
+        timing = self.config.timing
+        exposure_us = self.config.camera.exposure_us
+        if not 1 <= timing.sample_rate_hz <= 1_000_000:
+            raise HardwareError("SLM wrap dark test supports sample rates up to 1 MHz.")
+        profile = self._validate_slm_repertoire()
+        ro_index, ro_name, warnings = find_best_running_order(
+            list(profile.running_orders), wavelength_nm=selected_laser_nm,
+            exposure_us=exposure_us, exclude_indices=self.immediate_ro_indices or None,
+            mask_radius_mm=profile.mask_radius_mm,
+        )
+        if ro_index is None:
+            raise HardwareError("; ".join(warnings) or "No matching SLM Running Order.")
+        archive_sha = _f180_archive_sha256(profile)
+        lit_pair = resolve_slm_lit_pair_timing(profile, ro_index, ro_name, required_f180_sha256=archive_sha)
+        if lit_pair is None:
+            raise HardwareError("SLM wrap test requires an exact matched local F180 nine-step program.")
+
+        slm_enable, slm_trigger, slm_finish = [
+            1 << parse_line_name(getattr(daq_config, role))[2]
+            for role in ("slm_enable_line", "slm_trigger_line", "slm_finish_line")
+        ]
+        allowed = slm_enable | slm_trigger | slm_finish
+        protected = AOTF_GATE_BITS
+        for role in ("camera_trigger_line", "laser_405_line", "laser_488_line", "laser_561_line", "laser_red_line"):
+            protected |= 1 << parse_line_name(getattr(daq_config, role))[2]
+        if allowed.bit_count() != 3 or allowed & protected:
+            raise HardwareError("SLM wrap test routes overlap the camera or laser output.")
+        plan = build_formal_sim9_waveform(
+            NIDaqWaveformBuilder(), daq_config=daq_config, timing=timing,
+            laser_wavelength_nm=selected_laser_nm, exposure_us=exposure_us,
+            lit_pair=lit_pair, running_order_name=ro_name, running_order_index=ro_index,
+            repertoire_name=profile.repertoire_name, group_count=wrap_groups, slm_wrap_guard_us=wrap_trial_guard_us,
+        )
+        packed = plan.packed_port_values
+        if (plan.duration_s > 60 or packed.dtype != np.uint32 or packed.shape != (plan.sample_count,)
+                or len(plan.metadata["frame_start_samples"]) != 9 * wrap_groups
+                or len(plan.metadata["frame_end_samples"]) != 9 * wrap_groups):
+            raise HardwareError("SLM wrap diagnostic waveform exceeds its timing or frame-count bounds.")
+        np.bitwise_and(packed, np.uint32(allowed), out=packed)
+        if packed[0] or packed[-1]:
+            raise HardwareError("SLM wrap diagnostic endpoints must be dark and inactive.")
+
+        # Dark Record drives the same isolated NI workflow as formal AOTF, but
+        # only the three SLM lines may change. Do not arm/read/trigger a camera.
+        payload = {"daq_adapter": self.daq_adapter, "record_percent": 0,
+                   "task": SimpleNamespace(laser_wavelength_nm=selected_laser_nm)}
+        with record_scope(payload):
+            try:
+                if stop_event.is_set():
+                    return "SLM wrap dark waveform cancelled; no qualification issued."
+                selected = self._select_test_running_order(ro_index, ro_name)
+                if (type(selected.get("activation_type")) is not int or selected["activation_type"] != 0x04
+                        or type(selected.get("running_order_index")) is not int
+                        or selected["running_order_index"] != ro_index or selected.get("running_order_name") != ro_name):
+                    raise HardwareError("SLM wrap test requires exact ACT_HARDWARE Running Order readback.")
+                self.slm_adapter.verify_selected_running_order(ro_index)
+                if stop_event.is_set():
+                    return "SLM wrap dark waveform cancelled; no qualification issued."
+                self.slm_adapter.activate_prepared_patterns()
+                state = self.slm_adapter.get_running_order_activation_state()
+                if not isinstance(state, dict) or state.get("code") != 0x54:
+                    raise HardwareError("SLM wrap test requires the board to report 0x54 MHW before waveform output.")
+                if not stop_event.is_set():
+                    self.daq_adapter.play_waveform(daq_config.device_name, plan, stop_event=stop_event)
+            finally:
+                self.daq_adapter.set_all_low(daq_config.device_name)
+        if stop_event.is_set():
+            return "SLM wrap dark waveform cancelled; no qualification issued."
+        gap_us = 1_000_000 * plan.metadata["inter_frame_gap_samples"] / plan.sample_rate_hz
+        period_us = 1_000_000 * plan.metadata["uniform_trigger_period_samples"] / plan.sample_rate_hz
+        return (
+            f"SLM-only waveform completed: {ro_name}, {9 * wrap_groups} planned trigger/FINISH pairs, "
+            f"programmed FINISH→TRIGGER {gap_us:g} µs, period {period_us:g} µs, "
+            f"duration {plan.duration_s:.6f} s. "
+            "No camera or laser trigger was sent. This is not an optical phase measurement or qualification."
+        )
+
     # ------------------------------------------------------------------ dispatch
     def run_test(
         self,
@@ -538,12 +647,21 @@ class DaqTestRunner:
         selected_laser_nm: int,
         stop_event: threading.Event,
         acquisition_started_at_s: float | None = None,
+        wrap_groups: int | None = None,
+        wrap_trial_guard_us: int | None = None,
+        wrap_dark_authorized: bool = False,
     ) -> str:
         """按下拉选中的 ``target_id`` 分派到具体测试，返回供 GUI 显示的结果消息。
 
         本方法在后台 worker 线程执行（经 :class:`_PulseTestWorker`）；``daq_config`` 与
         ``selected_laser_nm`` 由调用方在 GUI 线程快照后传入，方法内不读任何 Qt 控件。
         """
+        if target_id == SLM_WRAP_QUALIFICATION_TEST_ID:
+            return self._run_slm_wrap_dark_test(
+                daq_config, selected_laser_nm=selected_laser_nm, stop_event=stop_event,
+                wrap_groups=wrap_groups, wrap_trial_guard_us=wrap_trial_guard_us,
+                wrap_dark_authorized=wrap_dark_authorized,
+            )
         if target_id == SIM_ACQUISITION_TEST_ID:
             result = self._run_sim_acquisition_test(
                 daq_config,

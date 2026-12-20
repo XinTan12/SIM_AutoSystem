@@ -1782,6 +1782,7 @@ class SimAcquisitionControllerTests(unittest.TestCase):
     def test_worker_emits_cancelled_signal_without_failed_signal_for_acquisition_cancelled(self):
         from sim_control.acquisition_core import AcquisitionCancelled
         from sim_control.controller import SimAcquisitionWorker
+        from sim_control.models import PatternPreparationResult
         import sim_control.controller as controller_module
 
         worker = SimAcquisitionWorker()
@@ -1794,9 +1795,9 @@ class SimAcquisitionControllerTests(unittest.TestCase):
 
         payload = {
             "task_id": "cancel-test",
-            "task": mock.Mock(),
+            "task": mock.Mock(continuous_group_count=1),
             "daq_config": mock.Mock(),
-            "pattern_result": mock.Mock(),
+            "pattern_result": PatternPreparationResult(),
             "waveform_builder": mock.Mock(),
             "daq_adapter": mock.Mock(),
             "camera_adapter": mock.Mock(),

@@ -41,6 +41,7 @@ from sim_control.main_window.daq import DaqMixin
 from sim_control.main_window.recon import ReconMixin
 from sim_control.main_window.acquisition import AcquisitionMixin
 from sim_control.main_window.save_path import SaveLocationState, SavePathMixin
+from sim_control.main_window.sim9_batch import Sim9BatchMixin
 from sim_control.main_window.settings import SettingsMixin
 from sim_control.main_window import runtime as _runtime
 from sim_control.main_window import camera_preview as _camera_preview
@@ -50,6 +51,7 @@ from sim_control.main_window import daq as _daq
 from sim_control.main_window import recon as _recon
 from sim_control.main_window import acquisition as _acquisition
 from sim_control.main_window import save_path as _save_path
+from sim_control.main_window import sim9_batch as _sim9_batch_module
 from sim_control.main_window import settings as _settings
 
 
@@ -102,6 +104,7 @@ class SimMainWindow(
     DaqMixin,
     ReconMixin,
     AcquisitionMixin,
+    Sim9BatchMixin,
     SavePathMixin,
     SettingsMixin,
     qw.QWidget,
@@ -177,6 +180,7 @@ class SimMainWindow(
         self.sim_preview_restart_requested = False
         self.sim_preview_stop_in_progress = False
         self.sim_acquisition_in_progress = False
+        self._sim9_batch = None
         self._single_capture_job = None
         self._single_capture_last_path = ""
         self._single_capture_camera_fault = False
@@ -308,6 +312,10 @@ class SimMainWindow(
 
     def _runtime_heartbeat(self):
         SimMainWindow._check_aotf_live_health(self)
+        # An SLM watchdog can disarm Live while its native command is blocked.
+        # Refresh just the color; do not interrupt slider edits or wait on NI.
+        if SimMainWindow._aotf_config(self) is not None:
+            SimMainWindow._sync_live_laser_indicator(self)
         SimMainWindow._show_slm_command_progress(self)
         controller = getattr(self, "sim_acquisition_controller", None)
         if getattr(self, "_sim_stage_position_closing", False):
@@ -359,6 +367,7 @@ class SimMainWindow(
             # 最后做 SIM 自己的清理；两个钩子出错只记日志，不能让窗口关不掉。
             SimMainWindow._call_close_hook(self, "_close_system_requested")
             self._sim_stage_position_closing = True
+            SimMainWindow._sim9_batch_cancel(self, closing=True)
             config_menu = getattr(self, "_config_menu_button", None)
             if config_menu is not None:
                 config_menu.setEnabled(False)
@@ -1171,6 +1180,6 @@ class SimMainWindow(
 
 
 # 混入类模块里的 ``SimMainWindow`` 是回填的名字，见各模块开头。
-for _module in (_runtime, _camera_preview, _slm_find_sample, _zscan, _daq, _recon, _acquisition, _save_path, _settings,):
+for _module in (_runtime, _camera_preview, _slm_find_sample, _zscan, _daq, _recon, _acquisition, _save_path, _settings, _sim9_batch_module,):
     _module.SimMainWindow = SimMainWindow
 del _module

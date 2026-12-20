@@ -144,7 +144,8 @@ def test_apply_sets_widgets_and_attributes_from_the_parsed_values(harness):
     window._apply_system_settings(parsed)
 
     ui = window.ui
-    assert ui.cmb_fastCamera.currentIndex() == 1 and ui.cmb_singleChip.currentIndex() == 1
+    assert ui.cmb_fastCamera.currentIndex() == 1
+    assert ui.cmb_singleChip.currentText() == "COM7"  # This PC's local preference wins.
     assert ui.spb_threshold_Bi.value() == raw["spb_threshold_Bi"]
     assert ui.spb_cellFlowThroughROI_X.value() == raw["spb_releaseROI_X"]
     assert ui.spb_collectedROI_width.value() == raw["spb_collectedCellsROI_width"]
@@ -239,7 +240,7 @@ def test_non_object_settings_are_rejected(harness, raw):
 
 # ---- 设备枚举下拉框的回退 ----
 
-def test_combo_index_beyond_the_enumeration_falls_back_to_unselected_without_error(harness):
+def test_old_smc_index_is_parsed_but_cannot_replace_local_port_preference(harness):
     window = harness.build_window()
     assert [window.ui.cmb_singleChip.itemText(i) for i in range(window.ui.cmb_singleChip.count())] == ["COM7", "COM9"]
 
@@ -247,16 +248,16 @@ def test_combo_index_beyond_the_enumeration_falls_back_to_unselected_without_err
     assert errors == []
     assert (parsed["cmb_singleChip"], parsed["cmb_fastCamera"]) == (5, 7)  # 解析不改值
     window._apply_system_settings(parsed)
-    # 现有读取代码的做法：setCurrentIndex 越界落到 -1（不选），不抛错、不算错误。
-    assert window.ui.cmb_singleChip.currentIndex() == -1
+    # 相机的旧索引越界保持原行为；串口保留按名称设置的本机选择。
+    assert window.ui.cmb_singleChip.currentText() == "COM7"
     assert window.ui.cmb_fastCamera.currentIndex() == -1
 
     parsed, errors = window._validate_system_settings({"cmb_singleChip": 1, "cmb_fastCamera": 1})
     assert errors == []
     window._apply_system_settings(parsed)
-    assert window.ui.cmb_singleChip.currentText() == "COM9"
+    assert window.ui.cmb_singleChip.currentText() == "COM7"
     assert window.ui.cmb_fastCamera.currentText() == "MV-FAKE-B"
-    assert window._collect_system_settings()["cmb_singleChip"] == 1
+    assert window._collect_system_settings()["cmb_singleChip"] == 0
 
 
 # ---- 防回环标志和参数发送 ----

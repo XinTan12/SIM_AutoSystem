@@ -81,6 +81,30 @@ def test_live_power_changes_and_dark_zero_percent():
     assert fake.aotf_calls == [("gate", dev, 0), ("ao0", dev, 0.0), ("close",)]
 
 
+@pytest.mark.parametrize("finish", ["off", "reset", "record"])
+def test_live_static_scope_excludes_slm_until_explicit_port_handoff(finish):
+    scopes = []
+
+    class ScopeProbe(SimulatedDaqAdapter):
+        def write_aotf_static(self, *args, **params):
+            scopes.append((params["gates_only"], params["mask"]))
+            return super().write_aotf_static(*args, **params)
+
+    daq, _, config = build_pair(native=ScopeProbe())
+    daq.set_live(561, 35)
+    daq.set_live(561, 0)
+    daq.set_live(561, 26)
+    if finish == "off":
+        daq.off()
+    elif finish == "reset":
+        daq.set_all_low(config.daq.device_name)
+    else:
+        daq.begin_record(561, 15)
+        daq.end_record()
+    assert scopes[:4] == [(True, 1 << 11), (True, 0), (True, 1 << 11), (True, 0)]
+    assert scopes[4:] == [(False, 0)] * {"off": 0, "reset": 1, "record": 2}[finish]
+
+
 def test_live_cancel_during_write_clears_immediately():
     class CancelDuringWrite(SimulatedDaqAdapter):
         def write_aotf_static(self, *args, **kw):
@@ -173,7 +197,8 @@ def test_laser_pulses_never_bypass_interlock():
     assert fake.aotf_calls[-3:] == [("gate", dev, 1 << 10), ("ao0", dev, 4.7), ("close",)]
 
 
-def _fake_task_type(calls, *, fail_off=False):
+def _fake_task_type(calls, *, fail_off=False, fail_preclear=False, exclusive_cleanup=False):
+    ao_held = False
     class Task:
         def __init__(self):
             self.kind = None
@@ -181,20 +206,31 @@ def _fake_task_type(calls, *, fail_off=False):
             self.ao_channels = SimpleNamespace(add_ao_voltage_chan=self.setup_ao)
 
         def setup_do(self, name, *, line_grouping):
+            if exclusive_cleanup and ao_held:
+                raise OSError("exception: access violation reading 0x0000000000000000")
             self.kind = "gate"
             calls.append((self.kind, name))
 
         def setup_ao(self, name, *, min_val, max_val):
+            nonlocal ao_held
+            ao_held = True
             self.kind = "ao0"
             calls.append((self.kind, name, min_val, max_val))
 
         def write(self, value, *, auto_start, timeout):
             calls.append((self.kind, value))
-            if fail_off and self.kind == "gate" and len([c for c in calls if c == ("gate", value)]) > 1:
-                raise RuntimeError("gate clear failed")
+            if self.kind == "gate":
+                attempt = sum(c == ("gate", value) for c in calls)
+                if attempt == 1 and fail_preclear:
+                    raise RuntimeError("initial gate clear failed")
+                if attempt > 1 and fail_off:
+                    raise RuntimeError("gate clear failed")
             return 1
 
         def close(self):
+            nonlocal ao_held
+            if self.kind == "ao0":
+                ao_held = False
             calls.append(("close", self.kind))
 
         def __enter__(self):
@@ -206,16 +242,17 @@ def _fake_task_type(calls, *, fail_off=False):
     return Task
 
 
-def test_static_child_owns_both_outputs_and_same_gate_update_only_touches_ao(monkeypatch):
+@pytest.mark.parametrize("gates_only", [False, True])
+def test_static_child_owns_both_outputs_and_same_gate_update_only_touches_ao(monkeypatch, gates_only):
     calls = []
     driver = ModuleType("nidaqmx")
     driver.Task = _fake_task_type(calls)
     monkeypatch.setitem(sys.modules, "nidaqmx", driver)
     monkeypatch.setitem(sys.modules, "nidaqmx.constants", SimpleNamespace(
-        LineGrouping=SimpleNamespace(CHAN_FOR_ALL_LINES=1)))
+        LineGrouping=SimpleNamespace(CHAN_FOR_ALL_LINES=1, CHAN_PER_LINE=2)))
     monkeypatch.setattr(ni_static_port, "_acquire_driver_mutex", lambda: lambda: None)
     commands = [
-        dict(operation="create"), dict(operation="configure", device_name="Fake1"),
+        dict(operation="create"), dict(operation="configure", device_name="Fake1", gates_only=gates_only),
         dict(operation="aotf", mask=0, voltage=2.0),
         dict(operation="aotf", mask=0, voltage=3.0),
         dict(operation="aotf", mask=1 << 10, voltage=4.7), dict(operation="close"),
@@ -227,39 +264,140 @@ def test_static_child_owns_both_outputs_and_same_gate_update_only_touches_ao(mon
     ni_static_port._serve(stdin, stdout)
     assert all(ni_static_port._decode_frame(line)["ok"]
                for line in stdout.getvalue().splitlines(keepends=True))
+    off = [False, True, False, False] if gates_only else 1 << 10
+    on = [False] * 4 if gates_only else 0
+    channel = "Fake1/port0/line9:12" if gates_only else "Fake1/port0"
     assert calls == [
-        ("gate", "Fake1/port0"), ("gate", 1 << 10),
-        ("ao0", "Fake1/ao0", 0.0, 5.0), ("ao0", 2.0), ("gate", 0),
-        ("ao0", 3.0), ("gate", 1 << 10), ("ao0", 4.7), ("close", "ao0"), ("close", "gate"),
+        ("gate", channel), ("gate", off),
+        ("ao0", "Fake1/ao0", 0.0, 5.0), ("ao0", 2.0), ("gate", on),
+        ("ao0", 3.0), ("gate", off), ("ao0", 4.7), ("close", "ao0"), ("close", "gate"),
     ]
 
 
-@pytest.mark.parametrize("fail_off", [False, True])
-def test_real_adapter_formal_order_with_fake_driver(monkeypatch, fail_off):
+@pytest.mark.parametrize("fault", ["none", "cleanup", "both", "preclear"])
+def test_real_adapter_formal_order_with_fake_driver(monkeypatch, fault):
     calls = []
-    monkeypatch.setattr(adapters, "nidaqmx", SimpleNamespace(Task=_fake_task_type(calls, fail_off=fail_off)))
+    task = _fake_task_type(
+        calls, fail_off=fault in ("cleanup", "both"), fail_preclear=fault == "preclear",
+        exclusive_cleanup=True,
+    )
+    monkeypatch.setattr(adapters, "nidaqmx", SimpleNamespace(Task=task))
     monkeypatch.setattr(adapters, "ni_driver_access", nullcontext)
     monkeypatch.setattr(adapters, "LineGrouping", SimpleNamespace(CHAN_FOR_ALL_LINES=1))
     ni = adapters.NIDaqAdapter()
-    monkeypatch.setattr(ni, "play_waveform", lambda *a, **k: calls.append(("waveform",)))
+    def play(*args, **kwargs):
+        calls.append(("waveform",))
+        if fault == "both":
+            raise HardwareError("original timed waveform failure")
+
+    monkeypatch.setattr(ni, "play_waveform", play)
     cfg = AppConfig()
     plan = NIDaqWaveformBuilder().build_widefield(cfg.daq, cfg.timing, 2000, 488)
 
     def run():
-        ni.play_aotf_waveform("Fake1", plan, off_mask=1 << 10, off_voltage=4.7, voltage=2.0)
+        ni._play_aotf_waveform_in_driver("Fake1", plan, off_mask=1 << 10, off_voltage=4.7, voltage=2.0)
 
-    if fail_off:
-        with pytest.raises(HardwareError, match="gate clear failed"):
-            run()
-    else:
+    if fault == "none":
         run()
-    assert calls == [
-        ("gate", "Fake1/port0"), ("gate", 1 << 10), ("close", "gate"),
+    else:
+        with pytest.raises(HardwareError) as failure:
+            run()
+        message = str(failure.value)
+        assert "AOTF NI" in message
+        assert "gate clear failed" in message
+        assert ("original timed waveform failure" in message) == (fault == "both")
+
+    preclear = [("gate", "Fake1/port0"), ("gate", 1 << 10), ("close", "gate")]
+    if fault == "preclear":
+        # A best-effort final dark command is fine; arming AO or clocks is not.
+        assert calls[:len(preclear)] == preclear
+        assert all(call[0] in ("gate", "close") for call in calls)
+        return
+    assert calls == preclear + [
         ("ao0", "Fake1/ao0", 0.0, 5.0), ("ao0", 2.0), ("waveform",),
-        ("gate", "Fake1/port0"), ("gate", 1 << 10), ("close", "gate"),
         ("ao0", 4.7), ("close", "ao0"),
+    ] + preclear
+
+
+
+def test_formal_cancel_daq_stop_fault_still_clears_ao_and_gates(monkeypatch):
+    calls = []
+    stopped = Event()
+    base = _fake_task_type(calls)
+    access_violation = "exception: access violation reading 0x0000000000000000"
+
+    class Task(base):
+        def __init__(self):
+            super().__init__()
+            self.timing = SimpleNamespace(cfg_samp_clk_timing=lambda **kwargs: None)
+            self.out_stream = None
+
+        def start(self):
+            calls.append(("timed", "start"))
+            stopped.set()
+
+        def stop(self):
+            calls.append(("timed", "stop"))
+            raise OSError(access_violation)
+
+    monkeypatch.setattr(adapters, "nidaqmx", SimpleNamespace(Task=Task))
+    monkeypatch.setattr(adapters, "ni_driver_access", nullcontext)
+    monkeypatch.setattr(adapters, "LineGrouping", SimpleNamespace(CHAN_FOR_ALL_LINES=1))
+    monkeypatch.setattr(adapters, "AcquisitionType", SimpleNamespace(FINITE=1))
+    monkeypatch.setattr(adapters, "DigitalSingleChannelWriter", lambda *args, **kwargs: SimpleNamespace(
+        write_many_sample_port_uint32=lambda samples: calls.append(("timed", len(samples))),
+    ))
+    ni = adapters.NIDaqAdapter()
+    cfg = AppConfig()
+    plan = NIDaqWaveformBuilder().build_widefield(cfg.daq, cfg.timing, 2000, 488)
+
+    with pytest.raises(HardwareError) as result:
+        ni._play_aotf_waveform_in_driver(
+            "Fake1", plan, off_mask=1 << 10, off_voltage=4.7, voltage=2.0, stop_event=stopped,
+        )
+    assert "AOTF NI" in str(result.value)
+    assert access_violation in str(result.value)
+    assert calls[-7:] == [
+        ("timed", "stop"), ("close", "gate"), ("ao0", 4.7), ("close", "ao0"),
+        ("gate", "Fake1/port0"), ("gate", 1 << 10), ("close", "gate"),
     ]
 
+
+def test_formal_cancel_during_ni_buffering_never_starts_timed_output(monkeypatch):
+    calls = []
+    stopped = Event()
+    base = _fake_task_type(calls)
+
+    class Task(base):
+        def __init__(self):
+            super().__init__()
+            self.timing = SimpleNamespace(cfg_samp_clk_timing=lambda **kwargs: None)
+            self.out_stream = None
+
+        def start(self):
+            raise AssertionError("Cancelled exposure must not start a native task.")
+
+    def buffer(samples):
+        calls.append(("timed", "buffer"))
+        stopped.set()
+
+    monkeypatch.setattr(adapters, "nidaqmx", SimpleNamespace(Task=Task))
+    monkeypatch.setattr(adapters, "ni_driver_access", nullcontext)
+    monkeypatch.setattr(adapters, "LineGrouping", SimpleNamespace(CHAN_FOR_ALL_LINES=1))
+    monkeypatch.setattr(adapters, "AcquisitionType", SimpleNamespace(FINITE=1))
+    monkeypatch.setattr(adapters, "DigitalSingleChannelWriter", lambda *args, **kwargs: SimpleNamespace(
+        write_many_sample_port_uint32=buffer,
+    ))
+    ni = adapters.NIDaqAdapter()
+    cfg = AppConfig()
+    plan = NIDaqWaveformBuilder().build_widefield(cfg.daq, cfg.timing, 2000, 488)
+    ni._play_aotf_waveform_in_driver(
+        "Fake1", plan, off_mask=1 << 10, off_voltage=4.7, voltage=2.0, stop_event=stopped,
+    )
+    assert calls[-7:] == [
+        ("timed", "buffer"), ("close", "gate"), ("ao0", 4.7), ("close", "ao0"),
+        ("gate", "Fake1/port0"), ("gate", 1 << 10), ("close", "gate"),
+    ]
 
 
 @pytest.mark.parametrize("kind", ["sim9", "widefield", "z-scan"])
@@ -380,23 +518,25 @@ def test_live_health_tick_skips_busy_wrapper_and_dark_output():
         tick.join(3)
 
 
-def test_static_child_tries_both_shutdown_writes_on_eof(monkeypatch):
+@pytest.mark.parametrize("gates_only", [False, True])
+def test_static_child_tries_both_shutdown_writes_on_eof(monkeypatch, gates_only):
     calls = []
     driver = ModuleType("nidaqmx")
     driver.Task = _fake_task_type(calls)
     monkeypatch.setitem(sys.modules, "nidaqmx", driver)
     monkeypatch.setitem(sys.modules, "nidaqmx.constants", SimpleNamespace(
-        LineGrouping=SimpleNamespace(CHAN_FOR_ALL_LINES=1)))
+        LineGrouping=SimpleNamespace(CHAN_FOR_ALL_LINES=1, CHAN_PER_LINE=2)))
     monkeypatch.setattr(ni_static_port, "_acquire_driver_mutex", lambda: lambda: None)
     commands = [
-        dict(operation="create"), dict(operation="configure", device_name="Fake1"),
+        dict(operation="create"), dict(operation="configure", device_name="Fake1", gates_only=gates_only),
         dict(operation="aotf", mask=0, voltage=2.0),
     ]
     stencil = dict(off_mask=1 << 10, off_voltage=4.7)
     stdin = io.BytesIO(b"".join(ni_static_port._encode_frame(dict(id=i, **stencil, **command))
                                 for i, command in enumerate(commands)))
     ni_static_port._serve(stdin, io.BytesIO())  # no close command: parent disappeared
-    assert calls[-4:] == [("gate", 1 << 10), ("ao0", 4.7), ("close", "gate"), ("close", "ao0")]
+    off = [False, True, False, False] if gates_only else 1 << 10
+    assert calls[-4:] == [("gate", off), ("ao0", 4.7), ("close", "gate"), ("close", "ao0")]
 
 
 def test_adjustment_between_child_exit_and_heartbeat_never_reopens_with_light(monkeypatch):

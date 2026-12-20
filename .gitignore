@@ -46,3 +46,8 @@ systems/flm/config/*.json
 
 # 微流控本机配置不入库（模板 sim_control_config.default.json 和 production 示例照旧受跟踪）。
 systems/microfluidics/config/sim_control_config.json
+
+# 实机连续 SIM9 的工作站验收证明和原始示波记录，不入库。
+systems/microfluidics/config/sim9_wrap_qualification.local.json
+systems/microfluidics/config/sim9_wrap_trace.local.*
+sim9_wrap_context.local.*/

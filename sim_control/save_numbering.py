@@ -29,6 +29,9 @@ NUMBERED_OUTPUT_PATTERN: re.Pattern[str] = re.compile(
 )
 
 
+PARTIAL_Z_OUTPUT_PATTERN: re.Pattern[str] = re.compile(r"\.partial-z[0-9]+of[0-9]+\.tif\Z", re.IGNORECASE)
+
+
 @dataclass(frozen=True)
 class ScanResult:
     """一次文件夹扫描的结果。"""
@@ -52,6 +55,8 @@ def _max_number_in(entries: Iterable[os.DirEntry[str]]) -> int | None:
     """从 ``os.scandir`` 的条目里取编号文件的最大编号；列目录中途出错时抛 OSError。"""
     max_number: int | None = None
     for entry in entries:
+        if PARTIAL_Z_OUTPUT_PATTERN.search(entry.name):
+            continue  # Preserve partial data without treating it as a completed TIFF.
         number = leading_number(entry.name)
         # 先看名字再问类型：只有名字匹配的条目才可能多一次文件系统查询。目录不算。
         if number is None or not entry.is_file():

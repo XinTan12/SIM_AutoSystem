@@ -8,6 +8,7 @@ from time import monotonic
 import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+from .button_style import set_confirmed_button_style
 from .live_histogram import GrayHistogram, calculate_gray_histogram, histogram_plot_bins
 from .preview_contrast import (
     AutoContrastState,
@@ -45,7 +46,7 @@ class SimLiveViewWindow(QtWidgets.QDialog):
         self._frame: np.ndarray | None = None
         self._fps = 0
         self._frame_dirty = False
-        self._auto_state = AutoContrastState(max_sample_pixels=_SAMPLE_PIXELS)
+        self._auto_state = AutoContrastState(max_sample_pixels=_SAMPLE_PIXELS, protect_highlights=True)
         self._contrast_window: tuple[float, float] | None = _FULL_GRAY_RANGE
         self._lut = _window_lut(*_FULL_GRAY_RANGE)
         self._zoom: float | None = None  # None 表示始终适配视口。
@@ -79,6 +80,7 @@ class SimLiveViewWindow(QtWidgets.QDialog):
         ui.group_aotf_power.hide()
         ui.sidebar_layout.setStretch(3, 20)
         ui.button_live_laser.setEnabled(False)
+        self.set_live_laser_output_confirmed(False)
         ui.button_live_laser.clicked.connect(self.live_laser_requested.emit)
         for slider, spin, changed in (
             (ui.slider_live_power, ui.spin_live_power, self.live_power_changed),
@@ -99,6 +101,7 @@ class SimLiveViewWindow(QtWidgets.QDialog):
             ui.group_aotf_power.setVisible(visible)
             ui.sidebar_layout.setStretch(3, 15 if visible else 20)
         if not visible:
+            self.set_live_laser_output_confirmed(False)
             return
         values = (
             (ui.slider_live_power, live), (ui.spin_live_power, live),
@@ -118,6 +121,9 @@ class SimLiveViewWindow(QtWidgets.QDialog):
             "Live Laser: On" if armed else "Live Laser: Off"
         )
         ui.button_live_laser.setToolTip(reason)
+
+    def set_live_laser_output_confirmed(self, active: bool) -> None:
+        set_confirmed_button_style(self.ui.button_live_laser, active)
 
     def set_frame(self, frame: np.ndarray, fps: int) -> None:
         """接收调用方已拥有的 uint16 快照，保留引用供本窗口只读使用。"""
@@ -152,7 +158,7 @@ class SimLiveViewWindow(QtWidgets.QDialog):
         self._set_histogram(None)
         self._update_navigator_height()
         self.ui.label_fps.setText("FPS —")
-        self.ui.label_max_raw.setText("Max Raw —")
+        self._update_raw_indicator(None)
         self.ui.button_fit.setEnabled(False)
         self.ui.button_one_to_one.setEnabled(False)
         self._update_geometry_readouts()
@@ -229,13 +235,31 @@ class SimLiveViewWindow(QtWidgets.QDialog):
     def reject(self) -> None:
         self.close()
 
+    def _update_raw_indicator(self, frame: np.ndarray | None) -> None:
+        label = self.ui.label_max_raw
+        peak = int(frame.max()) if frame is not None else None
+        label.setText(f"Max Raw {peak}" if peak is not None else "Max Raw —")
+        at_limit = peak == _MAX_RAW
+        if at_limit != bool(label.property("atRawLimit")):
+            label.setProperty("atRawLimit", at_limit)
+            label.setStyleSheet("color: #bd3c0d; font-weight: bold;" if at_limit else "")
+        if at_limit:
+            count = int(np.count_nonzero(frame == _MAX_RAW))
+            label.setToolTip(
+                f"{count:,} / {frame.size:,} pixels at 65535 (16-bit maximum). "
+                "Check for isolated hot pixels. If a region is clipped, reduce "
+                "exposure or Live power. Auto Contrast only adjusts the display."
+            )
+        else:
+            label.setToolTip("")
+
     def _refresh_visible_frame(self) -> None:
         if self._frame is None or not self.isVisible() or self.isMinimized():
             return
         self.ui.label_fps.setText(f"FPS {self._fps}")
         if self._frame_dirty:
             self._frame_dirty = False
-            self.ui.label_max_raw.setText(f"Max Raw {int(self._frame.max())}")
+            self._update_raw_indicator(self._frame)
             self.ui.button_fit.setEnabled(True)
             self.ui.button_one_to_one.setEnabled(True)
             if self.ui.check_auto.isChecked():

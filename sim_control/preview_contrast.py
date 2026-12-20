@@ -56,6 +56,7 @@ class AutoContrastState:
     lo: float | None = None
     hi: float | None = None
     frame_shape: tuple[int, ...] | None = None
+    protect_highlights: bool = False
 
     def reset(self) -> None:
         """清空缓存的 lo/hi/frame_shape，让下一帧从零开始重新估计。"""
@@ -143,6 +144,23 @@ def fast_auto_preview_uint16_to_uint8(frame: Any, state: AutoContrastState, outp
     return _window_lut(*window)[resized]
 
 
+def _live_highlight_limit(frame: np.ndarray, lo: float, hi: float) -> float:
+    """Include small bright structures even when the percentile sample misses them."""
+    peak = float(frame.max())
+    if peak > hi + 0.05 * (hi - lo):
+        # A single hot pixel should not drive the entire preview. A horizontal
+        # or vertical pair supports a real highlight, even one column wide.
+        supported = max(
+            hi,
+            float(np.minimum(frame[:, 1:], frame[:, :-1]).max(initial=0)),
+            float(np.minimum(frame[1:, :], frame[:-1, :]).max(initial=0)),
+        )
+        if peak > supported + (supported - lo):
+            peak = supported
+    # Reserve a little display headroom. This is a LUT limit, not an ADC limit.
+    return peak + 0.05 * (peak - lo)
+
+
 def update_auto_contrast_window(
     frame_array: np.ndarray, state: AutoContrastState,
 ) -> tuple[float, float] | None:
@@ -155,18 +173,31 @@ def update_auto_contrast_window(
 
     sample = _sample_pixels(frame_array, state.max_sample_pixels)
     lo, hi = _percentile_limits(sample, state.low_percentile, state.high_percentile)
+    if state.protect_highlights:
+        hi = _live_highlight_limit(frame_array, lo, hi)
+        if lo == 65535:
+            # A clipped field must not look black, or pollute the next estimate.
+            state.reset()
+            return 0.0, 65535.0
     if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
         state.lo = lo if math.isfinite(lo) else state.lo
         state.hi = hi if math.isfinite(hi) else state.hi
         return None
 
-    if state.lo is None or state.hi is None:
+    if state.lo is None or state.hi is None or (
+        state.protect_highlights and (lo >= state.hi or hi <= state.lo)
+    ):
         state.lo = lo
         state.hi = hi
     else:
         alpha = min(1.0, max(0.0, float(state.smoothing_alpha)))
         state.lo = ((1.0 - alpha) * state.lo) + (alpha * lo)
         state.hi = ((1.0 - alpha) * state.hi) + (alpha * hi)
+        if state.protect_highlights:
+            # Expand on the first brighter frame, smooth the return to darkness.
+            # Cap lag after bright objects disappear, or dim scenes stay black.
+            state.lo = min(state.lo, lo)
+            state.hi = min(max(state.hi, hi), hi + 0.5 * (hi - lo))
 
     if state.hi <= state.lo:
         return None
