@@ -472,7 +472,7 @@ def test_bad_value_rejects_the_whole_table(key, value):
 
 
 def test_bad_values_are_all_listed():
-    raw = dict(LAST_CONFIGURATION_272017C, spb_cameraGain="30", spb_sCMOS_morphologyKernel_size=0, spb_maxArea=501)
+    raw = dict(LAST_CONFIGURATION_272017C, spb_cameraGain="30", spb_sCMOS_morphologyKernel_size=0, spb_maxArea=3001)
     values, errors = parse_microfluidics_settings(raw)
     assert values == {}
     assert len(errors) == 3
@@ -482,6 +482,13 @@ def test_bad_values_are_all_listed():
     # 额外要求的错误带上理由。
     kernel_error = next(error for error in errors if "spb_sCMOS_morphologyKernel_size" in error)
     assert "getStructuringElement" in kernel_error
+
+
+def test_max_area_accepts_new_upper_bound():
+    raw = dict(LAST_CONFIGURATION_272017C, spb_maxArea=3000)
+    values, errors = parse_microfluidics_settings(raw)
+    assert errors == []
+    assert values["spb_maxArea"] == 3000
 
 
 def test_values_parsed_from_json_text():

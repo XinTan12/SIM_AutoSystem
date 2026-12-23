@@ -210,11 +210,33 @@ SLM 的 USB 连接成功不等于 DAQ 已确认输出全低。若提示设备不
 
 在同一窗口的 **Raw DCAM camera properties** 区，新 TIFF 还会显示本次正式相机配置完成后、进入待触发状态前读取的四项原始值（单位秒）：`TIMING_READOUTTIME`、`TIMING_CYCLICTRIGGERPERIOD`、`TIMING_MINTRIGGERBLANKING`、`TIMING_MINTRIGGERINTERVAL`。未读到的值显示 `unavailable`，有效的 0 不会隐藏；这里不填入预览时序、推荐间隔或 50 ms 回退值。TIFF 的 `sim9_timing.dcam_timing_raw` 另带完整精度的数值与当次相机、ROI、位深、触发和曝光设置；Z-stack 按层记录。
 
+### 微流控：FINER 兼容 TIFF
+
+微流控集成主界面的 **SIM Configuration → Save Path** 有三个选项：
+
+1. **FINER Em (nm)** 指本次拍摄的发射通道中心波长，按激发波长分别记忆。561 nm 默认填 609 nm，可以改；更换滤光片或样品通道时请核对。其他激发波长不预填。
+2. **FINER nm/px** 填当前物镜、相机采样与中继光路下，样品面每像素对应的纳米数。按物镜记忆；换相机、改变 binning 或中继倍率时须重新确认。不能直接沿用重建配置中的 65 nm/px；例如 6.5 µm 像元、60×、1× 中继、无 binning 时的标称值是 108.333 nm/px，并非本机实测标定。
+3. **FINER 兼容 TIFF** 默认勾选（记忆上一次选择）。实机已验证的光学组合为 Ex 561 nm、Em 609 nm、60× NA1.2。确认采样尺寸且采集模式符合条件时，单组 SIM9 与完整规则 Z 栈优先保存单个兼容文件；其他参数齐全的光学组合保留普通原图并另存候选兼容 TIFF，仍需核实 FINER 重建结果；如光学参数未填写、模式不符合或兼容保存失败，仍保存普通 TIFF，不影响采集、原始像素及编号。取消勾选始终保留普通 TIFF。
+
+在 FINER 1.3.9a 中打开兼容文件，不要把它当作重建结果。Wiener 所需的 OTF 和可选背景去除 OTF 仍由 FINER 安装和实际光路决定，不随采集文件生成；验证不能泛化到未经实测的所有物镜、波长和重建参数。发射带宽未知，不写入其他设备的参数。
+
+连续 N 组保留一个按时间顺序保存的 9N 页 TIFF，并另按组导出 9 页兼容副本（`FINER_IMPORT`），不会冒充 Z 栈。完整规则 Z 栈的兼容文件采用相位优先、层号变化更快的页序，并保留对应原始帧序与采集元数据。此选项不改变 SIM-FLM，也不会处理以前拍摄的文件。
+
+兼容 BigTIFF 的完整采集时间戳、相机属性、原始帧序和页码映射保存在 ImageJ Info 标签内；Fiji 的普通 **Image → Show Info** 可能只显示 Bio-Formats 的摘要。要直接读取完整信息，在 Fiji 中选择 **File → New → Script**，在脚本编辑器选择 **File → Open…** 并打开项目的 `tools/fiji/Show_SIM9_Acquisition_Info.groovy`，点击 **Run**，然后选择 TIFF。
+
 ### SIM9 只收到部分帧
 
 选择 SLM 找样品图案后，可直接点击 **SIM9帧采集**。程序先等待 DAQ 确认关光，再交接给正式采集；关光失败不会启动任务。
 
 若 DCAM 报超时或只收到部分帧，查看提示里的相机触发端子、计划脉宽、周期、间隔及 NI 样点数。它们来自本次采集波形，不是示波器或实际生成样点的回读。在正式的 C15440 Global Reset LEVEL 模式下，高电平结束后才开始读出。程序从当前 ROI、位深和外触发设置的 DCAM 回读取保守低电平下限：读出时长、最小触发间隔、最小消隐和周期约束中的最大值，再加 500 µs 余量。不从读出恢复时长减去曝光。最终配置若要求更长间隔，程序在相机进入待触发前重建这次波形；缺少读数时至少保留 50 ms，已获得的更长安全下限仍然生效。若仍复现，请对照现场接线，在相机触发输入处核对是否收到完整的 9 个脉冲，再区分 DAQ 输出与相机接受触发的问题。不要仅凭捕获帧数修改线位或超时。
+
+### Recon：手动选择 SIM 原图做 Wiener 重建
+
+在 **SIM Configuration → Recon** 选择多页 SIM 原图（`.tif` / `.tiff`），点击 **Wiener 重建**。不需要启动相机、SLM 或激光，也不需要启用采集后的自动重建。
+
+- 核对原图的激发波长、**照明 NA**（不是物镜 NA）、物方像元尺寸（nm/px）和匹配的单页二维 OTF，选择输出文件夹，然后点击 **开始重建**。不要把 100× 的 65 nm/px 标定套在 60× 图像上。多页 FINER 标定文件不会自动选页；请先取得与本图波长、物镜及采样相匹配的单页 OTF。
+- 单组九帧生成一张重建图；多组或 Z 栈的每一组九帧生成一张，结果在同一个 TIFF 中。程序按元数据识别本项目的相位优先 FINER 原图；外部多页栈若缺少可靠页序，需要明确选择实际页序，不能仅凭总页数猜测。
+- 默认写到原图目录的 `<原文件名>_Wiener.tif`，同名自动另取编号，不覆盖原图或旧结果。进度和取消位于 Recon 页；取消在可安全停止时生效，失败不发布不完整 TIFF。该入口调用项目现有加速后端，不是 MicroscopeX FINER。
 
 ### 独立 SIM 采集 GUI
 
@@ -300,7 +322,7 @@ SLM 的 USB 连接成功不等于 DAQ 已确认输出全低。若提示设备不
    - 目标已存在时，加 `--overwrite` 才覆盖，预览会先列出差异。
 
 5. 用 `start_mf.cmd`（微流控）或 `start_flm.cmd`（FLM）启动。
-   旧位置如果多出未跟踪的 `config\sim_control_config.json` 或 `control_wangbo\`，可以删掉，对新版没有影响；删之前先看一眼 `control_wangbo\` 里有没有还要留的 `*ROI_recordData` 记录目录（新的 ROI 记录写在 `systems\microfluidics\control_wangbo\` 下，旧数据不会自动搬走）。
+   旧位置如果多出未跟踪的 `config\sim_control_config.json` 或 `control_wangbo`，可以删掉，对新版没有影响；删之前先看一眼 `control_wangbo` 里有没有还要留的 `*ROI_recordData` 记录目录（新的 ROI 记录写在 `systems\microfluidics\control_wangbo` 下，旧数据不会自动搬走）。
 6. 桌面快捷方式改指向新的 `start_mf.cmd`（微流控那台）或 `start_flm.cmd`（FLM 那台）。
 
 ### 开发机（已经是拆分后的布局）

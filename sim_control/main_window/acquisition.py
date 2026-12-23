@@ -169,6 +169,9 @@ class AcquisitionMixin:
             roi_width = int(stack_shape[2]) if len(stack_shape) >= 3 else None
             roi_height = int(stack_shape[1]) if len(stack_shape) >= 3 else None
             metadata = getattr(batch, "metadata", None)
+            optics = save_spec.get("sim9_optics")
+            if isinstance(metadata, dict) and isinstance(optics, dict):
+                metadata["sim9_optics"] = dict(optics)
             running_order_name = (
                 str(metadata.get("running_order_name", "") or "")
                 if isinstance(metadata, dict)
@@ -713,6 +716,9 @@ class AcquisitionMixin:
         self, trigger_source="manual", raw_only=False, *, _record_percent=None, _illumination_confirmed=False,
         _sim9_batch_request=None,
     ):
+        if not raw_only and getattr(self, "_offline_wiener_thread", None) is not None:
+            print("SIM online reconstruction blocked: offline Wiener reconstruction is running.")
+            return False
         batch = _sim9_batch_request
         if batch is not None and not SimMainWindow._sim9_batch_valid(self, batch):
             return False
@@ -996,8 +1002,14 @@ class AcquisitionMixin:
                     )
                     if batch is not None:
                         batch.save_spec = series_save_spec
-                        self._assign_sim_raw_save_spec_to_task(batch.publication_id, series_save_spec)
             if raw_only:
+                optical_snapshot = getattr(self, "_snapshot_sim9_optics", None)
+                if series_save_spec is not None and callable(optical_snapshot):
+                    optics = optical_snapshot(app_config_snapshot, task)
+                    if optics is not None:
+                        series_save_spec["sim9_optics"] = optics
+                if batch is not None and series_save_spec is not None and batch.save_spec is series_save_spec:
+                    self._assign_sim_raw_save_spec_to_task(batch.publication_id, series_save_spec)
                 raw_reconstruction_config = copy.copy(app_config_snapshot.reconstruction)
                 raw_reconstruction_config.enabled = False
                 start_kwargs["reconstruction_config"] = raw_reconstruction_config
@@ -1012,6 +1024,8 @@ class AcquisitionMixin:
             if z_scan_mode == "z_stack":
                 if series_paths[0] is None:
                     raise RuntimeError("Unable to reserve a Z-stack output path before acquisition.")
+                optics = series_save_spec.get("sim9_optics") if isinstance(series_save_spec, dict) else None
+                optics_kwargs = {"sim9_optics": optics} if isinstance(optics, dict) else {}
                 self.sim_current_task_id = self.sim_acquisition_controller.start_z_stack_acquisition(
                     task,
                     output_path=series_paths[0],
@@ -1022,11 +1036,13 @@ class AcquisitionMixin:
                     initialize_hardware=True,
                     apply_daq_config=True,
                     apply_camera_config=True,
+                    **optics_kwargs,
                 )
                 self._sim_z_stack_acquisition_pending = {
                     **acquisition_timing,
                     "task_id": self.sim_current_task_id,
                     "requested_output_path": str(series_paths[0]),
+                    "finer_export_enabled": (optics or {}).get("finer_export_enabled") is True,
                     "layers": int(app_config_snapshot.z_scan.num_steps) + 1,
                 }
             else:
@@ -1043,6 +1059,8 @@ class AcquisitionMixin:
                     task,
                     **start_kwargs,
                 )
+                if not raw_only and self.sim_current_task_id:
+                    self.__dict__.setdefault("_offline_online_tasks", set()).add(str(self.sim_current_task_id))
             if raw_only:
                 assign_raw_spec = getattr(self, "_assign_sim_raw_save_spec_to_task", None)
                 if batch is None and series_save_spec is not None and callable(assign_raw_spec):
@@ -1226,6 +1244,8 @@ class AcquisitionMixin:
                 set_zscan_controls(True)
             pending = dict(getattr(self, "_sim_z_stack_acquisition_pending", {}) or {})
             self._sim_z_stack_acquisition_pending = {}
+            if published and pending.get("finer_export_enabled") is True:
+                SimMainWindow._submit_finer_import_copy(self, output_paths[0], z_stack=True)
             restore_routing = getattr(self, "_restore_sim_post_acquisition_routing_after_raw_only", None)
             if callable(restore_routing):
                 restore_routing()
@@ -1320,6 +1340,7 @@ class AcquisitionMixin:
             self.start_sim_preview()
 
     def slot_handle_sim_reconstruction_ready(self, result):
+        self.__dict__.get("_offline_online_tasks", set()).discard(str(getattr(result, "task_id", self.sim_current_task_id)))
         self.sim_last_reconstruction_result = result
         task_id = getattr(result, "task_id", self.sim_current_task_id)
         self.sim_current_task_id = task_id
@@ -1331,6 +1352,7 @@ class AcquisitionMixin:
         print(f"SIM reconstruction ready: {task_id} shape={shape}")
 
     def slot_handle_sim_reconstruction_failed(self, task_id, message):
+        self.__dict__.get("_offline_online_tasks", set()).discard(str(task_id))
         self.sim_last_reconstruction_result = None
         update_runtime = getattr(self, "update_sim_runtime_status_widgets", None)
         if callable(update_runtime):
@@ -1340,10 +1362,36 @@ class AcquisitionMixin:
         display_message = message_lines[0] if message_lines else "SIM reconstruction failed."
         qw.QMessageBox.warning(self, "SIM Reconstruction Error", display_message)
 
+    def _submit_finer_import_copy(self, path, *, z_stack=False):
+        try:
+            queue = getattr(self, "_sim_finer_export_queue", None)
+            if queue is None:
+                from sim_control.finer_export_queue import FinerExportQueue
+
+                queue = FinerExportQueue(self)
+                queue.status.connect(self._finer_import_copy_status)
+                self.destroyed.connect(queue.close)
+                self._sim_finer_export_queue = queue
+            queue.submit(path, z_stack=z_stack)
+        except Exception as exc:
+            SimMainWindow._finer_import_copy_status(self, f"FINER 副本未启动：{exc}；原图已保存。")
+
+    @pyqtSlot(str)
+    def _finer_import_copy_status(self, message):
+        logger.info("%s", message)
+        print(message)
+        status_bar = getattr(self, "statusBar", None)
+        if callable(status_bar):
+            status_bar().showMessage(message, 20000)
+
     def slot_handle_sim_raw_stack_saved(self, task_id, path):
         task_id = str(task_id)
         path = str(path)
+        pending = self.__dict__.get("_sim_raw_pending_save_specs", {}).get(task_id) or {}
+        optics = pending.get("sim9_optics") or {}
         self._clear_sim_raw_pending_save_path(task_id, published=True)
+        if path and optics.get("finer_export_enabled") is True:
+            SimMainWindow._submit_finer_import_copy(self, path)
         finished_task_ids = getattr(self, "sim_raw_stack_save_finished_task_ids", None)
         if finished_task_ids is None:
             finished_task_ids = set()
@@ -1522,6 +1570,7 @@ class AcquisitionMixin:
             qw.QMessageBox.warning(self, "SIM9 Frames Save Error", display_message)
 
     def slot_handle_sim_acquisition_failed(self, task_id, message):
+        self.__dict__.get("_offline_online_tasks", set()).discard(str(task_id))
         post_sim9_pattern.event(self, task_id, "failed")
         if SimMainWindow._sim9_batch_stale_signal(self, task_id, capture=True):
             return
@@ -1589,6 +1638,7 @@ class AcquisitionMixin:
             qw.QMessageBox.warning(self, "SIM Acquisition Error", display_message)
 
     def slot_handle_sim_acquisition_cancelled(self, task_id, message):
+        self.__dict__.get("_offline_online_tasks", set()).discard(str(task_id))
         post_sim9_pattern.event(self, task_id, "failed")
         if SimMainWindow._sim9_batch_stale_signal(self, task_id, capture=True):
             return

@@ -238,7 +238,7 @@ MICROFLUIDICS_SETTINGS: tuple[SettingSpec, ...] = (
     _spin("spb_trapBalance_Time", 300, 0, 1000),
     _spin("spb_collectFrames", 50, 0, 200, fallback_keys=("spb_sortFrames",)),
     _spin("spb_minArea", 120, 50, 300),
-    _spin("spb_maxArea", 300, 100, 500),
+    _spin("spb_maxArea", 300, 100, 3000),
     _attribute(
         "spb_minLenth", "float", 1, None, None,
         note=_area_or_length_note("function_min_delta_lenth", 1, "和轮廓最下沿的 y 比较"),

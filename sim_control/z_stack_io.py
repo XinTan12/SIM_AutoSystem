@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import math
 import os
 import queue
@@ -27,8 +28,11 @@ from typing import Any, Callable, Iterator, Literal
 import numpy as np
 import tifffile
 
+from .sim9_optics import positive_finite, sanitized_sim9_optics
 from .tiff_timing import SIM9_TIMING_KEY, dcam_raw_timing_info, imagej_info_tags, tiff_datetime
 
+
+logger = logging.getLogger(__name__)
 
 SeriesKind = Literal["zstack", "focus", "widefield"]
 SeriesOutcome = Literal["complete", "cancelled", "failed"]
@@ -73,6 +77,8 @@ class SeriesWriteJob:
     exposure_us: int
     running_order: str
     csv_path: Path | None = None
+    sim9_optics: dict | None = None
+    z_step_um: float | None = None
 
     @property
     def frames_per_layer(self) -> int:
@@ -1056,7 +1062,8 @@ class ZStackAsyncWriter:
                 tiff_target = state.spec.output_path
             try:
                 if state.spec.kind != "focus":
-                    self._merge_z_stack(state, tiff_target, bigtiff)
+                    if self._merge_z_stack(state, tiff_target, bigtiff, allow_primary=not partial):
+                        bigtiff = True
                     outputs = (tiff_target,)
                 else:
                     assert state.spec.csv_path is not None
@@ -1127,9 +1134,23 @@ class ZStackAsyncWriter:
         state: _WriterJobState,
         target: Path,
         bigtiff: bool,
-    ) -> None:
+        *, allow_primary: bool = False,
+    ) -> bool:
         assembling = self._stage_path(state, target, "zstack-merged.tif")
         self._ensure_targets_absent(assembling)
+        if allow_primary and state.spec.kind == "zstack" and isinstance(state.spec.sim9_optics, dict):
+            from .finer_export_queue import primary_finer_parameters
+            params = primary_finer_parameters({
+                **state.spec.sim9_optics, "excitation_nm": state.spec.wavelength_nm,
+            })
+            if params is not None:
+                try:
+                    self._write_primary_z_stage(state, assembling, params)
+                except Exception:
+                    logger.warning("Direct FINER Z TIFF staging failed; preserving legacy raw TIFF.", exc_info=True)
+                else:
+                    self._publish_staged_file(assembling, target)
+                    return True
         info_tags = None
         if state.sim9_layer_times:
             lines = ["SIM9 Z-stack acquisition times by layer (host UTC before each DAQ waveform).",
@@ -1142,10 +1163,25 @@ class ZStackAsyncWriter:
             for chunk_path in state.chunks:
                 with tifffile.TiffFile(chunk_path) as chunk:
                     for page in chunk.pages:
+                        description = page.description
+                        if state.spec.kind == "zstack" and state.spec.sim9_optics is not None:
+                            metadata = json.loads(description)
+                            metadata["sim9_optics"] = {
+                                **sanitized_sim9_optics(state.spec.sim9_optics),
+                                "excitation_nm": state.spec.wavelength_nm,
+                                "exposure_us": state.spec.exposure_us,
+                                "roi_height": page.imagelength,
+                                "roi_width": page.imagewidth,
+                                "page_order": "z_then_acquisition_frame",
+                                "z_layers": len(state.chunks),
+                                "z_step_nominal_um": positive_finite(state.spec.z_step_um),
+                                "frames_per_layer": state.spec.frames_per_layer,
+                            }
+                            description = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
                         output.write(
                             page.asarray(),
                             datetime=page.tags["DateTime"].value if "DateTime" in page.tags else None,
-                            description=page.description,
+                            description=description,
                             metadata=None,
                             compression=None,
                             photometric="minisblack",
@@ -1153,6 +1189,76 @@ class ZStackAsyncWriter:
                         )
                         info_tags = None  # ImageJ reads the whole stack's Info from the first IFD.
         self._publish_staged_file(assembling, target)
+        return False
+
+    def _write_primary_z_stage(self, state: _WriterJobState, assembling: Path, params: dict) -> None:
+        """Stream lossless phase-major pages with original per-page provenance retained."""
+        from .finer_export_queue import primary_acquisition_info
+        from .finer_tiff import write_finer_compatible_stage
+
+        depth = len(state.chunks)
+        if depth != state.spec.total_layers or state.spec.frames_per_layer != 9:
+            raise ValueError("Incomplete SIM9 Z stack")
+        step = positive_finite(state.spec.z_step_um) if depth > 1 else None
+        if depth > 1 and step is None:
+            raise ValueError("Unconfirmed regular Z spacing")
+
+        # Opening one chunk at a time prevents a large Z stack from holding all
+        # its TIFFs or image arrays in memory. Metadata is moderate and must be
+        # retained verbatim, including unrounded camera timestamps.
+        source_metadata = []
+        source_datetime = []
+        for z, chunk_path in enumerate(state.chunks):
+            with tifffile.TiffFile(chunk_path) as chunk:
+                if len(chunk.pages) != 9:
+                    raise ValueError("Incomplete SIM9 source chunk")
+                for phase, page in enumerate(chunk.pages):
+                    meta = json.loads(page.description)
+                    if meta["plane_index"] != z or meta["frame_index"] != phase:
+                        raise ValueError("Unexpected SIM9 source page order")
+                    meta["sim9_optics"] = {
+                        **sanitized_sim9_optics(state.spec.sim9_optics),
+                        "excitation_nm": state.spec.wavelength_nm, "exposure_us": state.spec.exposure_us,
+                        "roi_height": page.imagelength, "roi_width": page.imagewidth,
+                        "page_order": "z_then_acquisition_frame",
+                        "z_layers": depth, "z_step_nominal_um": positive_finite(state.spec.z_step_um),
+                        "frames_per_layer": 9,
+                    }
+                    source_metadata.append(meta)
+                    source_datetime.append(page.tags["DateTime"].value if "DateTime" in page.tags else None)
+        positions = [source_metadata[9*z]["requested_z_um"] for z in range(depth)]
+        if not all(math.isfinite(value) for value in positions):
+            raise ValueError("Unconfirmed Z coordinates")
+        if depth > 1:
+            direction = 1 if positions[1] > positions[0] else -1
+            if not all(math.isclose(direction*(b-a), step, rel_tol=1e-6, abs_tol=1e-6)
+                       for a,b in zip(positions, positions[1:])):
+                raise ValueError("Nonuniform nominal Z spacing")
+        indices = [9*z + p for p in range(9) for z in range(depth)]
+        lines = ["SIM9 Z-stack acquisition times by layer (host UTC before each DAQ waveform)."]
+        for index in range(depth):
+            lines.append(f"Layer {index+1}: {state.sim9_layer_times.get(index, 'unavailable')}")
+            lines.extend(f"  {line}" for line in state.sim9_layer_raw_timing_lines.get(index, ()))
+        info = primary_acquisition_info("\n".join(lines), {
+            "sim9_optics": source_metadata[0]["sim9_optics"],
+            "source_page_order": "z_then_acquisition_frame",
+            "physical_axis_order": "phase_then_z",
+            "output_page_to_acquisition_page_0based": indices,
+            "source_page_metadata": source_metadata,
+        })
+
+        def pages():
+            for phase in range(9):
+                for chunk_path in state.chunks:
+                    with tifffile.TiffFile(chunk_path) as chunk:
+                        yield chunk.pages[phase].asarray()
+
+        with assembling.open("xb") as stage:
+            write_finer_compatible_stage(
+                stage, pages(), z_count=depth, frame_shape=state.spec.frame_shape,
+                z_step_um=step, acquisition_info=info,
+                page_datetimes=[source_datetime[i] for i in indices], **params,
+            )
 
     def _merge_focus(
         self,

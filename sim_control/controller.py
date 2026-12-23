@@ -753,6 +753,8 @@ class SimAcquisitionWorker(QObject):
                     kind="zstack",
                     output_path=Path(output_path),
                     total_layers=len(z_stack_requested_positions),
+                    sim9_optics=payload.get("sim9_optics"),
+                    z_step_um=float(stack_config.step_um),
                     frame_shape=(int(task.camera.roi_height), int(task.camera.roi_width)),
                     wavelength_nm=int(task.laser_wavelength_nm),
                     exposure_us=int(task.camera.exposure_us),
@@ -2542,6 +2544,7 @@ class SimAcquisitionController(QObject):
         initialize_hardware: bool = True,
         apply_daq_config: bool = True,
         apply_camera_config: bool = True,
+        sim9_optics: dict | None = None,
     ) -> str:
         """Start raw-only formal SIM9 acquisition at every configured Z position."""
         if not bool(z_scan_config.enabled):
@@ -2571,6 +2574,7 @@ class SimAcquisitionController(QObject):
             reconstruction_config=ReconstructionConfig(enabled=False),
             acquisition_mode="z_stack",
             z_stack_output_path=output_path,
+            sim9_optics=sim9_optics,
             position_output_directory=position_output_directory,
             raw_output_path=raw_output_path,
         )
@@ -2608,6 +2612,7 @@ class SimAcquisitionController(QObject):
         reconstruction_config: ReconstructionConfig | None = None,
         acquisition_mode: str = "single",
         z_stack_output_path: str | Path | None = None,
+        sim9_optics: dict | None = None,
         focus_output_path: str | Path | None = None,
         focus_csv_path: str | Path | None = None,
         position_output_directory: str | Path | None = None,
@@ -2750,6 +2755,7 @@ class SimAcquisitionController(QObject):
             "prepare_only": bool(prepare_only),
             "acquisition_mode": acquisition_mode,
             "objective_id": selected_reconstruction_config.objective_id,
+            **({"sim9_optics": dict(sim9_optics)} if sim9_optics is not None else {}),
             "z_stack_output_path": (
                 Path(z_stack_output_path) if z_stack_output_path is not None else None
             ),

@@ -367,6 +367,9 @@ class SimMainWindow(
             # 最后做 SIM 自己的清理；两个钩子出错只记日志，不能让窗口关不掉。
             SimMainWindow._call_close_hook(self, "_close_system_requested")
             self._sim_stage_position_closing = True
+            cancel_offline = getattr(self, "_cancel_offline_wiener", None)
+            if callable(cancel_offline):
+                cancel_offline()
             SimMainWindow._sim9_batch_cancel(self, closing=True)
             config_menu = getattr(self, "_config_menu_button", None)
             if config_menu is not None:
@@ -513,6 +516,7 @@ class SimMainWindow(
         pipeline_done = (
             getattr(self, "sim_raw_stack_save_thread", None) is None
             and getattr(self, "sim_recon_thread", None) is None
+            and getattr(self, "_offline_wiener_thread", None) is None
         )
         if not (preview_done and controller_done and pipeline_done):
             self._sim_controller_close_pending = True

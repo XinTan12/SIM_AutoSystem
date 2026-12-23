@@ -5,7 +5,8 @@ Example::
     python tools/audit_z_stack_metadata.py stack-up.tif stack-down.tif
     python tools/audit_z_stack_metadata.py stack-up.tif stack-down.tif --output-dir audit-results
 
-Coordinates come exclusively from each TIFF page's JSON description. Filename
+Coordinates come from per-page acquisition JSON descriptions or validated
+primary TIFF ImageJ Info metadata. Filename
 tokens are never used to manufacture missing positions, directions, or counts.
 """
 
@@ -17,10 +18,17 @@ import itertools
 import json
 import math
 import statistics
+import sys
 from pathlib import Path
 from typing import Any, Sequence
 
 import tifffile
+
+# Also support running this tool directly as a script from any directory.
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+from reconstruction.sim9_primary_metadata import read_primary_metadata
 
 
 _CORE_FIELDS = {"plane_index", "frame_index", "requested_z_um", "measured_z_um"}
@@ -130,6 +138,7 @@ def _read_page_metadata(description: str | None) -> tuple[dict[str, Any] | None,
 def _summarize_layer(records: list[dict[str, Any]], group_index: int) -> dict[str, Any]:
     frame_indices = [record["metadata"]["frame_index"] for record in records]
     pages = [record["page_index"] for record in records]
+    logical_pages = [record.get("acquisition_index", record["page_index"]) for record in records]
     inconsistent = [
         key for key in ("requested_z_um", "measured_z_um", "parent_task_id", "batch_id",
                         "wavelength_nm", "exposure_us", "running_order")
@@ -139,7 +148,7 @@ def _summarize_layer(records: list[dict[str, Any]], group_index: int) -> dict[st
     measured = _consistent_value(records, "measured_z_um")
     complete = (
         frame_indices == list(range(9))
-        and pages == list(range(pages[0], pages[0] + 9))
+        and logical_pages == list(range(logical_pages[0], logical_pages[0] + 9))
         and not inconsistent
     )
     return {
@@ -178,13 +187,39 @@ def audit_tiff(path: str | Path) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     try:
         with tifffile.TiffFile(source) as tiff:
-            for page_index, page in enumerate(tiff.pages):
+            primary = read_primary_metadata(tiff)
+            if primary is None:
+                entries = ((index, page.description) for index, page in enumerate(tiff.pages))
+            else:
+                payload, mapping = primary
+                if payload.get("source_page_order") != "z_then_acquisition_frame":
+                    raise ValueError("SIM9 primary TIFF does not contain Z-stack acquisition metadata")
+                raw = payload.get("source_page_metadata")
+                if not isinstance(raw, list) or len(raw) != len(mapping):
+                    raise ValueError("Missing source page metadata for SIM9 primary TIFF")
+                # Iterate logical acquisition order (all nine phases for each
+                # Z), but report each physical IFD index to the caller.
+                entries = []
+                for acquisition_index, physical_index in enumerate(mapping):
+                    metadata = raw[acquisition_index]
+                    if not isinstance(metadata, dict) or (
+                        type(metadata.get("plane_index")) is not int
+                        or type(metadata.get("frame_index")) is not int
+                        or metadata["plane_index"] != acquisition_index // 9
+                        or metadata["frame_index"] != acquisition_index % 9
+                    ):
+                        raise ValueError("SIM9 source metadata does not match validated acquisition order")
+                    entries.append((physical_index, json.dumps(metadata, allow_nan=False)))
+            for logical_index, (page_index, description) in enumerate(entries):
                 result["page_count"] += 1
-                metadata, reason = _read_page_metadata(page.description)
+                metadata, reason = _read_page_metadata(description)
                 if metadata is None:
                     result["rejected_metadata_pages"].append({"page_index": page_index, "reason": reason})
                 else:
-                    records.append({"page_index": page_index, "metadata": metadata})
+                    record = {"page_index": page_index, "metadata": metadata}
+                    if primary is not None:
+                        record["acquisition_index"] = logical_index
+                    records.append(record)
     except FileNotFoundError:
         result["status"] = "missing"
         result["issues"].append("Source file does not exist.")
@@ -219,7 +254,7 @@ def audit_tiff(path: str | Path) -> dict[str, Any]:
             if result["status"] == "ok":
                 result["status"] = "incomplete"
             result["issues"].append(
-                f"Plane {layer['plane_index']}: expected nine contiguous pages with frame_index 0..8 "
+                f"Plane {layer['plane_index']}: expected nine contiguous acquisition frames with frame_index 0..8 "
                 f"and consistent metadata; got {layer['frame_indices']}, conflicts={layer['inconsistent_fields']}."
             )
             if (

@@ -184,17 +184,32 @@ def _prepare_output_dirs(output_dir: Union[str, Path], raw_path: Union[str, Path
     return paths
 
 
+# Keep direct standalone invocation and sim_control's top-level import working.
+if __package__:
+    from .sim9_primary_metadata import read_primary_metadata
+else:
+    from sim9_primary_metadata import read_primary_metadata
+
+
+def _primary_acquisition_to_physical(tif: tifffile.TiffFile) -> Optional[List[int]]:
+    decoded = read_primary_metadata(tif)
+    return None if decoded is None else decoded[1]
+
+
 def _read_stack_info(path: Union[str, Path]) -> Dict[str, int]:
     with tifffile.TiffFile(path) as tif:
         num_frames = len(tif.pages)
         if num_frames == 0:
             raise ValueError(f"Empty TIFF stack: {path}")
+        _primary_acquisition_to_physical(tif)
         h, w = tif.pages[0].shape
     return {"num_frames": num_frames, "height": h, "width": w}
 
 
 def _read_stack(path: Union[str, Path]) -> np.ndarray:
-    arr = tifffile.imread(path)
+    with tifffile.TiffFile(path) as tif:
+        indices = _primary_acquisition_to_physical(tif)
+        arr = tif.asarray(key=indices) if indices is not None else tif.asarray()
     if arr.ndim == 2:
         arr = arr[None, ...]
     elif arr.ndim != 3:
@@ -206,7 +221,14 @@ def _read_partial_stack(path: Union[str, Path], start_frame_1b: int, count: int)
     start = int(start_frame_1b) - 1
     stop = start + int(count)
     with tifffile.TiffFile(path) as tif:
-        data = tif.asarray(key=range(start, stop))
+        indices = _primary_acquisition_to_physical(tif)
+        if indices is not None:
+            if start < 0 or stop <= start or stop > len(indices):
+                raise ValueError("Requested frame range outside SIM9 primary TIFF")
+            key = indices[start:stop]
+        else:
+            key = range(start, stop)
+        data = tif.asarray(key=key)
     if data.ndim == 2:
         data = data[None, ...]
     return np.asarray(data)

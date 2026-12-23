@@ -702,7 +702,7 @@ class Ui_Single_Cell_Sorting(object):
         self.spb_maxArea = QtWidgets.QSpinBox(self.layoutWidget4)
         self.spb_maxArea.setEnabled(True)
         self.spb_maxArea.setMinimum(100)
-        self.spb_maxArea.setMaximum(500)
+        self.spb_maxArea.setMaximum(3000)
         self.spb_maxArea.setSingleStep(1)
         self.spb_maxArea.setStepType(QtWidgets.QAbstractSpinBox.DefaultStepType)
         self.spb_maxArea.setProperty("value", 230)

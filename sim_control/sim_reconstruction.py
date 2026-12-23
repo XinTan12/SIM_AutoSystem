@@ -31,6 +31,8 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
+from functools import wraps
 import importlib
 import logging
 import os
@@ -77,6 +79,32 @@ _REQUIRED_RECONSTRUCTOR_METHODS = (
 # 进程级后端缓存：只在成功 import 后写入；失败不污染缓存，便于无 torch 环境重试/报错。
 _BACKEND_CACHE: Any | None = None
 _BACKEND_LOCK = threading.Lock()
+
+# Offline and online workers may own different warm instances but share the
+# process's accelerator. Admit only one reconstruction/warmup at a time.
+_RECONSTRUCTION_ADMISSION = threading.RLock()
+
+
+@contextmanager
+def reconstruction_admission(check_cancel=None):
+    """Serialize accelerator access; optionally support cancellation while waiting."""
+    while not _RECONSTRUCTION_ADMISSION.acquire(timeout=0.1):
+        if check_cancel is not None:
+            check_cancel()
+    try:
+        if check_cancel is not None:
+            check_cancel()
+        yield
+    finally:
+        _RECONSTRUCTION_ADMISSION.release()
+
+
+def _serialized_reconstruction(method):
+    @wraps(method)
+    def wrapped(*args, **kwargs):
+        with reconstruction_admission():
+            return method(*args, **kwargs)
+    return wrapped
 
 
 def _validate_stack(stack: np.ndarray) -> np.ndarray:
@@ -439,6 +467,7 @@ class WarmSIMReconstructor:
             self._warmed_shapes.clear()
         return self._reconstructor
 
+    @_serialized_reconstruction
     def reconstruct(
         self,
         stack: np.ndarray,
@@ -513,6 +542,7 @@ class WarmSIMReconstructor:
         result["metadata"] = metadata
         return result
 
+    @_serialized_reconstruction
     def warmup_environment(self) -> bool:
         """轻量预热：仅 import 后端并尽力初始化 CUDA 上下文，不跑真实重建。
 
@@ -531,6 +561,7 @@ class WarmSIMReconstructor:
             logger.warning("Reconstruction environment warmup skipped: backend unavailable.", exc_info=True)
             return False
 
+    @_serialized_reconstruction
     def warmup(
         self,
         *,

@@ -51,7 +51,8 @@ import tifffile
 from .illumination_na import effective_reconstruction_config, mask_radius_from_running_order_name
 from .models import AcquisitionBatch, DecisionResult, FeatureResult, ReconstructionConfig, ReconstructionResult
 from .sim9_group_tiff import GroupedSim9Tiff
-from .tiff_timing import SIM9_TIMING_KEY, tiff_timing_options
+from .sim9_optics import sanitized_sim9_optics
+from .tiff_timing import SIM9_TIMING_KEY, _imagej_info, tiff_datetime, tiff_timing_options
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RAW_STACK_OUTPUT_DIR = Path("data") / "sim_9frames"
@@ -198,7 +199,9 @@ def _publish_staged_raw_stack(staging_path: Path, target: Path) -> Path:
     raise FileExistsError(f"{target.name} 以及 _2 到 _{_RAW_STACK_PUBLISH_MAX_SUFFIX} 都已存在")
 
 
-def _publish_raw_stack_exclusively(stack: np.ndarray | GroupedSim9Tiff, target: Path, *, timing=None) -> Path:
+def _publish_raw_stack_exclusively(
+    stack: np.ndarray | GroupedSim9Tiff, target: Path, *, timing=None, optics=None,
+) -> Path:
     """SIM9 原图独占发布：先写同目录临时文件，再独占地改名成 ``target``，返回实际写出的路径。
 
     - 目标名已被占用（文件或目录）就依次试 ``<stem>_2<suffix>``、``_3``……，到
@@ -219,13 +222,54 @@ def _publish_raw_stack_exclusively(stack: np.ndarray | GroupedSim9Tiff, target: 
         ) as staging:
             staging_path = Path(staging.name)
             options = tiff_timing_options(timing)
-            if isinstance(stack, GroupedSim9Tiff):
-                # Stream this one complete stack page-by-page to the private
-                # same-directory file without duplicating the image buffer.
-                tifffile.imwrite(staging, stack.iter_pages(), shape=stack.shape, dtype=np.uint16,
-                                 photometric="minisblack", **options)
-            else:
-                tifffile.imwrite(staging, stack, photometric="minisblack", **options)
+            if isinstance(optics, dict):
+                pages, height, width = stack.shape
+                options.setdefault("metadata", {})["sim9_optics"] = {
+                    **sanitized_sim9_optics(optics),
+                    "excitation_nm": optics.get("excitation_nm"),
+                    "exposure_us": optics.get("exposure_us"),
+                    "roi_height": height,
+                    "roi_width": width,
+                    "z_layers": 1,
+                    "page_order": "group_then_acquisition_frame",
+                    "group_count": pages // 9,
+                    "frames_per_group": 9,
+                }
+            primary_written = False
+            # Native groups are time series, not Z stacks: retain their original
+            # physical order and existing individually exported group derivatives.
+            if not isinstance(stack, GroupedSim9Tiff) and stack.shape[0] == 9:
+                from .finer_export_queue import primary_acquisition_info, primary_finer_parameters
+                params = primary_finer_parameters(optics)
+                if params is not None:
+                    from .finer_tiff import write_finer_compatible_stage
+                    try:
+                        summary = _imagej_info(timing) if tiff_datetime(timing) is not None else None
+                        metadata = options.get("metadata", {})
+                        info = primary_acquisition_info(summary, {
+                            **metadata,
+                            "physical_axis_order": "phase_then_z",
+                            "source_page_order": "group_then_acquisition_frame",
+                            "output_page_to_acquisition_page_0based": list(range(9)),
+                        })
+                        write_finer_compatible_stage(
+                            staging, iter(stack), frame_shape=stack.shape[1:], z_count=1,
+                            acquisition_info=info, page_datetimes=[tiff_datetime(timing)] * 9,
+                            **params,
+                        )
+                        primary_written = True
+                    except Exception:
+                        logger.warning("Direct FINER TIFF staging failed; preserving original raw TIFF.", exc_info=True)
+                        staging.seek(0)
+                        staging.truncate(0)
+            if not primary_written:
+                if isinstance(stack, GroupedSim9Tiff):
+                    # Stream this one complete stack page-by-page to the private
+                    # same-directory file without duplicating the image buffer.
+                    tifffile.imwrite(staging, stack.iter_pages(), shape=stack.shape, dtype=np.uint16,
+                                     photometric="minisblack", **options)
+                else:
+                    tifffile.imwrite(staging, stack, photometric="minisblack", **options)
         staging_complete = True
     finally:
         if staging_path is not None and not staging_complete:
@@ -266,6 +310,14 @@ class RawStackSaveWorker(QObject):
             raise TypeError(f"Expected raw SIM9 stack dtype uint16, got {stack.dtype}.")
         return task_id, stack
 
+    @staticmethod
+    def _raw_stack_optics(batch):
+        candidate = (getattr(batch, "metadata", None) or {}).get("sim9_optics")
+        if not isinstance(candidate, dict):
+            return None
+        return {**candidate, "excitation_nm": int(batch.laser_wavelength_nm),
+                "exposure_us": int(batch.exposure_us)}
+
     @pyqtSlot(object)
     def slot_save(self, batch: AcquisitionBatch) -> None:
         task_id = str(getattr(batch, "task_id", "") or "")
@@ -277,6 +329,7 @@ class RawStackSaveWorker(QObject):
             output_path = _publish_raw_stack_exclusively(
                 stack, output_dir / _build_raw_stack_filename(batch, stack, save_time),
                 timing=(getattr(batch, "metadata", None) or {}).get(SIM9_TIMING_KEY),
+                optics=self._raw_stack_optics(batch),
             )
             self.signal_stack_saved.emit(task_id, str(output_path))
         except Exception as exc:
@@ -299,6 +352,7 @@ class RawStackSaveWorker(QObject):
             # 目标名已被占用时改存 _2、_3……；界面只拿信号里的实际路径显示和打印。
             output_path = _publish_raw_stack_exclusively(
                 stack, requested_path, timing=(getattr(batch, "metadata", None) or {}).get(SIM9_TIMING_KEY),
+                optics=self._raw_stack_optics(batch),
             )
             self.signal_stack_saved.emit(task_id, str(output_path))
         except Exception as exc:

@@ -82,6 +82,10 @@ _DEFAULT_SMC_PORT = "COM10"
 _SMC_PORT_SETTING = "hardware/smc_port"
 
 
+def _finer_preferences() -> QSettings:
+    return QSettings("SIM_AutoSystem", "SIM-Microfluidics")
+
+
 def _smc_port_preferences() -> QSettings:
     # Physical serial names are local to this Windows profile; experiment
     # import/export must not change which device the Connect button targets.
@@ -202,6 +206,222 @@ class MainWindow(SimMainWindow):
     
     # 创建发送mindvision相机设置参数的信号
     """历史微流控主窗口：SIM 部分由 SimMainWindow 提供，这里是微流控的信号、槽函数和系统钩子。"""
+    def setup_sim_save_path_module(self):
+        super().setup_sim_save_path_module()
+        grid = getattr(self.ui, "gridLayout_savePath", None)
+        if grid is None or hasattr(self, "_finer_emission_spin"):
+            return
+        label = qw.QLabel("FINER Em (nm)", self.ui.grp_savePath)
+        spin = qw.QSpinBox(self.ui.grp_savePath)
+        spin.setObjectName("spb_main_finer_emission_nm")
+        spin.setRange(0, 2000)
+        spin.setSpecialValueText("Not set")
+        spin.setKeyboardTracking(False)
+        spin.setToolTip("Emission wavelength for the selected excitation. Editable for each dye/filter.")
+        label.setBuddy(spin)
+        row = grid.rowCount()
+        grid.addWidget(label, row, 0)
+        grid.addWidget(spin, row, 1)
+        self._finer_emission_spin = spin
+        self._finer_emission_excitation = None
+        spin.valueChanged.connect(self._save_finer_emission_preference)
+
+        pitch_label = qw.QLabel("FINER nm/px", self.ui.grp_savePath)
+        pitch = qw.QDoubleSpinBox(self.ui.grp_savePath)
+        pitch.setObjectName("spb_main_finer_specimen_pixel_nm")
+        pitch.setDecimals(3)
+        pitch.setRange(0.0, 10000.0)
+        pitch.setSpecialValueText("Not set")
+        pitch.setKeyboardTracking(False)
+        pitch.setSingleStep(1.0)
+        pitch_label.setBuddy(pitch)
+        grid.addWidget(pitch_label, row + 1, 0)
+        grid.addWidget(pitch, row + 1, 1)
+        self._finer_specimen_pitch_spin = pitch
+        self._finer_specimen_pitch_objective = None
+        pitch.valueChanged.connect(self._save_finer_specimen_pitch)
+
+        copy_box = qw.QCheckBox("FINER 兼容 TIFF", self.ui.grp_savePath)
+        copy_box.setObjectName("ckb_main_finer_export")
+        copy_box.setChecked(self._finer_export_preference())
+        copy_box.toggled.connect(self._save_finer_export_preference)
+        grid.addWidget(copy_box, row + 2, 0, 1, 3)
+        self._finer_export_box = copy_box
+        state_label = qw.QLabel(self.ui.grp_savePath)
+        state_label.setObjectName("lbl_main_finer_export_status")
+        state_label.setWordWrap(True)
+        grid.addWidget(state_label, row + 3, 0, 1, 3)
+        self._finer_export_status_label = state_label
+
+        self._refresh_finer_emission_control()
+        self._refresh_finer_specimen_pitch()
+        self._refresh_finer_export_note()
+
+    @staticmethod
+    def _finer_export_preference():
+        value = _finer_preferences().value("finer/export_copy_enabled", True)
+        return str(value).strip().lower() in {"true", "1"}
+
+    def _save_finer_export_preference(self, checked):
+        settings = _finer_preferences()
+        settings.setValue("finer/export_copy_enabled", bool(checked))
+        settings.sync()
+        self._refresh_finer_export_note()
+
+    def _refresh_finer_export_note(self):
+        copy_box = getattr(self, "_finer_export_box", None)
+        if copy_box is None:
+            return
+        note = (
+            "已实测 561/609 nm、60× NA1.2；确认像素尺寸后，单组 SIM9 和完整规则 Z 栈优先保存单个兼容 TIFF。"
+            "其他已填写的光学组合保留普通原图并另存候选副本，重建兼容性待验证。"
+            "连续多组保留时间顺序原图，另存各组副本。"
+            "无参数、非标准图案或兼容保存失败时，保留普通 TIFF；不影响采集与编号。"
+        )
+        missing = []
+        if self._finer_emission_spin.value() == 0:
+            missing.append("FINER Em (nm)")
+        if self._finer_specimen_pitch_spin.value() == 0:
+            missing.append("FINER nm/px")
+        if missing:
+            note += "\n请先填写：" + "、".join(missing)
+        status = getattr(self, "_finer_export_status_label", None)
+        if status is not None:
+            if not copy_box.isChecked():
+                status.setText("已关闭：普通 TIFF")
+            elif missing:
+                names = ["Em" if item == "FINER Em (nm)" else "nm/px" for item in missing]
+                status.setText("待填写 " + "、".join(names) + "；保留普通 TIFF")
+            else:
+                from sim_control.models import SIM_OBJECTIVES
+                from sim_control.finer_export_queue import PRIMARY_FINER_VALIDATED
+
+                config = getattr(self, "sim_app_config", None)
+                recon = getattr(config, "reconstruction", None)
+                objective = SIM_OBJECTIVES.get(getattr(recon, "objective_id", None))
+                profile = (
+                    getattr(config, "selected_laser_nm", None),
+                    self._finer_emission_spin.value(),
+                    getattr(objective, "magnification", None),
+                    getattr(objective, "numerical_aperture", None),
+                )
+                if PRIMARY_FINER_VALIDATED and profile == (561, 609, 60, 1.2):
+                    status.setText("已验证光学组合：优先兼容保存")
+                else:
+                    status.setText("光学组合待验证：原图＋候选副本")
+        copy_box.setToolTip(note)
+        copy_box.setAccessibleDescription(note)
+
+    @staticmethod
+    def _finer_emission_preference(excitation_nm):
+        settings = _finer_preferences()
+        default = 609 if excitation_nm == 561 else 0
+        try:
+            value = int(settings.value(f"finer/emission_nm/{excitation_nm}", default))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        return value if 0 <= value <= 2000 else 0
+
+    def _save_finer_emission_preference(self, value):
+        excitation = self._finer_emission_excitation
+        if excitation is not None:
+            settings = _finer_preferences()
+            settings.setValue(f"finer/emission_nm/{excitation}", int(value))
+            settings.sync()
+        self._refresh_finer_export_note()
+
+    def _refresh_finer_emission_control(self):
+        spin = getattr(self, "_finer_emission_spin", None)
+        config = getattr(self, "sim_app_config", None)
+        excitation = getattr(config, "selected_laser_nm", None)
+        if spin is None or excitation is None or excitation == self._finer_emission_excitation:
+            return
+        self._finer_emission_excitation = excitation
+        blocker = QSignalBlocker(spin)
+        spin.setValue(self._finer_emission_preference(excitation))
+        del blocker
+
+    @staticmethod
+    def _finer_specimen_pitch_preference(objective_id):
+        settings = _finer_preferences()
+        key = f"finer/specimen_nm_per_pixel/{objective_id}"
+        try:
+            value = float(settings.value(key, 0.0))
+        except (TypeError, ValueError, OverflowError):
+            return None, None
+        if not math.isfinite(value) or not 0.001 <= value <= 10000.0:
+            return None, None
+        confirmed_utc = settings.value(f"{key}_confirmed_utc")
+        return (value, str(confirmed_utc)) if confirmed_utc else (None, None)
+
+    def _save_finer_specimen_pitch(self, value):
+        from datetime import timezone
+
+        objective_id = self._finer_specimen_pitch_objective
+        if objective_id is not None:
+            settings = _finer_preferences()
+            key = f"finer/specimen_nm_per_pixel/{objective_id}"
+            settings.setValue(key, float(value))
+            settings.setValue(f"{key}_confirmed_utc", datetime.now(timezone.utc).isoformat() if value else "")
+            settings.sync()
+        self._refresh_finer_export_note()
+
+    def _refresh_finer_specimen_pitch(self):
+        pitch = getattr(self, "_finer_specimen_pitch_spin", None)
+        if pitch is None:
+            return
+        recon = getattr(getattr(self, "sim_app_config", None), "reconstruction", None)
+        objective_id = getattr(recon, "objective_id", None)
+        if objective_id is None or objective_id == self._finer_specimen_pitch_objective:
+            return
+        self._finer_specimen_pitch_objective = objective_id
+        value, _ = self._finer_specimen_pitch_preference(objective_id)
+        blocker = QSignalBlocker(pitch)
+        pitch.setValue(value or 0.0)
+        del blocker
+        note = "Enter confirmed specimen-plane calibration (nm per pixel) for the current camera and optics. Clear it if relay optics or sampling change."
+        if objective_id == "wi_60x":
+            note += " Previous 60x WI reference: 108.333 nm/px (nominal, 6.5 um / 60x); verify your setup before entering."
+        pitch.setToolTip(note)
+
+    def _refresh_sim_save_path_preview(self, *args):
+        self._refresh_finer_emission_control()
+        self._refresh_finer_specimen_pitch()
+        self._refresh_finer_export_note()
+        return super()._refresh_sim_save_path_preview(*args)
+
+    def _snapshot_sim9_optics(self, config, task):
+        import re
+
+        from sim_control.models import SIM_OBJECTIVES
+
+        excitation = int(task.laser_wavelength_nm)
+        objective_id = config.reconstruction.objective_id
+        objective = SIM_OBJECTIVES.get(objective_id)
+        if objective is None:
+            return None
+        running_order = str(task.running_order_name or "")
+        supported_order = re.fullmatch(
+            rf"{excitation}_[0-9]+(?:[.][0-9]+)?_2d_[0-9]+(?:[.][0-9]+)?(?:us|ms)",
+            running_order,
+            re.IGNORECASE,
+        )
+        mode = "2D-SIM-3" if supported_order else None
+        specimen_pitch, pitch_confirmed_utc = self._finer_specimen_pitch_preference(objective_id)
+        return {
+            "excitation_nm": excitation,
+            "emission_nm": self._finer_emission_preference(excitation) or None,
+            "finer_export_enabled": self._finer_export_preference(),
+            "objective_id": objective_id,
+            "magnification": objective.magnification,
+            "numerical_aperture": objective.numerical_aperture,
+            "immersion": objective.immersion,
+            "lateral_pixel_size_um": specimen_pitch / 1000.0 if specimen_pitch is not None else None,
+            "lateral_pixel_size_source": "operator_confirmed_specimen_pitch" if specimen_pitch is not None else None,
+            "lateral_pixel_size_confirmed_utc": pitch_confirmed_utc,
+            "mode": mode,
+        }
+
     signal_sendImageProcessingPara = pyqtSignal(dict)  #以字典的形式发送图像处理相关参数
     # 创建发送sCMOS相机参数的信号
     signal_sendImageProcessingPara_sCMOS = pyqtSignal(dict)  #以字典的形式发送sCMOS图像处理相关参数
@@ -980,6 +1200,9 @@ class MainWindow(SimMainWindow):
         # 关窗开始后不再启动连续筛选；已开着的照常关（-1 是停止类）。
         if _window_closing(self) and not self.btn_runScreenCell_continue_state:
             return
+        if getattr(self, "_offline_wiener_thread", None) is not None and not self.btn_runScreenCell_continue_state:
+            print("自动筛选启动已阻止：正在离线 Wiener 重建。")
+            return
         # single和continue筛选只能存在一个
         if self.btn_runScreenCell_single_state:
             self.slot_btn_runScreenCell_single_function()
@@ -1000,6 +1223,9 @@ class MainWindow(SimMainWindow):
         """目标细胞则往后执行到collectedROI分析,然后结束"""
         # 关窗开始后不再启动单次筛选；已开着的照常关。
         if _window_closing(self) and not self.btn_runScreenCell_single_state:
+            return
+        if getattr(self, "_offline_wiener_thread", None) is not None and not self.btn_runScreenCell_single_state:
+            print("自动筛选启动已阻止：正在离线 Wiener 重建。")
             return
         # single和continue筛选只能存在一个
         if self.btn_runScreenCell_continue_state:

@@ -10,6 +10,7 @@ from pathlib import Path
 from sim_control.config_store import DEFAULT_RECONSTRUCTION_OUTPUT_DIR
 from sim_control.illumination_na import effective_reconstruction_config
 from sim_control.models import SIM_OBJECTIVES, supported_lasers_for
+from sim_control.main_window.offline_recon import OfflineReconMixin
 
 
 # 方法体里用 ``SimMainWindow.xxx(self, ...)`` 显式调用同一窗口的方法（搬家前写作
@@ -17,7 +18,7 @@ from sim_control.models import SIM_OBJECTIVES, supported_lasers_for
 SimMainWindow = None
 
 
-class ReconMixin:
+class ReconMixin(OfflineReconMixin):
     """Recon 页：重建参数、OTF / 背景 / 输出路径和照明 NA 显示。
 
     方法体从微流控主窗口原样搬来；``SimMainWindow`` 把各个混入类组合成完整的主界面。
@@ -64,6 +65,7 @@ class ReconMixin:
         self.ui.btn_main_recon_browse_background.clicked.connect(lambda _c=False: self._browse_main_recon_background())
         self.ui.btn_main_recon_browse_output.clicked.connect(lambda _c=False: self._browse_main_recon_output())
         self._recon_module_wired = True
+        OfflineReconMixin._setup_offline_recon(self)
 
     def _init_recon_module_from_config(self):
         """从 ``self.sim_app_config.reconstruction`` 填充 Recon 控件（blockSignals 防回环）。"""
