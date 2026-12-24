@@ -258,7 +258,7 @@ def test_key_partition_matches_collect_system_settings():
     micro = [spec.key for spec in MICROFLUIDICS_SETTINGS]
     save_written = set(SAVE_PATH_LEGACY_KEYS) - SAVE_PATH_READ_ONLY_KEYS
 
-    assert len(micro) == len(set(micro)) == 51
+    assert len(micro) == len(set(micro)) == 57
     assert len(SIM_CAMERA_LEGACY_KEYS) == len(set(SIM_CAMERA_LEGACY_KEYS)) == 5
     assert len(SAVE_PATH_LEGACY_KEYS) == len(set(SAVE_PATH_LEGACY_KEYS)) == 5
     assert SAVE_PATH_READ_ONLY_KEYS <= set(SAVE_PATH_LEGACY_KEYS)
@@ -279,7 +279,9 @@ def test_widget_names_match_collect_system_settings():
 def test_apply_system_settings_reads_each_key_once():
     applied = _applied_keys()
     assert len(applied) == len(set(applied)), "有的键读了不止一次"
-    assert set(applied) == {spec.key for spec in MICROFLUIDICS_SETTINGS}
+    # Serial row indices are unstable across discovery; restore the port by name instead.
+    assert set(applied) == {spec.key for spec in MICROFLUIDICS_SETTINGS} - {"cmb_singleChip"}
+    assert "cmb_singleChip" not in applied
 
 
 def test_attribute_defaults_match_startup_values():
@@ -340,8 +342,9 @@ def test_272017c_last_configuration_parses_to_the_same_values():
     assert errors == []
     assert list(values) == [spec.key for spec in MICROFLUIDICS_SETTINGS]
     for key, value in values.items():
-        assert value == LAST_CONFIGURATION_272017C[key], key
-        assert type(value) is type(LAST_CONFIGURATION_272017C[key]), key
+        expected = LAST_CONFIGURATION_272017C.get(key, _effective_default(SPECS_BY_KEY[key]))
+        assert value == expected, key
+        assert type(value) is type(expected), key
 
 
 def test_unknown_keys_are_ignored():
@@ -391,12 +394,40 @@ def test_each_fallback_key_is_used_when_the_new_key_is_missing():
         assert values[spec.key] == expected, spec.key
 
 
-def test_new_key_wins_over_fallback_key():
-    raw = dict(LAST_CONFIGURATION_272017C, spb_triggerSort_time="not used", spb_sortFrames=None)
+def test_reintroduced_sort_keys_are_independent_of_canonical_release_and_collect():
+    raw = dict(LAST_CONFIGURATION_272017C, spb_triggerSort_time=11, spb_sortFrames=67)
     values, errors = parse_microfluidics_settings(raw)
     assert errors == []
     assert values["spb_triggerReleaseSort_time"] == 9.0
     assert values["spb_collectFrames"] == 50
+    assert values["spb_triggerSort_time"] == 11
+    assert values["spb_sortFrames"] == 67
+
+
+def test_legacy_sort_aliases_preserve_retired_value_and_canonical_pulse():
+    values, errors = parse_microfluidics_settings({"spb_triggerSort_time": 17, "spb_sortFrames": 60})
+    assert errors == []
+    assert values["spb_triggerReleaseSort_time"] == 17
+    assert values["spb_collectFrames"] == 60
+    assert values["spb_triggerSort_time"] == 17
+    assert values["spb_sortFrames"] == 60
+
+
+def test_retired_release_sort_never_supplies_canonical_sort_pulse():
+    assert SPECS_BY_KEY["spb_triggerReleaseSort_time"].widget is None
+    values, errors = parse_microfluidics_settings({"spb_triggerReleaseSort_time": 9})
+    assert errors == []
+    assert values["spb_triggerReleaseSort_time"] == 9
+    assert values["spb_triggerSort_time"] == 1
+
+
+def test_explicit_new_sort_values_are_validated():
+    raw = dict(LAST_CONFIGURATION_272017C, spb_triggerSort_time="not valid", spb_sortFrames=None)
+    values, errors = parse_microfluidics_settings(raw)
+    assert values == {}
+    assert len(errors) == 2
+    assert "spb_triggerSort_time" in errors[0]
+    assert "spb_sortFrames" in errors[1]
 
 
 def test_bad_fallback_value_is_reported_with_both_key_names():

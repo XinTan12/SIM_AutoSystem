@@ -9,7 +9,7 @@ from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QMessageBox
 
 from sim_control.controller import WHITE_TEST_PATTERN
-from tests.test_aotf_sim9_pattern_handoff import mf_live  # noqa: F401
+from tests.microfluidics.test_aotf_sim9_pattern_handoff import mf_live  # noqa: F401
 from tests.test_aotf_standalone_async import delayed_command  # noqa: F401
 from tests.test_aotf_standalone_gui import _arm, _lit, _observe
 

@@ -67,9 +67,9 @@ def test_system_param_keys_are_current_names_then_legacy_names_in_table_order(le
     expected = []
     for spec in MICROFLUIDICS_SETTINGS:
         expected.extend([spec.key, *spec.fallback_keys])
-    assert list(keys) == expected
+    assert list(keys) == list(dict.fromkeys(expected))
     assert isinstance(keys, tuple)
-    assert len(keys) == len(set(keys)) == 51 + sum(len(spec.fallback_keys) for spec in MICROFLUIDICS_SETTINGS)
+    assert len(keys) == len(set(keys)) == len(set(expected))
     # 旧键名都在（旧参数文件可能只有旧键名）：
     for legacy in (
         "spb_triggerSort_time", "spb_triggerElasticityMeasurement_time", "spb_trappedIntervalTime",
@@ -96,7 +96,7 @@ def test_system_settings_checker_needs_no_window_and_reports_parse_errors(legacy
 
 # ---- 采集、往返 ----
 
-def test_collect_writes_the_51_current_names_in_table_order_and_parses_back(harness):
+def test_collect_writes_the_57_current_names_in_table_order_and_parses_back(harness):
     window = harness.build_window()
 
     collected = window._collect_system_settings()
@@ -105,7 +105,7 @@ def test_collect_writes_the_51_current_names_in_table_order_and_parses_back(harn
     parsed, errors = parse_microfluidics_settings(collected)
     assert errors == []
     assert parsed == collected
-    for legacy in ("spb_triggerSort_time", "spb_sortFrames", "sim_control", "sim_save_folder"):
+    for legacy in ("sim_control", "sim_save_folder"):
         assert legacy not in collected
     # 核尺寸写的是核的边长；下拉框序号来自当前枚举结果。
     assert collected["spb_sCMOS_morphologyKernel_size"] == window.sCMOS_morphologyKernel.shape[0]
@@ -186,14 +186,29 @@ def test_legacy_key_names_fall_back_to_the_current_names(harness):
     window._apply_system_settings(parsed)
 
     ui = window.ui
-    assert ui.spb_triggerReleaseSort_time.value() == 17
+    assert not hasattr(ui, "spb_triggerReleaseSort_time")
+    assert ui.spb_triggerSort_time.value() == 17
     assert ui.spb_triggerFunction_time.value() == 4000
     assert ui.spb_trapFrames.value() == 45
     assert ui.spb_collectFrames.value() == 60
     assert window.functionROI_X == 9 and window.functionROI_width == 33
     collected = window._collect_system_settings()
     assert collected["spb_triggerReleaseSort_time"] == 17
-    assert "spb_triggerSort_time" not in collected
+    assert collected["spb_triggerSort_time"] == 17
+    assert collected["spb_sortFrames"] == 60
+
+
+def test_retired_release_sort_round_trips_without_changing_sort_pulse(harness):
+    window = harness.build_window()
+    parsed, errors = window._validate_system_settings({"spb_triggerReleaseSort_time": 9})
+    assert errors == []
+    window._apply_system_settings(parsed)
+    assert not hasattr(window.ui, "spb_triggerReleaseSort_time")
+    assert window.ui.spb_triggerSort_time.value() == 1
+    window.ui.spb_triggerSort_time.setValue(17)
+    saved = window._collect_system_settings()
+    assert saved["spb_triggerReleaseSort_time"] == 9
+    assert saved["spb_triggerSort_time"] == 17
 
 
 # ---- 拒绝 ----

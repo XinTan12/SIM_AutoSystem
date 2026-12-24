@@ -22,7 +22,7 @@ cuFFT plan 构建（按 shape+dtype 缓存）、cuSOLVER 初始化、PyTorch cac
 
 | 模式 | 配置 | 热速度（参考，依 GPU 而定） | 适用 |
 |---|---|---|---|
-| 每帧估计 estimate | `use_saved_params=false` | ~287ms | 仿真/开发/标定/质量复核；无需 `.mat`，开箱即用 |
+| 每帧估计 estimate | `use_saved_params=false` | ~287ms（2026-12-24 修正频率搜索之前测得，修正后会变慢，待重测） | 仿真/开发/标定/质量复核；无需 `.mat`，开箱即用 |
 | 标定复用 saved-params | `use_saved_params=true` | ~45ms | 真实实时分选；需固定 SLM RO + 光路 + 每波长 `.mat` |
 
 saved-params 之所以成立：pattern 参数（条纹角度/相位/调制度）依赖照明（SLM Running Order）与
@@ -33,6 +33,8 @@ saved-params 之所以成立：pattern 参数（条纹角度/相位/调制度）
 
 1. **标定生成 `.mat`**：当前阶段用引擎 estimate 模式离线产出每波长 `_estimated_params.mat`
    （例如运行引擎脚本对一组结构清晰的标定图重建；`reconstruction/image/` 下已有示例 `.mat`）。
+   **2026-12-24 之前生成的 `.mat`（包括这些示例）频率不准，偏差多在 0.1–0.5 个频谱格，不要再用**，
+   须用修正后的引擎重新生成。
    GUI 内置标定入口为后续阶段任务。
 2. **填配置**：在本机配置里改这几项（微流控 `systems/microfluidics/config/sim_control_config.json`，FLM
    `systems/flm/config/sim_control_config.json`；两份都不入库，首次启动确认后生成）：按真机填好每波长

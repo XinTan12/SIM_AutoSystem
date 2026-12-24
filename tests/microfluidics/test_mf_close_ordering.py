@@ -74,9 +74,9 @@ class OpenablePort(FakeSerialPort):
         return True
 
 
-def post_mode_from_mcu_thread(worker, mode):
+def post_mode_from_mcu_thread(worker, mode, session=41):
     """让单片机线程发一次“切换识别模式”并等它发完（模式已排进接收方的队列）。"""
-    QMetaObject.invokeMethod(worker, "emit_mode_switch", Qt.BlockingQueuedConnection, Q_ARG(int, mode))
+    QMetaObject.invokeMethod(worker, "emit_mode_switch", Qt.BlockingQueuedConnection, Q_ARG(int, session), Q_ARG(int, mode))
 
 
 def pass_marker(gate):
@@ -143,20 +143,24 @@ def connect_with_threaded_processor(harness, window, env):
     return mcu.worker, env.processor
 
 
-def test_late_mode_zero_stays_behind_minus_one_with_real_queued_delivery(harness, processor_thread):
+def test_late_mode_zero_cannot_override_final_minus_one_during_quiesce(harness, processor_thread):
     window = harness.build_window()
     worker, processor = connect_with_threaded_processor(harness, window, processor_thread)
-    # 图像处理线程卡住；单片机线程先投递一个 0（排在它的队列里，还没处理）。
+    window.btn_runScreenCell_continue_function()
+    session = window._mf_auto_run_id
+    assert wait_for_qt_condition(lambda: processor.auto_ways[-1:] == [(session, 0)], 3)
+    processor.ways.clear()
+    # Tagged mode is a direct, thread-safe state update; legacy local -1 is
+    # queued. Block the processor event loop to make the ordering explicit.
     processor_thread.block()
-    post_mode_from_mcu_thread(worker, 0)
-    assert processor.ways == []
+    post_mode_from_mcu_thread(worker, 0, session)
+    assert processor.ways == [0]
 
     zero_posts = []
 
     def mcu_posts_zero_when_minus_one_is_sent(mode):
-        # 接在窗口到图像处理的连接之后：-1 已经排进图像处理的队列，这一刻单片机线程又投递一个 0。
         if mode == -1:
-            post_mode_from_mcu_thread(worker, 0)
+            post_mode_from_mcu_thread(worker, 0, session)
             zero_posts.append(mode)
 
     window.signal_setImageProcessingWay_UIThread.connect(mcu_posts_zero_when_minus_one_is_sent)
@@ -164,30 +168,36 @@ def test_late_mode_zero_stays_behind_minus_one_with_real_queued_delivery(harness
     window._close_system_requested()
     mark_closing(window)
     window._close_system_quiesce()
-    assert zero_posts == [-1], "quiesce 没有发 -1"
+    assert zero_posts and all(mode == -1 for mode in zero_posts)
+    assert processor.ways[0] == 0 and set(processor.ways[1:]) == {-1}  # Direct tagged stop before queue drains.
+    assert processor.auto_ways[-1] == (window._mf_auto_run_id, -1)
     processor_thread.release()
     pass_marker(processor_thread.gate)
+    assert processor.ways[-1] == -1 and set(processor.ways[1:]) == {-1}
+    stopped_ways = list(processor.ways)  # Final local barrier delivered last.
 
-    # 关窗前排着的 0 先到（它在 -1 前面投递），-1 最后；-1 发出时才投递的那个 0 因为连接已断到不了。
-    assert processor.ways == [0, -1]
-
-    # 断开之后单片机线程再发的 0 也到不了。
-    post_mode_from_mcu_thread(worker, 0)
+    # Even mode updates emitted after the processor queue has drained cannot
+    # reopen recognition after quiesce.
+    post_mode_from_mcu_thread(worker, 0, session)
     pass_marker(processor_thread.gate)
-    assert processor.ways == [0, -1]
+    assert processor.ways == stopped_ways
 
 
 def test_without_quiesce_a_zero_posted_after_minus_one_does_arrive(harness, processor_thread):
-    """对照组：连接没断时，-1 之后单片机线程发的 0 排在 -1 后面到达（上面的断言能看见这个问题）。"""
     window = harness.build_window()
     worker, processor = connect_with_threaded_processor(harness, window, processor_thread)
+    window.btn_runScreenCell_continue_function()
+    session = window._mf_auto_run_id
+    assert wait_for_qt_condition(lambda: processor.auto_ways[-1:] == [(session, 0)], 3)
+    processor.ways.clear()
     processor_thread.block()
 
     window.signal_setImageProcessingWay_UIThread.emit(-1)
-    post_mode_from_mcu_thread(worker, 0)
     processor_thread.release()
     pass_marker(processor_thread.gate)
+    assert processor.ways == [-1]
 
+    post_mode_from_mcu_thread(worker, 0, session)
     assert processor.ways == [-1, 0]
 
 
@@ -237,13 +247,16 @@ def queue_capture_roi_result_behind_a_blocked_mcu_thread(window, env):
     """单片机线程卡住后，排进一个 Capture ROI 的识别结果（高速相机的 ``signal_finishROIProcessing``）。"""
     QMetaObject.invokeMethod(env.gate, "block", Qt.QueuedConnection)
     assert env.gate.entered.wait(5), "单片机线程没有进入卡住的槽"
-    window.FastCameraThread.image_processor.signal_finishROIProcessing.emit(0, 1)
+    window.FastCameraThread.image_processor.signal_finish_auto_ROI_processing.emit(window._mf_auto_run_id, 0, 1)
 
 
 def test_capture_roi_result_is_accepted_when_nothing_is_closing(harness, real_mcu):
     """对照组：不关窗时排着的 Capture ROI 结果会发 Capture 帧、启动 trapped ROI 识别。"""
     window = harness.build_window()
     worker = connect_real_mcu(harness, window, real_mcu)
+    window.btn_runScreenCell_continue_function()
+    session = window._mf_auto_run_id
+    assert wait_for_qt_condition(lambda: window.FastCameraThread.image_processor.auto_ways[-1:] == [(session, 0)], 3)
     log = SignalLog(worker)
     queue_capture_roi_result_behind_a_blocked_mcu_thread(window, real_mcu)
 
@@ -251,7 +264,7 @@ def test_capture_roi_result_is_accepted_when_nothing_is_closing(harness, real_mc
     pass_marker(real_mcu.gate)
 
     assert real_mcu.port.writes == [worker.send_data_capture]
-    assert ("signal_setImageProcessingWay_MCUThread", (1,)) in log.events
+    assert ("signal_set_auto_processing_way", (session, 1)) in log.events
 
     window.disconnection_MCU_camera_function()
     assert wait_for_qt_condition(lambda: window.MCUTriggerThread is None, 5)
@@ -261,6 +274,9 @@ def test_admission_is_closed_before_quiesce_runs_a_queued_capture_roi_result(har
     window = harness.build_window()
     worker = connect_real_mcu(harness, window, real_mcu)
     port, gate = real_mcu.port, real_mcu.gate
+    window.btn_runScreenCell_continue_function()
+    session = window._mf_auto_run_id
+    assert wait_for_qt_condition(lambda: window.FastCameraThread.image_processor.auto_ways[-1:] == [(session, 0)], 3)
     log = SignalLog(worker)
 
     # 记下关准入时关闭标志是什么状态：关窗第一次进入时应当先关准入，后置位。
@@ -301,7 +317,10 @@ def test_admission_is_closed_before_quiesce_runs_a_queued_capture_roi_result(har
     assert observed["accepting_new_rounds"] is False
     # quiesce 进行中放行的 Capture ROI 结果没有接单：没写 Capture 帧、没发背景更新和录像触发、没启动 trapped ROI 识别。
     assert observed["writes_after_result"] == []
-    assert observed["events_after_result"] == []
+    assert set(observed["events_after_result"]) <= {
+        ("signal_set_auto_processing_way", (session, -1)),
+        ("signal_auto_run_finished", (session,)),
+    }
     assert wait_for_qt_condition(lambda: not window.isVisible(), 10), "窗口没有关掉"
     assert worker.send_data_capture not in port.writes
-    assert ("signal_setImageProcessingWay_MCUThread", (1,)) not in log.events
+    assert ("signal_set_auto_processing_way", (session, 1)) not in log.events

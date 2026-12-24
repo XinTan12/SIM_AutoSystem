@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import QMessageBox
 import tifffile
 
 from sim_control.main_window import SimMainWindow
-from tests.test_aotf_sim9_pattern_handoff import mf_live
+from tests.microfluidics.test_aotf_sim9_pattern_handoff import mf_live
 from tests.test_aotf_standalone_gui import _observe
 
 

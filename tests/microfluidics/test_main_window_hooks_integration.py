@@ -189,14 +189,19 @@ class FakeMcuWorker(QObject):
     signal_close_btn_runScreenCell_single_function = pyqtSignal()
     signal_forDelaySort = pyqtSignal()
     signal_btn_triggerCapture_finish = pyqtSignal()
+    signal_capture_pulse_started = pyqtSignal()
     signal_btn_triggerRelease_finish = pyqtSignal()
     signal_btn_triggerFunction_finish = pyqtSignal()
-    signal_btn_triggerReleaseSort_finish = pyqtSignal()
     signal_closeVideoSavingModel = pyqtSignal()
     signal_sCMOS_enterImageProcessor = pyqtSignal()
     signal_sCMOS_BgUpdata_captureTrigger = pyqtSignal()
     signal_shutdown_finished = pyqtSignal()
     signal_setImageProcessingWay_MCUThread = pyqtSignal(int)
+    signal_set_auto_processing_way = pyqtSignal(int, int)
+    signal_auto_capture_held = pyqtSignal(int, bool, bool)
+    signal_auto_run_finished = pyqtSignal(int)
+    signal_auto_sort_finished = pyqtSignal(int, bool, bool, str)
+    signal_manual_pressure_failed = pyqtSignal(str)
 
     def __init__(self, harness):
         super().__init__()
@@ -209,6 +214,11 @@ class FakeMcuWorker(QObject):
         self.close_admission_calls = 0
         self.commands = []
         self.finish_calls = []
+        self.auto_sessions = []
+        self.auto_admission_advances = []
+
+    def advance_auto_admission(self, session_id):
+        self.auto_admission_advances.append(session_id)
 
     def close_admission(self):
         self.close_admission_calls += 1
@@ -222,14 +232,12 @@ class FakeMcuWorker(QObject):
     @pyqtSlot()
     def slot_btn_triggerCapture(self):
         self.commands.append("capture")
+        self.signal_btn_triggerCapture_finish.emit()
 
     @pyqtSlot()
     def slot_btn_triggerRelease(self):
         self.commands.append("release")
-
-    @pyqtSlot()
-    def slot_btn_triggerReleaseSort(self):
-        self.commands.append("release_sort")
+        self.signal_btn_triggerRelease_finish.emit()
 
     @pyqtSlot(dict)
     def slot_MCU_updata_receive_parameter(self, parameter):
@@ -253,12 +261,22 @@ class FakeMcuWorker(QObject):
 
     @pyqtSlot(int, int)
     def slot_finish_ROI_processing(self, processing_way, state):
+        # Detect accidental restoration of legacy untagged signal wiring.
         self.finish_calls.append((processing_way, state))
 
-    @pyqtSlot(int)
-    def emit_mode_switch(self, mode):
-        """在 worker 线程里发“切换 ROI 识别模式”，和真实单片机线程定时回调发 0 一样。"""
-        self.signal_setImageProcessingWay_MCUThread.emit(mode)
+    @pyqtSlot(int, int, int)
+    def slot_finish_auto_ROI_processing(self, session, processing_way, state):
+        self.finish_calls.append((session, processing_way, state))
+
+    @pyqtSlot(int, int)
+    def slot_set_auto_session(self, session, mode):
+        self.auto_sessions.append((session, mode))
+        if mode > 0 and not self.admission_closed:
+            self.signal_set_auto_processing_way.emit(session, 0)
+
+    @pyqtSlot(int, int)
+    def emit_mode_switch(self, session, mode):
+        self.signal_set_auto_processing_way.emit(session, mode)
 
     @pyqtSlot()
     def slot_shutdown(self):
@@ -330,6 +348,7 @@ class FakeVideoSaver(QObject):
 class FakeImageProcessor(QObject):
     signal_processedROIImage_for_view = pyqtSignal(object)
     signal_finishROIProcessing = pyqtSignal(int, int)
+    signal_finish_auto_ROI_processing = pyqtSignal(int, int, int)
     signal_closeMissEventVideoSave = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -337,6 +356,9 @@ class FakeImageProcessor(QObject):
         self.dropped_frame_count = 3
         self.parameters = []
         self.ways = []
+        self.auto_ways = []
+        self._latest_auto_session = -1
+        self._mode_lock = threading.Lock()
         self.singleRun = False
 
     @pyqtSlot(dict)
@@ -346,6 +368,17 @@ class FakeImageProcessor(QObject):
     @pyqtSlot(int)
     def slot_set_image_processing_way(self, processing_way):
         self.ways.append(processing_way)
+
+    @pyqtSlot(int, int)
+    def slot_set_auto_processing_way(self, session, processing_way):
+        # Direct calls may race with MCU updates. Like the real processor,
+        # reject older sessions even if the test clears its signal history.
+        with self._mode_lock:
+            if session < self._latest_auto_session:
+                return
+            self._latest_auto_session = session
+            self.auto_ways.append((session, processing_way))
+            self.ways.append(processing_way)
 
     @pyqtSlot()
     def slot_forDelaySort(self):
@@ -1240,3 +1273,52 @@ def test_late_laser_off_after_close_timeout_still_closes_window(harness, phase):
     assert not window._sim_alignment_engaged()
     assert not window._close_retry_timeout_reported
     assert probe.hide_snapshots == [(False, False)]
+
+
+def test_sort_roi_controls_preview_and_result_record(harness):
+    import numpy as np
+
+    window = harness.build_window()
+    ui = window.ui
+    image_parameters = QtTest.QSignalSpy(window.signal_sendImageProcessingPara)
+    mcu_parameters = QtTest.QSignalSpy(window.signal_updataMCURecevieParameter)
+    ui.spb_sortROI_X.setValue(4)
+    ui.spb_sortROI_Y.setValue(5)
+    ui.spb_sortROI_width.setValue(18)
+    ui.spb_sortROI_height.setValue(19)
+    ui.spb_sortFrames.setValue(37)
+    ui.spb_triggerSort_time.setValue(17)
+    assert window.roi_way[3] == (4, 5, 18, 19)
+    assert image_parameters[-1][0]["sortFrames"] == 37
+    assert image_parameters[-1][0]["sortROI_width"] == 18
+    assert mcu_parameters[-1][0]["spb_triggerSort_time"] == 17
+    assert window.roi_diff_disply_lb[3] is ui.lb_sortROIView_BgDiff_Bi
+    ui.btn_sortROI_view.click()
+    assert window.btn_sortROI_view_state and "#87CEEB" in ui.btn_sortROI_view.styleSheet()
+
+    image = np.zeros((24, 24), dtype=np.uint16)
+    window.background_frame = np.zeros_like(image)
+    ui.spb_threshold_Bi.setValue(100)
+    image[8:16, 5:10] = 4000
+    mask = window._roi_background_diff(image, 0, 0, 16, 16)
+    assert mask.shape == (16, 16) and mask[-1].any()
+    assert not window._roi_background_diff(image, 0, 20, 16, 16).any()
+
+    frame = np.zeros((19, 18), dtype=np.uint8)
+    window.cell_ID = 7
+    result = {
+        "imageProcessing_way": 3, "algorithm_time": 12.5, "interval_time": 2,
+        "total_add": 1, "miss_add": 0, "cell_area": 90,
+        "cell_cX": 9, "cell_cY": 10, "roi_frame": frame,
+        "processed_frame": frame, "target_frame": frame, "processing_state": 1,
+    }
+    window.slot_display_processed_ROI_image(result)
+    window.slot_display_processed_ROI_image(dict(result, miss_add=1, processing_state=0, cell_area=0))
+    assert ui.lb_sortCell_id.text() == "7"
+    assert ui.lb_sortCell_total.text() == "2" and ui.lb_sortCell_miss.text() == "1"
+    assert window.roi_data_queue[-1]["processing_way"] == 3
+    assert window.roi_data_queue[-1]["total_number"] == 2
+    assert window.roi_data_queue[-1]["miss_number"] == 1
+    window.btn_recountCell_number_function()
+    assert window.totalNumb_sort == window.sortCell_miss == 0
+    assert not window.roi_data_queue

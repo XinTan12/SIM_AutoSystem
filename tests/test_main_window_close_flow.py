@@ -18,10 +18,12 @@
 from __future__ import annotations
 
 import logging
+import threading
 import types
 from unittest import mock
 
 import pytest
+from PyQt5.QtCore import QMetaObject, QObject, Qt, pyqtSlot
 
 from sim_control.main_window import SimMainWindow
 from tests.main_window_close_support import (
@@ -226,6 +228,39 @@ def test_slow_disk_keeps_window_writer_and_lock_until_the_late_written_signal_cl
         assert window._config_lock.releases == 1
         assert window._config_lock.writer_stopped_at_release == [True]
         assert [marker[0] for marker in save.done] == [FINAL_MARKER]
+
+
+class SlowLoad(QObject):
+    """占住重建线程，模拟首次在线重建正在加载 PyTorch。"""
+
+    def __init__(self):
+        super().__init__()
+        self.started, self.gate = threading.Event(), threading.Event()
+
+    @pyqtSlot()
+    def run(self):
+        self.started.set()
+        self.gate.wait(30)
+
+
+def test_reconstruction_still_loading_past_the_retry_limit_closes_the_window_when_it_finishes():
+    with built_window() as (window, save, _dialogs):
+        skip_led(window)
+        mark_final(window)
+        window._close_retry_timeout_s = 0.3
+        window.ensure_sim_reconstruction_worker()
+        load = SlowLoad()
+        load.moveToThread(window.sim_recon_thread)
+        try:
+            QMetaObject.invokeMethod(load, "run", Qt.QueuedConnection)
+            assert wait_for_qt_condition(load.started.is_set, 5)
+            window.close()
+            assert wait_for_qt_condition(lambda: window._close_retry_timeout_reported, 5)
+            assert not close_accepted(window)
+        finally:
+            load.gate.set()
+        # 加载完成、重建线程退出后自动接着关，不用再点一次关闭。
+        assert wait_for_qt_condition(lambda: close_accepted(window), 5)
 
 
 def test_content_is_enabled_while_waiting_for_hardware_and_disabled_in_the_final_save_stage():

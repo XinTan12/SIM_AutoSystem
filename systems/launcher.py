@@ -34,6 +34,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from sim_control.cpp_runtime import preload_system_msvcp140
+
+preload_system_msvcp140()  # 必须排在第一次导入 PyQt5 之前，原因见 sim_control/cpp_runtime.py
+
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QMessageBox
 

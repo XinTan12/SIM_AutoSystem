@@ -283,7 +283,8 @@ class AcquisitionMixin:
         self.sim_recon_worker = None
         self.sim_recon_thread = None
         if getattr(self, "_sim_stage_position_closing", False):
-            self._schedule_legacy_close_retry()
+            # 首次在线重建要先加载 PyTorch，可能比关窗重试的时限长；这里重新计时，加载完自动接着关窗。
+            SimMainWindow._resume_close_after_hardware(self)
 
     def _single_capture_camera_busy(self):
         job = getattr(self, "_single_capture_job", None)

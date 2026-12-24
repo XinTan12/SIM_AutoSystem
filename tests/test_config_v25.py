@@ -875,7 +875,7 @@ def test_tracked_template_passes_strict_read():
     assert config.system == "microfluidics"
     assert config.config_version == 25
     assert config.save == SaveSettings()
-    assert len(config.system_settings) == 51
+    assert len(config.system_settings) == 57
     assert _config_dir_snapshot() == before
 
 

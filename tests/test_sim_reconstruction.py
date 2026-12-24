@@ -169,6 +169,15 @@ class SimReconstructionWrapperTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "torch"):
                     sr.reconstruct_sim9_stack(stack, wavelength_nm=488, otf_path=otf_file.name)
 
+    def test_reports_outdated_cpp_runtime(self):
+        import sim_control.sim_reconstruction as sr
+
+        error = OSError(None, "DLL initialization routine failed: c10.dll", None, 1114)
+        with mock.patch.object(sr.importlib, "import_module", side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, r"Visual C\+\+ v14 Redistributable .*c10\.dll") as caught:
+                sr._load_backend()
+        self.assertIs(caught.exception.__cause__, error)
+
     def test_success_path_uses_in_memory_backend_estimate(self):
         import sim_control.sim_reconstruction as sr
 

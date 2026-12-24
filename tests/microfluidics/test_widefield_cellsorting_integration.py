@@ -44,6 +44,9 @@ def test_widefield_button_is_reachable_in_cellsorting_scroll_area(app, main):
     load_windows_gui_fonts()
     host = QtWidgets.QWidget()
     host._setup_sim_panel = types.MethodType(SimMainWindow._setup_sim_panel, host)
+    # Keep the lightweight host's real microfluidics panel, including burst controls.
+    host._install_sim9_group_count = types.MethodType(main.MainWindow._install_sim9_group_count, host)
+    host._sync_sim9_group_count_enabled = types.MethodType(main.MainWindow._sync_sim9_group_count_enabled, host)
     main.MainWindow._build_content(host)
     host.sim_app_config = AppConfig()
     host.sim_acquisition_controller = types.SimpleNamespace(is_busy=False, widefield_cleanup_pending=False)

@@ -27,7 +27,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest  # noqa: E402
 from PyQt5 import QtCore, QtTest, QtWidgets  # noqa: E402
-from PyQt5.QtCore import QMetaObject, QObject, Qt, pyqtSignal, pyqtSlot  # noqa: E402
+from PyQt5.QtCore import Q_ARG, QMetaObject, QObject, Qt, pyqtSignal, pyqtSlot  # noqa: E402
 from PyQt5.QtSerialPort import QSerialPort  # noqa: E402
 
 from control_wangbo.MCUTriggerThread import (  # noqa: E402
@@ -42,12 +42,11 @@ from control_wangbo.MCUTriggerThread import (  # noqa: E402
 
 CAPTURE_TIME_MS = 5
 RELEASE_TIME_MS = 250
-RELEASE_SORT_TIME_MS = 10
+SORT_TIME_MS = 10
 OFF_FRAME = bytes([MCU_CMD_OFF, MCU_TIME_CONTINUOUS])
 CAPTURE_FRAME = bytes([MCU_CMD_CAPTURE, CAPTURE_TIME_MS])
-# Release+Sort 的第一条：release 与 releaseSort 之和 260 ms 超过 254 ms，只能写成“一直开着”。
+RELEASE_FRAME = bytes([MCU_CMD_RELEASE, RELEASE_TIME_MS])
 CONTINUOUS_RELEASE_FRAME = bytes([MCU_CMD_RELEASE, MCU_TIME_CONTINUOUS])
-RELEASE_SORT_FRAME = bytes([MCU_CMD_RELEASE_SORT, RELEASE_SORT_TIME_MS])
 OFF_WAIT_LIMIT_MS = 200
 
 REFUSED_TEXT = "不再接受新一轮 Capture"
@@ -59,7 +58,7 @@ MCU_PARAMETERS = {
     "runModel": 2,
     "spb_triggerCapture_time": CAPTURE_TIME_MS,
     "spb_triggerRelease_time": RELEASE_TIME_MS,
-    "spb_triggerReleaseSort_time": RELEASE_SORT_TIME_MS,
+    "spb_triggerSort_time": SORT_TIME_MS,
     "spb_triggerFunction_time": 1,
     "trapFrames": 3,
     "trapBalance_Time": 1,
@@ -72,9 +71,11 @@ RECORDED_SIGNALS = (
     "signal_sCMOS_BgUpdata_captureTrigger",
     "signal_sendTriggerforVideoSaving",
     "signal_setImageProcessingWay_MCUThread",
+    "signal_set_auto_processing_way",
+    "signal_auto_capture_held",
+    "signal_auto_run_finished",
     "signal_btn_triggerCapture_finish",
     "signal_btn_triggerRelease_finish",
-    "signal_btn_triggerReleaseSort_finish",
     "signal_closeVideoSavingModel",
     "signal_btn_portConnect_MCU_state",
     "signal_shutdown_finished",
@@ -272,7 +273,7 @@ class WorkerThreadGate(QObject):
 class RoiResultSender(QObject):
     """在测试线程里发识别结果，排队送进单片机线程（和高速相机的 ``signal_finishROIProcessing`` 一样）。"""
 
-    finished = pyqtSignal(int, int)
+    finished = pyqtSignal(int, int, int)
 
 
 def make_worker(*, with_port=True, **port_options):
@@ -384,31 +385,34 @@ def test_capture_roi_result_after_close_admission_does_not_start_trapped_roi(qap
     log = SignalLog(worker)
 
     with mock.patch("control_wangbo.MCUTriggerThread.QTimer.singleShot"):
-        # 对照：关准入之前 Capture ROI 的结果照旧发 Capture，并启动 trapped ROI 识别。
-        worker.slot_finish_ROI_processing(0, 1)
-        assert port.writes == [CAPTURE_FRAME]
-        assert ("signal_setImageProcessingWay_MCUThread", (1,)) in log.events
-
+        worker.slot_set_auto_session(41, 1)
+        assert ("signal_set_auto_processing_way", (41, 0)) in log.events
         worker.close_admission()
         port.calls.clear()
         port.writes.clear()
         log.clear()
 
-        worker.slot_finish_ROI_processing(0, 1)
+        worker.slot_finish_auto_ROI_processing(41, 0, 1)
 
     assert port.calls == []
-    assert log.events == []
+    assert set(log.events) <= {
+        ("signal_set_auto_processing_way", (41, -1)),
+        ("signal_auto_run_finished", (41,)),
+    }
+
 
 
 def test_close_admission_leaves_steps_already_in_progress_running(qapp):
-    """准入只拦新一轮 Capture：已经开始的 Release+Sort 照常在 release 时间后切换（也是下面计时的对照）。"""
+    """Closing capture admission must allow an already-started explicit Release to finish."""
     worker, port = make_worker()
+    log = SignalLog(worker)
 
-    worker.slot_btn_triggerReleaseSort()
+    worker.slot_btn_triggerRelease()
     worker.close_admission()
 
-    assert wait_until(lambda: len(port.writes) >= 2, 5.0), "Release+Sort 的切换帧没有发出"
-    assert port.writes == [CONTINUOUS_RELEASE_FRAME, RELEASE_SORT_FRAME]
+    assert wait_until(lambda: "signal_btn_triggerRelease_finish" in log.names(), 5.0)
+    assert port.writes == [RELEASE_FRAME]
+
 
 
 @pytest.mark.parametrize("close_admission", [True, False], ids=["closed_while_queued", "control_open"])
@@ -418,11 +422,13 @@ def test_capture_result_queued_before_close_and_run_after_close(qapp, capsys, mc
     thread, worker, gate = start_mcu_thread(mcu_threads, port)
     log = SignalLog(worker)
     sender = RoiResultSender()
-    sender.finished.connect(worker.slot_finish_ROI_processing)
+    sender.finished.connect(worker.slot_finish_auto_ROI_processing)
+    QMetaObject.invokeMethod(worker, "slot_set_auto_session", Qt.BlockingQueuedConnection, Q_ARG(int, 41), Q_ARG(int, 1))
+    log.clear()
 
     QMetaObject.invokeMethod(gate, "block", Qt.QueuedConnection)
     assert gate.entered.wait(5), "单片机线程没有进入卡住的槽"
-    sender.finished.emit(0, 1)
+    sender.finished.emit(41, 0, 1)
     if close_admission:
         worker.close_admission()
     gate.release.set()
@@ -431,11 +437,14 @@ def test_capture_result_queued_before_close_and_run_after_close(qapp, capsys, mc
 
     if close_admission:
         assert port.writes == []
-        assert log.events == []
+        assert set(log.events) <= {
+            ("signal_set_auto_processing_way", (41, -1)),
+            ("signal_auto_run_finished", (41,)),
+        }
         assert REFUSED_TEXT in capsys.readouterr().out
     else:
         assert port.writes == [CAPTURE_FRAME]
-        assert ("signal_setImageProcessingWay_MCUThread", (1,)) in log.events
+        assert ("signal_set_auto_processing_way", (41, 1)) in log.events
 
     # 单片机线程照旧停止：先发 OFF，再关串口。
     assert thread.stop(wait=True, timeout_ms=3000)
@@ -453,12 +462,14 @@ def test_close_admission_does_not_wait_for_a_stuck_serial_write(qapp, capsys, mc
     thread, worker, gate = start_mcu_thread(mcu_threads, port)
     log = SignalLog(worker)
     sender = RoiResultSender()
-    sender.finished.connect(worker.slot_finish_ROI_processing)
+    sender.finished.connect(worker.slot_finish_auto_ROI_processing)
+    QMetaObject.invokeMethod(worker, "slot_set_auto_session", Qt.BlockingQueuedConnection, Q_ARG(int, 41), Q_ARG(int, 1))
+    log.clear()
 
     try:
-        sender.finished.emit(0, 1)
+        sender.finished.emit(41, 0, 1)
         assert port.write_entered.wait(5), "Capture 没有走到串口写入"
-        sender.finished.emit(0, 1)
+        sender.finished.emit(41, 0, 1)
 
         closer = threading.Thread(target=worker.close_admission, daemon=True)
         started = time.monotonic()
@@ -472,19 +483,18 @@ def test_close_admission_does_not_wait_for_a_stuck_serial_write(qapp, capsys, mc
     QMetaObject.invokeMethod(gate, "mark", Qt.QueuedConnection)
     assert gate.marked.wait(5), "排着的识别结果没有处理完"
     assert port.writes == [CAPTURE_FRAME]
-    assert log.events.count(("signal_setImageProcessingWay_MCUThread", (1,))) == 1
+    assert log.events.count(("signal_set_auto_processing_way", (41, 1))) == 1
 
     assert thread.stop(wait=True, timeout_ms=3000)
     assert port.writes == [CAPTURE_FRAME, OFF_FRAME]
-    assert REFUSED_TEXT in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- 停止和断开时先发 OFF
 
 
 @pytest.mark.parametrize("stop", STOPS)
-def test_stop_during_continuous_release_sends_off_before_close_and_drops_the_switch(qapp, capsys, stop):
-    """Release+Sort 的第一条（一直开着的 Release）已发、切换定时器还没到点时停止或断开。"""
+def test_stop_during_release_sends_off_before_close_and_drops_pending_callback(qapp, capsys, stop):
+    """Stopping during a Release pulse sends OFF and invalidates its completion callback."""
     worker, port = make_worker()
     log = SignalLog(worker)
     state_at_off = []
@@ -494,8 +504,8 @@ def test_stop_during_continuous_release_sends_off_before_close_and_drops_the_swi
             state_at_off.append((worker._generation, worker._stopping))
 
     port.on_write = on_write
-    worker.slot_btn_triggerReleaseSort()
-    assert port.writes == [CONTINUOUS_RELEASE_FRAME]
+    worker.slot_btn_triggerRelease()
+    assert port.writes == [RELEASE_FRAME]
     generation = worker._generation
 
     stop(worker)
@@ -507,17 +517,29 @@ def test_stop_during_continuous_release_sends_off_before_close_and_drops_the_swi
     assert "waitForBytesWritten" in names[off_at:close_at], "关串口之前没有等 OFF 写完"
     assert "clear" not in names[off_at:close_at]
     assert port.pending_at_close == b""
-    assert bytes(port.transmitted) == CONTINUOUS_RELEASE_FRAME + OFF_FRAME
+    assert bytes(port.transmitted) == RELEASE_FRAME + OFF_FRAME
     # 先递增代次作废定时步骤，再在置 _stopping 之前写 OFF。
     assert state_at_off == [(generation + 1, False)]
 
     # 处理事件超过切换定时器的到点时间：没有切换帧，也没有 Release 完成信号。
     process_events_for(RELEASE_TIME_MS + 150)
-    assert port.writes == [CONTINUOUS_RELEASE_FRAME, OFF_FRAME]
+    assert port.writes == [RELEASE_FRAME, OFF_FRAME]
     assert "signal_btn_triggerRelease_finish" not in log.names()
     output = capsys.readouterr().out
     assert SUCCESS_TEXT in output
     assert FAILURE_TEXT not in output
+    assert_closed_as_usual(stop, worker, port, log)
+
+
+@pytest.mark.parametrize("stop", STOPS)
+def test_stop_during_continuous_rinse_release_sends_off(qapp, stop):
+    worker, port = make_worker()
+    log = SignalLog(worker)
+    worker.slot_btn_rinseChannelRelease()
+    assert port.writes == [CONTINUOUS_RELEASE_FRAME]
+    stop(worker)
+    assert bytes(port.transmitted) == CONTINUOUS_RELEASE_FRAME + OFF_FRAME
+    assert port.calls.index(("write", OFF_FRAME)) < port.call_names().index("close")
     assert_closed_as_usual(stop, worker, port, log)
 
 

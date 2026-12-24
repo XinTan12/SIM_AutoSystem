@@ -14,6 +14,7 @@ import numpy as np
 from PyQt5.QtCore import QObject, pyqtSignal
 import tifffile
 
+from .finer_tiff import FINER_IMAGING_MODES
 from .sim9_optics import positive_finite
 
 logger = logging.getLogger(__name__)
@@ -139,7 +140,8 @@ def _z_is_regular(pages, depth, step):
 
 
 def _export_parameters(optics):
-    if optics.get("mode") != "2D-SIM-3":
+    mode = optics.get("mode")
+    if mode not in FINER_IMAGING_MODES:
         raise ValueError("该 SLM 模式未验证。")
     if optics.get("lateral_pixel_size_source") != "operator_confirmed_specimen_pitch":
         raise ValueError("请先确认该物镜对应的 FINER 样品平面像素尺寸。")
@@ -158,6 +160,7 @@ def _export_parameters(optics):
         if int(params[key]) != params[key]:
             raise ValueError(f"{key} must be an integer")
         params[key] = int(params[key])
+    params["imaging_mode"] = mode
     return params
 
 

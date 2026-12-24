@@ -235,11 +235,11 @@ def test_save_exports_current_names_and_load_restores_them(harness, dialogs, tmp
     assert dialogs.levels() == ["information"], dialogs.messages
     exported = json.loads(export.read_text(encoding="utf-8"))
     current_names = [spec.key for spec in MICROFLUIDICS_SETTINGS]
-    assert len(current_names) == 51
+    assert len(current_names) == 57
     assert list(exported["system_settings"]) == current_names
     assert exported["system_settings"]["spb_triggerCapture_time"] == 11
     legacy_names = {key for spec in MICROFLUIDICS_SETTINGS for key in spec.fallback_keys}
-    assert legacy_names.isdisjoint(exported["system_settings"])
+    assert (legacy_names - set(current_names)).isdisjoint(exported["system_settings"])
     # 运行中配置的路径不变。
     assert window.sim_app_config.config_path == harness.base_config.config_path
     harness.save_app_config.reset_mock()

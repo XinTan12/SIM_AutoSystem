@@ -58,11 +58,37 @@ def test_primary_failure_preserves_legacy_and_group_not_z(tmp_path, validated, m
 
 def test_optical_ineligible_and_optout_stay_legacy(tmp_path, validated):
     pixels = np.zeros((9,3,4), dtype=np.uint16)
-    for i, settings in enumerate((optics(finer_export_enabled=False), optics(emission_nm=None))):
+    for i, settings in enumerate((optics(finer_export_enabled=False), optics(emission_nm=None),
+                                  optics(mode="TIRF-SIM-3"))):
         path = _publish_raw_stack_exclusively(pixels,tmp_path/f"r{i}.tif",optics=settings)
         with tifffile.TiffFile(path) as saved:
             assert saved.pages[0].description.startswith("{")
             np.testing.assert_array_equal(saved.asarray(),pixels)
+
+
+@pytest.mark.parametrize("mode", ("2D-SIM-1", "2D-SIM-3", "TIRF-SIM-2"))
+def test_every_save_route_writes_the_recorded_imaging_mode(tmp_path, validated, mode):
+    pixels = np.arange(2*9*3*4, dtype=np.uint16).reshape(2, 9, 3, 4)
+    settings = optics(mode=mode, illumination_na=0.99, finer_mode_tested=True)
+    single = _publish_raw_stack_exclusively(pixels[0], tmp_path/"single.tif", optics=settings)
+    group = GroupedSim9Tiff("g", tuple(pixels), (), {}, 561, 20_000)
+    copies = compatibility.export_finer_derivatives(
+        _publish_raw_stack_exclusively(group, tmp_path/"group.tif", optics=settings))
+    writer = ZStackAsyncWriter()
+    try:
+        writer.begin_job(SeriesWriteJob("job", "zstack", tmp_path/"z.tif", 2, (3, 4), 561, 20_000, "formal",
+                                        sim9_optics=settings, z_step_um=0.3))
+        for z in range(2):
+            writer.submit_z_layer(z, pixels[z], z*.3, z*.3, f"layer{z}")
+        z_stack, = writer.finalize("complete").output_paths
+    finally:
+        writer.shutdown()
+    assert len(copies) == 2
+    for path in (single, z_stack, *copies):
+        with tifffile.TiffFile(path) as saved:
+            assert saved.pages[0].tags[65000].value.rstrip(b"\0") == mode.encode()
+            recorded = compatibility.read_sim9_acquisition_metadata(saved)["sim9_optics"]
+        assert (recorded["mode"], recorded["illumination_na"], recorded["finer_mode_tested"]) == (mode, 0.99, True)
 
 
 @pytest.mark.parametrize("outcome",("complete","cancelled"))

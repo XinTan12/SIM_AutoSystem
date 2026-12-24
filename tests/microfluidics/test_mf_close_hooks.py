@@ -68,7 +68,7 @@ def connect(harness, window):
 # 入口清单：(入口函数, 新动作分支, 停止分支, 关窗后的处理)。第一列同时是测试的参数。
 ENTRY_TABLE = [
     ("btn_triggerCapture_function", "总是发 Capture（按钮点一次发一次）", "无", "直接返回，不发"),
-    ("btn_triggerReleaseSort_function", "总是发 Release/Sort", "无", "直接返回，不发、不禁用按钮"),
+    ("btn_autoSort_function", "Start image-guided Auto Sort", "-", "Reject when closing"),
     ("btn_triggerRelease_function", "总是发 Release", "无", "直接返回，不发、不禁用按钮"),
     ("slot_btn_triggerFunction_function", "手动 Function：界面定时等待（不向单片机发指令）", "无", "直接返回，不禁用按钮、不开定时"),
     ("slot_btn_triggerFunction_finish", "自动筛选的 Function 回调：把判定结果送回单片机线程", "无", "放开按钮后返回，不送结果"),
@@ -118,15 +118,18 @@ def test_requested_without_mcu_does_nothing(harness):
 
 # ---- 2. _close_system_quiesce ----
 
-def test_quiesce_disconnects_the_three_connections_and_sends_minus_one_last(harness):
+def test_quiesce_disconnects_tagged_connections_and_sends_minus_one_last(harness):
     window = harness.build_window()
     worker, processor = connect(harness, window)
     # 对照：断开之前三条路都通。
+    window.btn_runScreenCell_continue_function()
+    session = window._mf_auto_run_id
+    assert wait_for_qt_condition(lambda: processor.auto_ways == [(session, 0)], 3)
     processor.signal_finishROIProcessing.emit(0, 1)
     window.signal_isTarget.emit(7, 1)
-    QMetaObject.invokeMethod(worker, "emit_mode_switch", Qt.QueuedConnection, Q_ARG(int, 0))
+    processor.signal_finish_auto_ROI_processing.emit(session, 0, 1)
     assert wait_for_qt_condition(
-        lambda: worker.finish_calls == [(0, 1), (7, 1)] and processor.ways == [0], 3
+        lambda: worker.finish_calls == [(session, 0, 1)] and processor.ways == [0], 3
     ), "断开之前三条连接应该都通"
     worker.finish_calls.clear()
     processor.ways.clear()
@@ -138,23 +141,26 @@ def test_quiesce_disconnects_the_three_connections_and_sends_minus_one_last(harn
     # 之后三条路都断了：识别结果、手动判定送不到单片机线程，单片机线程的模式切换到不了图像处理。
     processor.signal_finishROIProcessing.emit(0, 1)
     window.signal_isTarget.emit(7, -1)
-    QMetaObject.invokeMethod(worker, "emit_mode_switch", Qt.QueuedConnection, Q_ARG(int, 0))
+    processor.signal_finish_auto_ROI_processing.emit(session, 0, 1)
+    QMetaObject.invokeMethod(worker, "emit_mode_switch", Qt.QueuedConnection, Q_ARG(int, session), Q_ARG(int, 0))
     settle(300)
     assert worker.finish_calls == []
     assert worker.commands == []
-    assert processor.ways == [-1]  # 筛选没开：只有最后那一个 -1，之后再没有 0
+    assert processor.ways and set(processor.ways) == {-1}  # 筛选没开：只有最后那一个 -1，之后再没有 0
 
 
 def test_quiesce_stops_continuous_screening_and_minus_one_is_the_last_mode(harness):
     window = harness.build_window()
     worker, processor = connect(harness, window)
     window.btn_runScreenCell_continue_function()
-    assert window.btn_runScreenCell_continue_state and processor.ways == [0]
+    assert window.btn_runScreenCell_continue_state
+    session = window._mf_auto_run_id
+    assert wait_for_qt_condition(lambda: processor.auto_ways == [(session, 0)], 3)
 
     window._close_system_requested()
     mark_closing(window)
     window._close_system_quiesce()
-    QMetaObject.invokeMethod(worker, "emit_mode_switch", Qt.QueuedConnection, Q_ARG(int, 0))
+    QMetaObject.invokeMethod(worker, "emit_mode_switch", Qt.QueuedConnection, Q_ARG(int, session), Q_ARG(int, 0))
     settle(300)
 
     assert window.btn_runScreenCell_continue_state is False
@@ -221,8 +227,8 @@ def test_new_action_entries_do_start_new_actions_before_closing(harness):
     worker, processor = connect(harness, window)
 
     window.btn_triggerCapture_function()
-    window.btn_triggerReleaseSort_function()
     window.btn_triggerRelease_function()
+    assert wait_for_qt_condition(lambda: window._mf_manual_release_pending is None, 3)
     window.btn_rinseChannelCapture_function()  # 开
     window.btn_rinseChannelCapture_function()  # 关（OFF）
     window.btn_rinseChannelSort_function()
@@ -231,7 +237,7 @@ def test_new_action_entries_do_start_new_actions_before_closing(harness):
     window.btn_rinseChannelRelease_function()
     commands, _finished = received_by_mcu(worker)
     assert commands == [
-        "capture", "release_sort", "release",
+        "capture", "release",
         "rinse_capture", "rinse_off", "rinse_sort", "rinse_off", "rinse_release", "rinse_off",
     ]
 
@@ -245,13 +251,15 @@ def test_new_action_entries_do_start_new_actions_before_closing(harness):
     QtTest.QTest.qWait(50)
     window.slot_btn_triggerFunction_finish()  # 自动筛选的 Function 回调：把判定送回单片机线程
     _commands, finished = received_by_mcu(worker)
-    assert finished == [(7, -1)]
+    assert finished == []  # An untagged classifier result cannot move hardware.
 
     window.btn_runScreenCell_continue_function()
-    assert processor.ways[-1] == 0 and window.btn_runScreenCell_continue_state
+    assert window.btn_runScreenCell_continue_state
+    assert wait_for_qt_condition(lambda: processor.auto_ways[-1:] == [(window._mf_auto_run_id, 0)], 3)
     window.btn_runScreenCell_continue_function()
     window.slot_btn_runScreenCell_single_function()
-    assert processor.ways[-1] == 0 and window.btn_runScreenCell_single_state
+    assert window.btn_runScreenCell_single_state
+    assert wait_for_qt_condition(lambda: processor.auto_ways[-1:] == [(window._mf_auto_run_id, 0)], 3)
     window.slot_btn_runScreenCell_single_function()
     assert processor.ways[-1] == -1
 
@@ -275,7 +283,7 @@ def test_new_action_entry_is_rejected_after_close_began(harness, name):
     }
     camera_worker = window.FastCameraThread.camera_worker
     image_processing_before = getattr(camera_worker, "enterImageProcessor_state", None)
-    buttons = ("btn_triggerCapture", "btn_triggerReleaseSort", "btn_triggerRelease", "btn_triggerFunction")
+    buttons = ("btn_triggerCapture", "btn_autoSort", "btn_triggerRelease", "btn_triggerFunction")
     enabled_before = {button: getattr(window.ui, button).isEnabled() for button in buttons}
     ways_before = list(processor.ways)
 
@@ -284,13 +292,34 @@ def test_new_action_entry_is_rejected_after_close_began(harness, name):
     run_entry(window, name)
 
     commands, finished = received_by_mcu(worker)
-    assert commands == [] and finished == []
+    assert commands == [] and finished == [] and worker.auto_sessions == []
     assert processor.ways == ways_before
     for attr, value in states_before.items():
         assert getattr(window, attr) == value, attr
     assert getattr(camera_worker, "enterImageProcessor_state", None) == image_processing_before
     # 被拒绝的入口不留下“按钮禁用”之类的半截状态。
     assert {button: getattr(window.ui, button).isEnabled() for button in buttons} == enabled_before
+
+
+def test_held_auto_sort_is_inhibited_when_close_begins(harness):
+    window = harness.build_window()
+    worker, processor = connect(harness, window)
+    window.btn_enterImageProcessingModel_function()
+    window._mf_capture_held = True
+    window._mf_capture_pulse_pending = False
+    window._mf_update_auto_sort_button()
+    assert window._mf_auto_sort_can_start()
+    assert window.ui.btn_autoSort.isEnabled()
+
+    window._close_system_requested()
+    mark_closing(window)
+    window._mf_update_auto_sort_button()
+    assert not window._mf_auto_sort_can_start()
+    assert not window.ui.btn_autoSort.isEnabled()
+    # Also reject a direct programmatic call, not merely a disabled button click.
+    window.btn_autoSort_function()
+    commands, finished = received_by_mcu(worker)
+    assert commands == [] and finished == [] and worker.auto_sessions == []
 
 
 def test_stop_branches_still_run_after_close_began(harness):
@@ -352,14 +381,19 @@ def test_rinse_stop_branches_send_off_after_close_began(harness, name):
 
 def test_single_screening_stop_branch_still_runs_after_close_began(harness):
     window = harness.build_window()
-    _worker, processor = connect(harness, window)
+    worker, processor = connect(harness, window)
     window.slot_btn_runScreenCell_single_function()
     assert window.btn_runScreenCell_single_state
+    session = window._mf_auto_run_id
 
     mark_closing(window)
     window.slot_btn_runScreenCell_single_function()
+    # Force a late start from the old session after the direct stop.
+    QMetaObject.invokeMethod(worker, "emit_mode_switch", Qt.BlockingQueuedConnection,
+                             Q_ARG(int, session), Q_ARG(int, 0))
 
     assert window.btn_runScreenCell_single_state is False
+    assert processor.auto_ways[-1] == (window._mf_auto_run_id, -1)
     assert processor.ways[-1] == -1 and processor.singleRun is False
 
 

@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -33,6 +35,21 @@ class FlmEntryTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 5)
         run.assert_called_once_with(FLM, flm_app.create_main_window, argv=["start_flm"], check_system_settings=None)
+
+    def test_flm_entry_reaches_the_launcher_before_pyqt5_is_imported(self):
+        """``systems.launcher`` 先加载系统 C++ 运行库再导入 PyQt5；入口若更早导入 PyQt5，这一步就白做了。"""
+        script = (
+            "import sys, types\n"
+            "seen = []\n"
+            "def run(*args, **kwargs):\n"
+            "    seen.append('PyQt5' in sys.modules)\n"
+            "    return 0\n"
+            "sys.modules['systems.launcher'] = types.SimpleNamespace(run=run)\n"
+            "from systems.flm import app\n"
+            "app.main([])\n"
+            "assert seen == [False], seen\n"
+        )
+        subprocess.run([sys.executable, "-c", script], cwd=PROJECT_ROOT, check=True, timeout=60)
 
     def test_window_factory_hands_the_strict_config_and_the_lock_to_the_window(self):
         """窗口用启动流程严格读取的那份配置，不再自己按默认路径读；配置锁交给窗口，由关窗流程释放。"""

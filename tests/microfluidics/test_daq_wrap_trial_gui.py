@@ -5,7 +5,7 @@ from PyQt5 import QtCore, QtWidgets
 
 from sim_control.main_window import SimMainWindow
 from sim_control.main_window import daq as daq_gui
-from tests.test_aotf_sim9_pattern_handoff import mf_live  # noqa: F401
+from tests.microfluidics.test_aotf_sim9_pattern_handoff import mf_live  # noqa: F401
 from tests.test_aotf_standalone_gui import _observe
 
 

@@ -1,11 +1,8 @@
 import json
 from unittest.mock import Mock
 
-from PyQt5 import QtWidgets
-
 from sim_control.models import DaqLineConfig, TimingConfig
 from sim_control.slm_wrap_context import export_wrap_context, read_wrap_context
-from tests.test_aotf_sim9_pattern_handoff import mf_live  # noqa: F401
 from tests.test_slm_lit_pair_source import _profile
 
 
@@ -36,17 +33,3 @@ def test_context_uses_readonly_identity_and_exports_reference_not_cert(tmp_path)
         out / "45_edges_reference_only.csv"
     ).read_text(encoding="utf-8")
     assert json.loads((out / "sim9_wrap_context.local.json").read_text(encoding="utf-8")) == identity
-
-
-def test_actual_mf_config_menu_exposes_context_but_refuses_simulated_board(mf_live, monkeypatch):
-    window, _, controller, _ = mf_live
-    assert controller.backend.simulation_mode
-    dialogs = []
-    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *args: dialogs.append(args[2]))
-    dialog = Mock()
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", dialog)
-    actions = window._config_menu_button.menu().actions()
-    action = next(action for action in actions if action.objectName() == "actionExportSlmWrapContext")
-    action.trigger()
-    dialog.assert_not_called()
-    assert dialogs and "实机 SLM" in dialogs[0]

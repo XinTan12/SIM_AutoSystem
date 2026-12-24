@@ -1,16 +1,16 @@
-"""微流控那 51 项界面参数的表和检查（不依赖 Qt）。
+"""微流控那 57 项界面参数的表和检查（不依赖 Qt）。
 
 作用：
     微流控主界面的参数原来存在 ``control_wangbo/lastConfiguration.json``：``main.py`` 的
     ``MainWindow.collect_current_settings()`` 写，``load_configure_settings()`` 逐项
     ``configure_settings.get(键, 默认值)`` 后 ``setValue`` / ``setCurrentIndex`` 或赋给属性。
-    第二步起其中 51 项微流控参数原样（键名不改）放进本机配置的 ``system_settings`` 段。
-    Load、启动检查和迁移命令都要在改动任何东西之前整份检查这 51 项：本模块给出参数表
+    第二步起其中 57 项微流控参数原样（键名不改）放进本机配置的 ``system_settings`` 段。
+    Load、启动检查和迁移命令都要在改动任何东西之前整份检查这 57 项：本模块给出参数表
     ``MICROFLUIDICS_SETTINGS`` 和检查函数 ``parse_microfluidics_settings``，任何一项不过就整份拒绝。
     现在的读取是逐个 ``setValue``：越界的值被控件静默夹到范围内，类型不对会在中途抛错，前面的已经改了。
 
     参数文件里的键按读取代码分四组：
-        - 51 项微流控参数：``MICROFLUIDICS_SETTINGS``；
+        - 57 项微流控参数：``MICROFLUIDICS_SETTINGS``；
         - 5 项 SIM 相机界面值：``SIM_CAMERA_LEGACY_KEYS``（``camera`` 段的镜像，第二步起不再单独保存）；
         - 保存路径和编号：``SAVE_PATH_LEGACY_KEYS``（写 4 项，另有 1 个只读的旧键名）；
         - ``sim_control``：SIM 配置副本。
@@ -137,7 +137,7 @@ def _iterations_note(rule, attribute):
     )
 
 
-# 51 项微流控参数，顺序同 collect_current_settings。
+# 57 项微流控参数，顺序同 collect_current_settings。
 MICROFLUIDICS_SETTINGS: tuple[SettingSpec, ...] = (
     # Hardware Connection 模块
     _spin("spb_ringBufferCapacity", 5000, 0, 5000, note=_NOTE_QT_DEFAULT_MINIMUM),
@@ -179,6 +179,11 @@ MICROFLUIDICS_SETTINGS: tuple[SettingSpec, ...] = (
     _spin("spb_trappedROI_Y", 0, 0, 624),
     _spin("spb_trappedROI_width", 0, 1, 816, note=_NOTE_ROI_SIZE_DEFAULT),
     _spin("spb_trappedROI_height", 0, 1, 624, note=_NOTE_ROI_SIZE_DEFAULT),
+    # Sort ROI 模块（沿用旧版默认坐标和尺寸）
+    _spin("spb_sortROI_X", 0, 0, 816),
+    _spin("spb_sortROI_Y", 0, 0, 624),
+    _spin("spb_sortROI_width", 40, 1, 816),
+    _spin("spb_sortROI_height", 40, 1, 624),
     # Function Measurement ROI 模块（没有控件）
     _attribute(
         "spb_sCMOS_functionROI_X", "int", 0, 0, None,
@@ -224,10 +229,12 @@ MICROFLUIDICS_SETTINGS: tuple[SettingSpec, ...] = (
     _spin("spb_collectedCellsROI_height", 0, 1, 624, widget="spb_collectedROI_height", note=_NOTE_ROI_SIZE_DEFAULT),
     # Trigger Control 模块（单位 ms，发给单片机）
     _double("spb_triggerCapture_time", 1, 1.0, 254.0, note=_NOTE_NO_DECIMALS),
-    _double(
-        "spb_triggerReleaseSort_time", 1, 1.0, 254.0,
-        fallback_keys=("spb_triggerSort_time",), note=_NOTE_NO_DECIMALS,
+    _attribute(
+        "spb_triggerReleaseSort_time", "float", 1, 1.0, 254.0,
+        fallback_keys=("spb_triggerSort_time",),
+        note="Legacy preset value: 1-254 ms. Retained for round-trip only, not a valve setting.",
     ),
+    _double("spb_triggerSort_time", 1, 1.0, 254.0, note=_NOTE_NO_DECIMALS),
     _double("spb_triggerRelease_time", 1, 1.0, 250.0, note=_NOTE_NO_DECIMALS),
     _double(
         "spb_triggerFunction_time", 1, 1.0, 600000.0,
@@ -236,6 +243,7 @@ MICROFLUIDICS_SETTINGS: tuple[SettingSpec, ...] = (
     # Image Processing Settings 模块
     _spin("spb_trapFrames", 30, 0, 5000, fallback_keys=("spb_trappedIntervalTime",)),
     _spin("spb_trapBalance_Time", 300, 0, 1000),
+    _spin("spb_sortFrames", 50, 0, 200),
     _spin("spb_collectFrames", 50, 0, 200, fallback_keys=("spb_sortFrames",)),
     _spin("spb_minArea", 120, 50, 300),
     _spin("spb_maxArea", 300, 100, 3000),
@@ -318,7 +326,7 @@ def parse_microfluidics_settings(raw: dict) -> tuple[dict, list[str]]:
     查类型和上下限；不认识的键忽略（旧参数文件里的 SIM 相机界面值、保存路径、``sim_control`` 等）。
 
     错误列表是中文、带键名的句子，每个出错的项一句，全部列出。没有错误时解析结果正好含
-    ``MICROFLUIDICS_SETTINGS`` 的 51 个键（按表的顺序）；有错误时解析结果为空字典：调用方整份拒绝，
+    ``MICROFLUIDICS_SETTINGS`` 的 57 个键（按表的顺序）；有错误时解析结果为空字典：调用方整份拒绝，
     不应用其中任何一项。
     """
     if not isinstance(raw, Mapping):

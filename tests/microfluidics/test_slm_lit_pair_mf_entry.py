@@ -10,14 +10,14 @@ from PyQt5.QtWidgets import QMessageBox
 
 from sim_control.main_window import SimMainWindow
 from sim_control.slm_lit_pair_source import _read_orders
-from tests.test_aotf_sim9_pattern_handoff import mf_live
+from tests.microfluidics.test_aotf_sim9_pattern_handoff import mf_live
 from tests.test_aotf_standalone_gui import _lit, _observe
 
 
 def test_mf_entry_lit_pair_period_reaches_ni_and_saved_tiff(mf_live, monkeypatch):
     window, _, controller, daq = mf_live
     name = "561_1.7_2d_50ms"
-    archive = Path(__file__).resolve().parents[1] / "patterns/patterns_mf_f180/2d_1.7.repz11"
+    archive = Path(__file__).resolve().parents[2] / "patterns/patterns_mf_f180/2d_1.7.repz11"
     with ZipFile(archive) as repertoire:
         _, orders, _ = _read_orders(repertoire.read("2d_1.7.rep").decode("utf-8-sig").replace("\r\n", "\n"))
     assert name in [label for _, label in orders]

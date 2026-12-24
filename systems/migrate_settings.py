@@ -10,7 +10,7 @@
     在用什么设置、将写出什么），加 ``--write`` 才写。写入的目标是 ``SYSTEMS[--system].config_path_in(仓库根)``。
 
     步骤：
-        1. 两份文件都用 ``legacy_settings.load_settings_candidate`` 读（微流控传 51 项参数键名加旧键名和
+        1. 两份文件都用 ``legacy_settings.load_settings_candidate`` 读（微流控传 57 项参数键名加旧键名和
            ``parse_microfluidics_settings`` 的检查，FLM 都不传）。BOM、坏 JSON、不存在、版本比程序新（含
            ``sim_control`` 副本）、无关 JSON 都拒绝并说明是哪个文件、为什么；
         2. ``--config`` 必须是配置（v25 或旧版），``--last`` 必须是旧参数文件；放反了单独提示；
@@ -192,7 +192,7 @@ def _system_parameters(info: SystemInfo) -> tuple[tuple[str, ...], Callable[[dic
     def check(raw: dict) -> list[str]:
         return parse_microfluidics_settings(raw)[1]
 
-    return tuple(keys), check
+    return tuple(dict.fromkeys(keys)), check
 
 
 def _ask(input_func: Callable[[str], str], prompt: str) -> bool:

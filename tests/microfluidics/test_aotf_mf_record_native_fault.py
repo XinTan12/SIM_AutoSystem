@@ -15,7 +15,7 @@ from sim_control import adapters
 from sim_control.main_window import SimMainWindow
 from tests.test_aotf_daq import _fake_task_type
 from tests.test_aotf_live_controller import off_confirmed
-from tests.test_aotf_sim9_pattern_handoff import mf_live  # noqa: F401 - shared fixture
+from tests.microfluidics.test_aotf_sim9_pattern_handoff import mf_live  # noqa: F401 - shared fixture
 from tests.test_aotf_standalone_gui import _lit, _observe
 
 

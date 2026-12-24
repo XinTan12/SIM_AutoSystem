@@ -2,13 +2,15 @@
 
 作用：
     两套系统按目录管理（2026-12-03 决策）后，依赖方向只能是“系统专用 → 共用核心”。本测试静态扫描源码
-    （AST，不执行 import），钉住三条边界：
+    （AST，不执行 import），钉住四条边界：
         1. ``sim_control/`` 不 import ``systems``、``app``、``control_wangbo``，也不 import
            ``control_wangbo/`` 目录下用扁平名加载的历史模块（``mvsdk``、``MCUTriggerThread`` 等）；
         2. ``tests/`` 根目录的共用测试不 import 系统专用代码（``control_wangbo``、``app``、
            ``systems.microfluidics``、``systems.flm`` 及上述扁平模块）；可以用 ``systems`` 登记表、
            ``systems.startup``、``systems.launcher``；
-        3. ``systems/`` 包里两套共用的模块（登记表、启动检查、启动器）同样不 import 系统专用代码。
+        3. ``systems/`` 包里两套共用的模块（登记表、启动检查、启动器）同样不 import 系统专用代码；
+        4. ``sim_control/``、``systems/`` 不直接 import PyTorch 和重建引擎，只经
+           ``sim_reconstruction._load_backend()`` 加载（原因见 AGENTS.md「关键约束」）。
     ``importlib.import_module("...")`` 的字符串字面量也按 import 处理。
 
 协作关系：
@@ -90,6 +92,25 @@ class PackageBoundaryTests(unittest.TestCase):
     def test_shared_systems_modules_do_not_import_system_specific_code(self):
         files = [PROJECT_ROOT / "systems" / name for name in ("__init__.py", "startup.py", "launcher.py")]
         self.assert_no_system_specific_imports(files, forbid_systems_package=False)
+
+    def test_only_the_backend_loader_brings_pytorch_into_the_gui_process(self):
+        engines = {
+            path.stem
+            for path in (PROJECT_ROOT / "reconstruction").glob("*.py")
+            if any(module.split(".")[0] == "torch" for module in imported_modules(path))
+        }
+        self.assertIn("sim_wiener_gpu_emdapp_batchInGroup_batchBetGroup", engines)
+        files = sorted(
+            path for folder in ("sim_control", "systems") for path in (PROJECT_ROOT / folder).rglob("*.py")
+        )
+        self.assertTrue(files)
+        offenders = [
+            f"{path.relative_to(PROJECT_ROOT).as_posix()}: {module}"
+            for path in files
+            for module in sorted(imported_modules(path))
+            if {"torch", *engines} & set(module.split("."))
+        ]
+        self.assertEqual(offenders, [])
 
     def test_scanner_detects_the_import_forms_it_guards(self):
         sample = (

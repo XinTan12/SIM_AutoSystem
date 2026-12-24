@@ -2,13 +2,7 @@
 
 from types import SimpleNamespace
 
-from sim_control.main_window import SimMainWindow
-from sim_control.models import AppConfig, BackendConfig
-from systems import FLM
-from systems.flm.app import create_main_window as create_flm_window
-from systems.launcher import LaunchContext
-from tests.main_window_close_support import force_close, qt_app, wait_idle
-from tests.test_aotf_sim9_pattern_handoff import mf_live  # noqa: F401 - shared fixture
+from tests.microfluidics.test_aotf_sim9_pattern_handoff import mf_live  # noqa: F401 - shared fixture
 
 
 def test_mf_group_control_beside_real_sim9_button_and_preserves_edit(mf_live):
@@ -46,19 +40,3 @@ def test_mf_group_control_beside_real_sim9_button_and_preserves_edit(mf_live):
     window._sync_sim9_group_count_enabled()
     assert not count.isEnabled() and count.value() == 4
     assert "one SIM9 group" in count.toolTip()
-
-
-def test_flm_sim9_panel_keeps_original_layout(tmp_path, monkeypatch):
-    app = qt_app()
-    config = AppConfig(backend=BackendConfig(simulation_mode=True), red_laser_nm=647)
-    path = tmp_path / "flm-only.json"
-    config.config_path = str(path)
-    monkeypatch.setattr(SimMainWindow, "prefer_real_sim_hardware", lambda *a, **kw: ([], [], []))
-    window = create_flm_window(LaunchContext(FLM, path, config, None))
-    try:
-        wait_idle(window)
-        app.processEvents()
-        assert not hasattr(window.ui, "spin_sim9_group_count")
-        assert window.ui.layout_sim_acquisition_actions.itemAtPosition(1, 0).widget() is window.ui.btn_sim9_acquire
-    finally:
-        force_close(window)

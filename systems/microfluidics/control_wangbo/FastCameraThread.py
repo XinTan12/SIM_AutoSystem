@@ -19,11 +19,11 @@ class FastCameraWorker(QObject):
     signal_fastCmameraScan_QThread      = pyqtSignal(object)     # 定义接受相机参数的信号（名称、曝光时间、帧率、ROI(待定)）
     signal_triggerReady                 = pyqtSignal(list,int,str)  # 需要保存图像的索引,当前帧率,最大灰度值,保存类型
     signal_sendImageProcessorIndex      = pyqtSignal(int, int)   # 用于图像处理分析ROI区域细胞的时候，发给图像处理线程 和
-    signal_sendImageProcessorFrame      = pyqtSignal(int, object, int)  # 索引、帧快照、时间戳
+    signal_sendImageProcessorFrame      = pyqtSignal(int, object, int, object)  # 索引、帧快照、时间戳、处理代次
     signal_cameraSnapshot               = pyqtSignal(object, int)   # 在保存线程中异步保存单帧图像
     signal_sendFastCameraFrameSnapshot  = pyqtSignal(object, int)   # GUI latest-frame-wins 显示快照
     signal_finished                    = pyqtSignal()
-    def __init__(self, camera_para,ring_buffer):
+    def __init__(self, camera_para,ring_buffer, processing_token_reader=None):
         super().__init__()
         self.camera_info    = camera_para["camera_info"]           # 相机设备信息
         self.exposure_time  = camera_para["exposure_time"] * 1000  # 曝光时间(ms)
@@ -44,6 +44,7 @@ class FastCameraWorker(QObject):
         self.frame_count    = 0                      # 帧计数器
         self.cameraSnap_state = False                # 相机保存单张图片，直接在程序中运行，会影响帧率
         self.enterImageProcessor_state = False       # 开启图像处理的线程
+        self._processing_token_reader = processing_token_reader
 
     @pyqtSlot(int)
     def slot_updataFastCamera_maxGray(self,maxGray):
@@ -140,6 +141,11 @@ class FastCameraWorker(QObject):
                 try:
                     if self._stop_event.is_set():
                         break
+                    # 在等待 SDK 图像之前记录阶段，避免正在取图/处理的旧帧
+                    # 在新 ROI 阶段开始后被误认为是该阶段的采集结果。
+                    recognize_frame = self.enterImageProcessor_state
+                    processing_token = (self._processing_token_reader()
+                                        if recognize_frame and self._processing_token_reader is not None else None)
                     # 获取图像帧 FrameHead: 图像帧的元信息（例如宽度、高度、像素格式等）
                     pRawData, FrameHead = mvsdk.CameraGetImageBuffer(self.hCamera, 200)  
                     if self._stop_event.is_set():
@@ -171,10 +177,11 @@ class FastCameraWorker(QObject):
                     current_FrameHead_TimeStamp = FrameHead.uiTimeStamp 
 
                     #如果开启基于图像识别的细胞筛选就发送当前帧索引给图像处理线程
-                    if self.enterImageProcessor_state and not self._stop_event.is_set():
+                    if recognize_frame and self.enterImageProcessor_state and not self._stop_event.is_set():
                         self.signal_sendImageProcessorIndex.emit(current_pos,int(current_FrameHead_TimeStamp))
                         self.signal_sendImageProcessorFrame.emit(
-                            int(current_pos), np.array(frame, copy=True), int(current_FrameHead_TimeStamp)
+                            int(current_pos), np.array(frame, copy=True), int(current_FrameHead_TimeStamp),
+                            processing_token,
                         )
                     #通过进入视频保存按钮开始保存pre_trigger的index
                     if self.trigger_buffer.btn_videoSavingModel_state:
@@ -263,6 +270,7 @@ class ImageProcessor(QObject):
     #第二个int专为Release ROIsort而生。0:无细胞;1:非目标细胞; 2:目标细胞
     #signal_startMCUTriggerFunction = pyqtSignal(int,int)
     signal_processedROIImage_for_view = pyqtSignal(object) # 一堆参数
+    signal_finish_auto_ROI_processing = pyqtSignal(int, int, int)  # session, way, state
     signal_finishROIProcessing = pyqtSignal(int,int)  #发送是哪块ROI，及完成状态再结束ROI图像分析进程
     signal_saveMissEventVideo = pyqtSignal(int,int) #发送当前帧的索引（参数1）,需要保存的帧数（参数2）;只有trapped ROI分析和Collected ROI 分析需要判断是否保存missEvent视频
     signal_closeMissEventVideoSave = pyqtSignal() #关闭missEvent视频保存按钮
@@ -290,6 +298,14 @@ class ImageProcessor(QObject):
         self._executor_shutdown = False
         self._queue_lock = Lock()
         self.dropped_frame_count = 0
+        self._session_id = -1
+        self._tagged_mode = False
+        self._processing_closed = False
+        self._processing_epoch = 0
+        self._processing_parameters = None
+        self._frame_context = threading.local()
+        self._last_frame_epoch = None
+        self._last_valid_sort_frame = None  # Owned ROI crops, never recycled across scan epochs.
         self.lock = Lock()  # 创建一个线程锁
         #把ROI图像处理的圆度（0-1）、长宽比误差（0-1）、
         self.ID = 0 # 用于标记不同筛选框是不是同一个细胞，只有Capture的时候+1
@@ -351,38 +367,124 @@ class ImageProcessor(QObject):
     # 更新背景帧
     @pyqtSlot(object)
     def slot_updateBackgroundFrame(self,Bg_frame):
-       self.Bg_frame = Bg_frame.copy()
+        background = None if Bg_frame is None else Bg_frame.copy()
+        with self.lock:
+            self.Bg_frame = background
+            self._processing_epoch += 1
 
-    @pyqtSlot()
-    def slot_forDelaySort(self):
-        "不分析图像直接让MCU线程开启Sort,这是为了防止连续发送两个指令单片机报错"
-        self.signal_finishROIProcessing.emit(3,1)
     @pyqtSlot(int)
     def slot_set_image_processing_way(self, value):
-        with self.lock:  # 加锁
-            self.imageProcessing_way = value
-            print(value)
+        # Legacy mode is retained for old callers; once tagged production
+        # operation begins a legacy callback cannot overwrite its mode.
+        with self.lock:
+            if self._tagged_mode or self._processing_closed:
+                return
+            self.imageProcessing_way = int(value)
+            self._processing_epoch += 1
+
+    @pyqtSlot(int, int)
+    def slot_set_auto_processing_way(self, session_id, way):
+        # This slot is safe to connect directly across threads. Never wait
+        # for image recognition here: stop/restart must invalidate it now.
+        with self.lock:
+            if self._processing_closed or session_id < self._session_id:
+                return
+            if (self._tagged_mode and self._session_id == session_id
+                    and self.imageProcessing_way == way):
+                return
+            self._tagged_mode = True
+            self._session_id = int(session_id)
+            self.imageProcessing_way = int(way)
+            self._processing_epoch += 1
+
+    def _invalidate_processing(self):
+        with self.lock:
+            self._processing_closed = True
+            self.imageProcessing_way = -1
+            self._processing_epoch += 1
+
+    def _processing_token_locked(self):
+        return (self._session_id if self._tagged_mode else None,
+                self.imageProcessing_way, self._processing_epoch)
+
+    def _processing_token(self):
+        with self.lock:
+            return self._processing_token_locked()
 
     def get_image_processing_way(self):
-        with self.lock:  # 加锁
+        token = getattr(self._frame_context, "token", None)
+        with self.lock:
+            if token is not None and token != self._processing_token_locked():
+                return -1
             return self.imageProcessing_way
-    
+
+    def _finish_roi_processing(self, way, state):
+        # Compare-and-set: an old frame can never clear a new processing
+        # mode, even when that new mode happens to have the same number.
+        token = getattr(self._frame_context, "token", None)
+        with self.lock:
+            current = self._processing_token_locked()
+            if token is None:
+                # Only legacy direct recognition calls are permitted
+                # without a frame context.
+                if self._tagged_mode:
+                    return False
+                token = current
+            if token != current or token[1] != way:
+                return False
+            self.imageProcessing_way = -1
+            self._processing_epoch += 1
+        # The GUI also checks this ID against its current session; a
+        # result already committed but delivered later is harmless.
+        if token[0] is not None:
+            self.signal_finish_auto_ROI_processing.emit(token[0], way, state)
+        else:
+            self.signal_finishROIProcessing.emit(way, state)
+        return True
+
+    def _prepare_frame_context(self, token):
+        with self.lock:
+            if token != self._processing_token_locked() or token[1] == -1:
+                return False
+        # Only the serial recognition dispatcher mutates these counters.
+        # Reset lazily so a prior running frame cannot corrupt new scans.
+        if token[2] != self._last_frame_epoch:
+            self.captureScan_number = 0
+            self.trappedScan_number = 0
+            self.releaseScan_number = 0
+            self.sortScan_number = 0
+            self.collectedScan_number = 0
+            self.first_TimeStamp = None
+            self._last_valid_sort_frame = None
+            self._last_frame_epoch = token[2]
+        return True
+
     @pyqtSlot(dict)
     def slot_image_processing_parameters(self,para):   
-        """根据ui控件中ROI和阈值设定的变化而改变图像处理的参数"""
+        """Invalidate in-flight recognition when its ROI or thresholds are edited."""
+        parameters = dict(para)
+        with self.lock:
+            if parameters == self._processing_parameters:
+                return
+            self._processing_epoch += 1
+            self._apply_image_processing_parameters(parameters)
+            self._processing_parameters = parameters
+
+    def _apply_image_processing_parameters(self, para):
         # Image processing settings
         self.threshold_Bi         = int(para["threshold_Bi"])   # 二值化的阈值
         self.minArea              = int(para["minArea"])       # 细胞的最小像素面积
         self.maxArea              = int(para["maxArea"])      # 细胞的最大像素面积
         self.maxGray              = int(para["displayGray_max"]) #用于显示的最大灰度值
 
+        self.sortFrames              = int(para.get("sortFrames", 50))
         self.collectFrames           = int(para["collectFrames"])
         self.trapFrames              = int(para.get("trapFrames", 60))
         self.missEventVideoSaveModel = para["missEventVideoSaveModel"]  #是否保存missTriggerEvent视频
         self.missEventSavePreFrames =  para["missEventSavePreFrames"] #需要保存的missTrigger前的帧数，从trapped和collectedROI失误开始算
 
         self.max_collectedScan_number = self.collectFrames
-        self.max_sortScan_number = self.collectFrames
+        self.max_sortScan_number = self.sortFrames
         self.max_trappedScan_number = self.trapFrames  
         # cellFlowThrough ROI
         self.cellFlowThroughROI_X         = int(para["cellFlowThroughROI_X"])
@@ -400,12 +502,11 @@ class ImageProcessor(QObject):
         self.trappedROI_height    = int(para["trappedROI_height"])
         self.trappedROI_noneImage = np.full((self.trappedROI_height, self.trappedROI_width),125, dtype=np.uint8)
 
-        # sort ROI (way 3 removed from state machine, no longer in UI)
-        self.sortROI_X = 0
-        self.sortROI_Y = 0
-        self.sortROI_width = 100
-        self.sortROI_height = 100
-        self.sortROI_noneImage = np.full((100, 100), 125, dtype=np.uint8)
+        # Sort ROI
+        self.sortROI_X = int(para.get("sortROI_X", 0))
+        self.sortROI_Y = int(para.get("sortROI_Y", 0))
+        self.sortROI_width = int(para.get("sortROI_width", 40))
+        self.sortROI_height = int(para.get("sortROI_height", 40))
         # collected ROI
         self.collectedROI_X       = int(para["collectedROI_X"])
         self.collectedROI_Y       = int(para["collectedROI_Y"])
@@ -421,21 +522,15 @@ class ImageProcessor(QObject):
             3: (self.sortROI_X, self.sortROI_Y, self.sortROI_width, self.sortROI_height),
             4: (self.collectedROI_X, self.collectedROI_Y, self.collectedROI_width, self.collectedROI_height),
         }
-        if self.Bg_frame is not None:
-            "capture和release共用一个ROI；"
-            "capture时在capture区域内只有一个细胞才行"
-            "release时，整个cellFlowThrough ROI内都必须没有细胞"
-            self.roi_Bg_frames = {
-                0: (self.Bg_frame[self.cellFlowThroughROI_Y:self.cellFlowThroughROI_Y+self.cellFlowThroughROI_height, self.cellFlowThroughROI_X:self.cellFlowThroughROI_X+self.cellFlowThroughROI_width]),
-                1: (self.Bg_frame[self.trappedROI_Y:self.trappedROI_Y+self.trappedROI_height, self.trappedROI_X:self.trappedROI_X+self.trappedROI_width]),
-                2: (self.Bg_frame[self.cellFlowThroughROI_Y:self.cellFlowThroughROI_Y+self.cellFlowThroughROI_height, self.cellFlowThroughROI_X:self.cellFlowThroughROI_X+self.cellFlowThroughROI_width]),
-                3: (self.Bg_frame[self.sortROI_Y:self.sortROI_Y+self.sortROI_height, self.sortROI_X:self.sortROI_X+self.sortROI_width]),
-                4: (self.Bg_frame[self.collectedROI_Y:self.collectedROI_Y+self.collectedROI_height, self.collectedROI_X:self.collectedROI_X+self.collectedROI_width]),
-            }
         #图像算法用到运算核
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3,3)) #生成一个3*3的圆型结构运算核
     
-    def _enqueue_frame(self, index, timestamp, frame_snapshot=None):
+    def _enqueue_frame(self, index, timestamp, frame_snapshot=None, *, token=None):
+        current_token = self._processing_token()
+        if token is None:
+            token = current_token
+        elif token != current_token:
+            return
         with self._queue_lock:
             if self._executor_shutdown:
                 return
@@ -446,7 +541,8 @@ class ImageProcessor(QObject):
                     daemon=True,
                 )
                 self._dispatch_thread.start()
-            item = (int(index), int(timestamp), frame_snapshot)
+            # Keep the originating capture token, not the mode when delayed recognition starts.
+            item = (int(index), int(timestamp), frame_snapshot, token)
             try:
                 self._frame_queue.put_nowait(item)
             except queue.Full:
@@ -472,22 +568,47 @@ class ImageProcessor(QObject):
         """接收采集线程复制的帧快照，避免环形缓冲回绕覆盖。"""
         self._enqueue_frame(index, TimeStamp, np.array(frame, copy=True))
 
+    @pyqtSlot(int, object, int, object)
+    def _accept_camera_snapshot(self, index, frame, TimeStamp, token=None):
+        # FastCameraWorker already made an owned snapshot. Direct delivery
+        # does metadata/queue work only, never recognition or another copy.
+        self._enqueue_frame(index, TimeStamp, frame, token=token)
+
     def _dispatch_loop(self):
         while not self._dispatch_stop.is_set():
             try:
-                index, timestamp, frame_snapshot = self._frame_queue.get(timeout=0.1)
+                index, timestamp, frame_snapshot, token = self._frame_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
             try:
                 # 直接在唯一 dispatcher 线程执行识别，避免把有界队列再次
                 # 转移到 ThreadPoolExecutor 的无界内部 work queue。
                 # 算法运行期间新帧只会替换 ``_frame_queue`` 中的一个待处理项。
-                self.actual_basic_image_processing(index, timestamp, frame_snapshot)
+                if not self._prepare_frame_context(token):
+                    continue
+                self._frame_context.token = token
+                try:
+                    self.actual_basic_image_processing(index, timestamp, frame_snapshot)
+                finally:
+                    del self._frame_context.token
             except Exception as exc:
                 print(f"图像识别线程异常: {exc}")
 
         #执行逻辑应该在这里进行
     def actual_basic_image_processing(self,index,TimeStamp,frame_snapshot=None):
+        # Direct calls (e.g. tests) receive the same immutable work token.
+        if getattr(self._frame_context, "token", None) is not None:
+            return self._process_frame(index, TimeStamp, frame_snapshot)
+        token = self._processing_token()
+        if not self._prepare_frame_context(token):
+            return
+        self._frame_context.token = token
+        try:
+            return self._process_frame(index, TimeStamp, frame_snapshot)
+        finally:
+            del self._frame_context.token
+
+    def _process_frame(self,index,TimeStamp,frame_snapshot=None):
         self.start_time = time.perf_counter()  # 记录开始时间
         """细胞检测的核心算法,简单的基本图像处理"""
         # 1.根据self.imageProcessor_state确定处理哪个区域的ROI，# -1->不处理, 0->capture, 1->trapped, 2->release, 3->sort
@@ -497,9 +618,6 @@ class ImageProcessor(QObject):
         # 5.根据外轮廓的面积和圆度过滤掉不要的颗粒，当颗粒个数大于1时，且为capture或sort模式时；或个数=0为release模式时将颗粒个数发送给SMC线程和，颗粒个数和index给ui线程尽心显示
         # 首先确定在不在所选ROI
         self.currentIndex = index
-        if self.Bg_frame is None:
-            print("No extracted background frame")
-            return
         # 判断分析哪个ROI
         roi_choice = self.get_image_processing_way()
         if roi_choice == -1:
@@ -508,10 +626,38 @@ class ImageProcessor(QObject):
             #print("3")
             # 根据索引提取目标帧
             frame = frame_snapshot if frame_snapshot is not None else self.ring_buffer.get_frame(index)
+            if frame is None:
+                return
             # 提取 ROI坐标
             roi_x, roi_y, roi_w, roi_h = self.roi_params[roi_choice]
-            # 选择背景图像的对应区域ROI，已经高斯模糊后了
-            roi_Bg_frame = self.roi_Bg_frames[roi_choice]
+            # 对当前图像与最新背景使用同一组坐标。截短的 ROI 不得被识别为触底。
+            background = self.Bg_frame
+            valid_roi = (
+                background is not None and frame.ndim == 2
+                and background.shape == frame.shape
+                and background.dtype == np.uint16
+                and roi_x >= 0 and roi_y >= 0 and roi_w > 0 and roi_h > 0
+                and roi_x + roi_w <= frame.shape[1]
+                and roi_y + roi_h <= frame.shape[0]
+            )
+            if not valid_roi:
+                # 对具有扫描上限的 Trapped/Sort ROI，当前实际帧计作未命中，
+                # 防止无效坐标或背景让分选一直停在该阶段。
+                if roi_choice == 1:
+                    empty = np.zeros_like(self.trappedROI_noneImage)
+                    self.particle_detection_for_trapped(empty, empty, (), roi_h, TimeStamp)
+                elif roi_choice == 3:
+                    if (background is None or background.shape != frame.shape
+                            or background.dtype != np.uint16):
+                        why = "背景缺失或与当前帧不匹配"
+                    else:
+                        why = "Sort ROI 尺寸无效或超出图像范围"
+                    self.particle_detection_for_sort(None, None, (), TimeStamp, invalid_reason=why)
+                elif roi_choice == 4:
+                    empty = np.zeros_like(self.collectedROI_noneImage)
+                    self.particle_detection_for_collected(empty, empty, (), TimeStamp)
+                return
+            roi_Bg_frame = background[roi_y:roi_y+roi_h, roi_x:roi_x+roi_w]
             # 提取分析帧的ROI图像
             roi_frame = frame[roi_y:roi_y+roi_h, roi_x:roi_x+roi_w]
             #参数需和UI线程的显示控件中的保持一样
@@ -613,9 +759,9 @@ class ImageProcessor(QObject):
              ]
             # 执行代码
             if all(conditions):
-                self.slot_set_image_processing_way(-1) #出现目标后不再筛选，由于是线程池操作，这样是避免其他线程重复判断，最后再设置其值
                 # 首先发送trigger信号，其次发送图片和图像处理结果的相关信息
-                self.signal_finishROIProcessing.emit(0,0) #第二个数字为了凑数
+                if not self._finish_roi_processing(0,0):
+                    return
                 end_time = time.perf_counter()  # 记录结束时间
                 algorithm_time = (end_time - self.start_time) * 1e6  # 转换为微秒
                 #发送给UI界面显示ROI的消息
@@ -642,25 +788,21 @@ class ImageProcessor(QObject):
         except Exception as e:
             print(f"图像分析错误capture_ROI: {str(e)}")
 
-    def particle_detection_for_trapped(self,roi_frame,opened_frame,contours,_roi_h,TimeStamp):
-        # 检测出现的细胞证明捕获
-        # 连续扫描最大帧数后还未发现目标细胞，代表着捕获失败，发送信号，释放一下
-        #目标帧内出现细胞，证明捕获成功
-        # 如果出现过于大的颗粒或多个细胞，发送ROI_capture_state = 2 (ui线程先releaseTrigger一下，再开启第二次capture)和完成信号
-        # 如果连续扫描20帧任未发现可以合适的细胞，发送ROI_capture_state = 0 (ui线程先releaseTrigger一下，再开启第二次capture)和完成信号
-        # 如果发现合适大小的细胞，发送ROI_capture_state = 1,进入SIM超分辨判断
-        # trapped 细胞为贴壁状态，且只计算其面积
-        # 面积为 最小阈值的1/2.5
-        # trapped的筛选条件是最松的
-        # 1次开运算 1次闭运算
+    def particle_detection_for_trapped(self,roi_frame,opened_frame,contours,roi_h,TimeStamp):
+        # 仅当唯一面积合格的二值细胞轮廓接触 ROI 下边界时确认捕获。
         try:
             filtered_contours = []
+            minimum_area = self.minArea / 2
             for cnt in contours:
                 # 计算面积
                 area = cv2.contourArea(cnt)
-                if area < (self.minArea/2):
+                if area < minimum_area:
                     continue
                 filtered_contours.append(cnt)
+            trapped = False
+            if len(filtered_contours) == 1 and opened_frame.shape[0] == roi_h:
+                _, y, _, h = cv2.boundingRect(filtered_contours[0])
+                trapped = y + h == roi_h
             if self.get_image_processing_way() == 1:
                 if self.trappedScan_number == 0:
                     self.trappedScan_number += 1
@@ -668,12 +810,12 @@ class ImageProcessor(QObject):
                 else:
                     self.trappedScan_number += 1
 
-                if len(filtered_contours) != 1: #当前帧未发现目标细胞
+                if not trapped: #当前帧尚未确认捕获
                     if self.trappedScan_number >= self.max_trappedScan_number:
-                        self.slot_set_image_processing_way(-1) #结束筛选
                         self.trappedScan_number = 0 #扫描次数归零
                         finish_state = 0         # 0 代表超过最大帧还没发现目标细胞
-                        self.signal_finishROIProcessing.emit(1, finish_state) #发送完成指令
+                        if not self._finish_roi_processing(1, finish_state):
+                            return
                         ROI_para = {}
                         ROI_para["imageProcessing_way"] = 1 # 代表的是 trapped
                         ROI_para["ID_add"]              = 0
@@ -696,10 +838,10 @@ class ImageProcessor(QObject):
                         self.signal_processedROIImage_for_view.emit(ROI_para)
                     # 未超过最大帧数，继续等待下一帧
                 else: #获取到了目标细胞
-                    self.slot_set_image_processing_way(-1) #出现目标后不再筛选，逻辑判断在单片机线程中
                     self.trappedScan_number = 0 #扫描次数归零
                     finish_state   = 1  # capture状态的意思，0-> 未发现目标细胞;1->正好目标细胞
-                    self.signal_finishROIProcessing.emit(1, finish_state)
+                    if not self._finish_roi_processing(1, finish_state):
+                        return
                     end_time = time.perf_counter()  # 记录结束时间
                     algorithm_time = (end_time - self.start_time) * 1e6  # 转换为微秒
                     #发送给UI界面显示ROI的消息
@@ -710,7 +852,7 @@ class ImageProcessor(QObject):
                     ROI_para["interval_time"]       = (TimeStamp - self.first_TimeStamp)*10  #单位ms
                     ROI_para["total_add"]           = 1
                     ROI_para["miss_add"]            = 0
-                    ROI_para["cell_area"]           = area      # 因为只有一个颗粒所以直接用area
+                    ROI_para["cell_area"]           = cv2.contourArea(filtered_contours[0])
                     ROI_para["cell_cX"]             = 0 # 其实不需要
                     ROI_para["cell_cY"]             = 0 # 其实不需要
                     roi_frame_8bit = self.convert_16bit_to_8bit(roi_frame,self.maxGray)
@@ -735,20 +877,21 @@ class ImageProcessor(QObject):
             self.releaseScan_number += 1
         try:
             filtered_contours = []   
+            minimum_area = self.minArea / 3
             for cnt in contours:
                 # 计算面积
                 area = cv2.contourArea(cnt)
-                if area < (self.minArea/3):
+                if area < minimum_area:
                     continue #跳过当前循环进行下一个循环
                 filtered_contours.append(cnt)
 
             if len(filtered_contours) == 0 and self.get_image_processing_way() == 2:
                 # 首先发送trigger信号，其次发送图片和图像处理结果的相关信息
                 # 手动确定是否为目标细胞是在ui线程中控制
-                self.slot_set_image_processing_way(-1)
                 self.releaseScan_number = 0 # 清零计数
                 #发送信号给单片机释放目标细胞
-                self.signal_finishROIProcessing.emit(2,0)  # 2->Release ROI ; 0->没有意义，纯占位
+                if not self._finish_roi_processing(2,0):
+                    return
                 end_time = time.perf_counter()  # 记录结束时间
                 algorithm_time = (end_time - self.start_time) * 1e6  # 转换为微秒
                 #发送给UI界面显示ROI的消息
@@ -776,22 +919,18 @@ class ImageProcessor(QObject):
         except Exception as e:
             print(f"图像分析错误release_ROI: {str(e)}")
 
-    def particle_detection_for_sort(self,roi_frame,opened_frame,contours,TimeStamp):
-        """不使用了，盲推形式"""
-        # capture、sort和collected ROI的细胞应该为悬浮状态
-        # 其中capture需要保证ROI中只能有一个细胞，且细胞的X位置必须大于0.6*roi_x，假设ROI为100*50，X坐标必须大于60，这样吸的时候就不会多吸细胞
-        # capture的筛选条件是最严格的
-        # 未靠近边框
-        # 圆度大于0.75
-        # 长宽比误差为0.3
+    def particle_detection_for_sort(self,roi_frame,opened_frame,contours,TimeStamp, *, invalid_reason=None):
+        """在设定帧数内检测唯一满足面积、圆度和宽高比的细胞。"""
         if self.sortScan_number == 0:
             self.first_TimeStamp = TimeStamp
         try:
             filtered_contours = []   
+            minimum_area = self.minArea * 0.7
+            maximum_area = self.maxArea
             for cnt in contours:
                 # 计算面积 适当放宽
                 area = cv2.contourArea(cnt)
-                if area < (self.minArea * 0.7) or area > self.maxArea:  
+                if area < minimum_area or area > maximum_area:
                     continue #跳过当前循环进行下一个循环
                 # 计算圆度
                 perimeter = cv2.arcLength(cnt, True)
@@ -806,72 +945,57 @@ class ImageProcessor(QObject):
                 if aspect_ratio < 0.7 or aspect_ratio > 1.4:  # 接近正方形
                     continue
                 filtered_contours.append(cnt)
-                # 计算第一个轮廓的中心点
-                centre_0 = cv2.moments(filtered_contours[0])
-                cX_0 = int(centre_0["m10"] / centre_0["m00"])
-                cY_0 = int(centre_0["m01"] / centre_0["m00"])
 
-            if self.get_image_processing_way() == 3:
-                if len(filtered_contours) != 1:
-                    self.sortScan_number += 1  # 扫描帧数+1
-                    if self.sortScan_number >= self.max_sortScan_number:
-                        self.slot_set_image_processing_way(-1)
-                        self.sortScan_number = 0 # 清空扫描帧数
-                        finish_state = 0 # 0,1两个状态. 0->没发现正确的细胞; 1->发现目标细胞
-                        self.signal_finishROIProcessing.emit(3,finish_state)
-                        ROI_para = {}
-                        ROI_para["imageProcessing_way"] = 3             # 代表的是 sort
-                        ROI_para["ID_add"]              = 0
-                        
-                        ROI_para["algorithm_time"]      = 0 # 其实不需要 None
-                        ROI_para["interval_time"]       = (TimeStamp - self.first_TimeStamp)/10  #单位ms
-                        
-                        ROI_para["total_add"]           = 1
-                        ROI_para["miss_add"]            = 1
+            if self.get_image_processing_way() != 3:
+                return
+            token = getattr(self._frame_context, "token", None)
+            session_id = token[0] if token is not None else None
+            count = len(filtered_contours)
+            hit = count == 1
+            if not hit:
+                self.sortScan_number += 1
+                if self.sortScan_number < self.max_sortScan_number:
+                    if invalid_reason is None:
+                        # Only a small ROI is retained, not the full camera buffer.
+                        self._last_valid_sort_frame = (roi_frame.copy(), opened_frame.copy(), count)
+                    return
 
-                        ROI_para["cell_area"]           = 0 # 其实不需要 None
-                        ROI_para["cell_cX"]             = 0 # 其实不需要 None
-                        ROI_para["cell_cY"]             = 0 # 其实不需要 None
-
-                        ROI_para["roi_frame"]           = self.sortROI_noneImage
-                        ROI_para["processed_frame"]     = self.sortROI_noneImage
-                        ROI_para["target_frame"]        = self.sortROI_noneImage
-
-                        ROI_para["processing_state"]    = 0 # 0:miss; 1:ok
-                        
-                        self.signal_processedROIImage_for_view.emit(ROI_para)
-                else: #发现目标细胞
-                    self.slot_set_image_processing_way(-1)
-                    self.sortScan_number = 0 # 清空扫描帧数
-                    # 首先发送trigger信号，其次发送图片和图像处理结果的相关信息
-                    finish_state = 1 #代表成功的找到了目标细胞
-                    self.signal_finishROIProcessing.emit(3,finish_state)
-                    self.totalNumb_sort += 1
-                    end_time = time.perf_counter()  # 记录结束时间
-                    algorithm_time = (end_time - self.start_time) * 1e6  # 转换为微秒
-                    #发送给UI界面显示ROI的消息
-                    ROI_para = {}
-                    ROI_para["imageProcessing_way"] = 3
-                    ROI_para["ID_add"]              = 0 
-
-                    ROI_para["algorithm_time"]      = algorithm_time  # 转换为微秒  这个算法的耗时
-                    ROI_para["interval_time"]       = (TimeStamp - self.first_TimeStamp)/10  #单位ms
-                    
-                    ROI_para["total_add"]           = 1
-                    ROI_para["miss_add"]            = 0
-
-                    ROI_para["cell_area"]           = area      # 因为只有一个 颗粒所以直接用area
-                    ROI_para["cell_cX"]             = cX_0   
-                    ROI_para["cell_cY"]             = cY_0
-
-                    roi_frame_8bit = self.convert_16bit_to_8bit(roi_frame,self.maxGray)
-                    ROI_para["roi_frame"]           = roi_frame_8bit
-                    ROI_para["processed_frame"]     = opened_frame
-                    ROI_para["target_frame"]        = cv2.drawContours(roi_frame_8bit.copy(), filtered_contours, -1, (255,255,255), 1)
-                    ROI_para["processing_state"]    = 1 # 0:miss; 1:ok
-                    self.signal_processedROIImage_for_view.emit(ROI_para)
-                    self.first_TimeStamp = None # 清空第一帧的时间
-
+            # Submit the unchanged decision BEFORE converting pixels for the UI.
+            if not self._finish_roi_processing(3, int(hit)):
+                return
+            self.sortScan_number = 0
+            interval = (TimeStamp - self.first_TimeStamp) / 10
+            self.first_TimeStamp = None
+            last_valid, self._last_valid_sort_frame = self._last_valid_sort_frame, None
+            area = cx = cy = 0
+            note = "命中：唯一合格轮廓"
+            if hit:
+                self.totalNumb_sort += 1
+                contour = filtered_contours[0]
+                moments = cv2.moments(contour)
+                area = cv2.contourArea(contour)
+                cx, cy = int(moments["m10"]/moments["m00"]), int(moments["m01"]/moments["m00"])
+            elif invalid_reason is not None and last_valid is not None:
+                roi_frame, opened_frame, count = last_valid
+                note = f"未命中：末帧{invalid_reason}；显示本轮最后有效帧（{count} 个合格轮廓）"
+            elif invalid_reason is not None:
+                note = f"无有效关键帧：{invalid_reason}"
+            else:
+                note = f"未命中：最后判定帧有 {count} 个合格轮廓"
+            elapsed_us = (time.perf_counter() - self.start_time) * 1e6
+            original = target = None
+            if roi_frame is not None:
+                original = self.convert_16bit_to_8bit(roi_frame, self.maxGray)
+                # A miss has no accepted contour. Never draw rejected candidates as a target.
+                target = (cv2.drawContours(original.copy(), filtered_contours, -1, 255, 1)
+                          if hit else original)
+            self.signal_processedROIImage_for_view.emit({
+                "imageProcessing_way": 3, "session_id": session_id, "keyframe_note": note,
+                "ID_add": 0, "algorithm_time": elapsed_us, "interval_time": interval,
+                "total_add": 1, "miss_add": int(not hit), "processing_state": int(hit),
+                "cell_area": area, "cell_cX": cx, "cell_cY": cy,
+                "roi_frame": original, "processed_frame": opened_frame, "target_frame": target,
+            })
         except Exception as e:
             print(f"图像分析错误sort_ROI: {str(e)}")
 
@@ -915,10 +1039,10 @@ class ImageProcessor(QObject):
             if self.get_image_processing_way() == 4:
                 if len(filtered_contours) == 0:
                     if self.collectedScan_number >= self.max_collectedScan_number:
-                        self.slot_set_image_processing_way(-1)  # 先关闭分析
                         self.collectedScan_number = 0 #扫描次数归零
                         finish_state = 0 #超过扫描次数后还没捕获到目标细胞
-                        self.signal_finishROIProcessing.emit(4,finish_state) 
+                        if not self._finish_roi_processing(4,finish_state):
+                            return
 
                         ROI_para = {}
                         ROI_para["imageProcessing_way"] = 4 # 4: collected
@@ -947,11 +1071,11 @@ class ImageProcessor(QObject):
                             self.signal_closeMissEventVideoSave.emit()
 
                 else: #发现了细胞
-                    self.slot_set_image_processing_way(-1)
                     self.collectedScan_number = 0 #扫描次数归零
                     self.totalNumb_collected   += 1
                     finish_state = 1 #捕获到目标细胞
-                    self.signal_finishROIProcessing.emit(4,finish_state) 
+                    if not self._finish_roi_processing(4,finish_state):
+                        return
                     end_time = time.perf_counter()  # 记录结束时间
                     algorithm_time = (end_time - self.start_time) * 1e6  # 转换为微秒
                     #发送给UI界面显示ROI的消息
@@ -1034,7 +1158,7 @@ class FastCameraThread(QObject):
         self.image_processor.moveToThread(self.imageProcessor_thread)
         #创建采集线程
         self.camera_thread = QThread(self)
-        self.camera_worker = FastCameraWorker(camera_para, self.ring_buffer)
+        self.camera_worker = FastCameraWorker(camera_para, self.ring_buffer, self.image_processor._processing_token)
         self.camera_worker.moveToThread(self.camera_thread)
         #连接信号
         self.camera_worker.signal_triggerReady.connect(self.video_saver.slot_start_save_video) # 保存视频的信号
@@ -1044,7 +1168,7 @@ class FastCameraThread(QObject):
         self.camera_thread.finished.connect(self._on_camera_thread_finished)
 
         self.camera_worker.signal_sendImageProcessorFrame.connect(
-            self.image_processor.slot_basic_image_processor_frame
+            self.image_processor._accept_camera_snapshot, Qt.DirectConnection
         )
 
         self.image_processor.signal_saveMissEventVideo.connect(self.video_saver.slot_start_save_miss_event_video) # 保存missEvent的图像
@@ -1088,6 +1212,7 @@ class FastCameraThread(QObject):
             if self._stop_requested:
                 return self.wait(timeout_ms) if wait else True
             self._stop_requested = True
+        self.image_processor._invalidate_processing()
         self.camera_worker.stop()
         self.camera_thread.quit()
         self._reaper_thread = threading.Thread(

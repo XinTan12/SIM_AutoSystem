@@ -2,7 +2,9 @@ import numpy as np
 import pytest
 import tifffile
 
-from sim_control.finer_tiff import write_finer_import
+from sim_control.finer_tiff import FINER_IMAGING_MODES, finer_imaging_mode, write_finer_import
+from sim_control.illumination_na import illumination_na_from_radius
+from sim_control.models import SUPPORTED_MASK_RADII_MM
 
 
 OPTICS = dict(
@@ -81,6 +83,48 @@ def test_fractional_pixel_sizes_fit_tiff_rational(tmp_path, pixel_nm):
         num, den = f.pages[0].tags[282].value
         assert 0 < num <= 2**32 - 1 and 0 < den <= 2**32 - 1
         assert 10_000_000 * den / num == pytest.approx(pixel_nm, rel=1e-8)
+
+
+@pytest.mark.parametrize("radius", SUPPORTED_MASK_RADII_MM)
+def test_imaging_mode_follows_illumination_na(radius):
+    mode = "2D-SIM-1" if radius <= 1.3 else "2D-SIM-3" if radius <= 1.75 else "TIRF-SIM-2"
+    water = illumination_na_from_radius(radius, "wi_60x")
+    tested = radius in (1.4, 1.75, 2.2)  # NA 0.63, 0.79 and 0.99
+    assert finer_imaging_mode(water, excitation_nm=561, magnification=60, numerical_aperture=1.2) == (mode, tested)
+    # Same label for another wavelength or for the same mask at 100x, but FINER was not tested there.
+    assert finer_imaging_mode(water, excitation_nm=488, magnification=60, numerical_aperture=1.2) == (mode, False)
+    oil = illumination_na_from_radius(radius, "oil_100x")
+    assert finer_imaging_mode(oil, excitation_nm=561, magnification=100, numerical_aperture=1.49) == (mode, False)
+
+
+def test_unknown_illumination_na_keeps_the_former_label():
+    assert finer_imaging_mode(None, excitation_nm=561, magnification=60, numerical_aperture=1.2) == ("2D-SIM-3", False)
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+@pytest.mark.parametrize("mode", FINER_IMAGING_MODES)
+def test_imaging_mode_changes_nothing_but_tag_65000(tmp_path, mode, qualified):
+    a = np.arange(2 * 9 * 3 * 4, dtype=np.uint16).reshape(2, 9, 3, 4)
+    default, labelled = tmp_path / "default.tif", tmp_path / "labelled.tif"
+    write_finer_import(default, a, z_step_um=0.3, qualified_compat=qualified, **OPTICS)
+    write_finer_import(labelled, a, z_step_um=0.3, qualified_compat=qualified, imaging_mode=mode, **OPTICS)
+    with tifffile.TiffFile(default) as f:
+        tag = f.pages[0].tags[65000]
+        assert tag.value == b"2D-SIM-3".ljust(40, b"\0")
+        start = tag.valueoffset
+    before, after = default.read_bytes(), labelled.read_bytes()
+    assert after[start:start + 40] == mode.encode().ljust(40, b"\0")
+    assert after[:start] == before[:start] and after[start + 40:] == before[start + 40:]
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+def test_unknown_imaging_mode_is_rejected_without_a_file(tmp_path, qualified):
+    with pytest.raises(ValueError, match="imaging mode"):
+        write_finer_import(
+            tmp_path / "invalid.tif", np.zeros((9, 2, 2), np.uint16), qualified_compat=qualified,
+            imaging_mode="TIRF-SIM-3", **OPTICS,
+        )
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize("pixel_um", [1e-12, 1e20])

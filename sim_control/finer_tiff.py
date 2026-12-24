@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from fractions import Fraction
-from math import isfinite
+from math import isclose, isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -20,6 +20,42 @@ import tifffile
 
 FINER_IMPORT_FRAMES = 9
 
+# Imaging-mode labels this project writes into TIFF tag 65000. FINER 1.3.9a
+# ships one default stripe position per label (Defaults/*_PriorParameters.cfg).
+# Judging by our trials it only looks for the stripes around that position, so
+# the label has to suit the illumination NA. The defaults scale with
+# magnification; on a 60x objective they equal NA 0.60 (2D-SIM-1),
+# 0.67 (2D-SIM-3) and 0.87 (TIRF-SIM-2).
+FINER_IMAGING_MODES = ("2D-SIM-1", "2D-SIM-3", "TIRF-SIM-2")
+DEFAULT_FINER_IMAGING_MODE = "2D-SIM-3"
+
+
+def finer_imaging_mode(
+    illumination_na: float | None, *, excitation_nm: int, magnification: float, numerical_aperture: float,
+) -> tuple[str, bool]:
+    """Return the label for an illumination NA, and whether FINER was tested there.
+
+    Ten FINER trials (561 nm, 60x/NA 1.2, December 2026) found the right stripes
+    when the real NA was between 0.08 below and 0.12 above the label's default,
+    and wrong ones from 0.15 above or 0.24 below. The limits lie between the
+    mask radii 1.3/1.4 mm and 1.75/1.8 mm. Above about NA 1.0 (60x) no label is
+    close enough, so FINER will probably still fail. An unknown NA keeps the
+    label that used to be written for every file.
+    """
+    if illumination_na is None:
+        return DEFAULT_FINER_IMAGING_MODE, False
+    na_at_60x = illumination_na * 60 / magnification
+    if na_at_60x < 0.61:
+        mode = "2D-SIM-1"
+    elif na_at_60x < 0.80:
+        mode = "2D-SIM-3"
+    else:
+        mode = "TIRF-SIM-2"
+    tested = (excitation_nm, magnification, numerical_aperture) == (561, 60, 1.2) and any(
+        isclose(illumination_na, na, abs_tol=1e-6) for na in (0.63, 0.7875, 0.99)
+    )
+    return mode, tested
+
 
 def _text_tag(code: int, value: str, length: int = 40):
     encoded = value.encode("ascii")
@@ -27,6 +63,12 @@ def _text_tag(code: int, value: str, length: int = 40):
         raise ValueError(f"Value too long for TIFF tag {code}")
     # TIFF type 7 (UNDEFINED), the type used by the validated import copy.
     return code, 7, length, encoded.ljust(length, b"\0"), True
+
+
+def _imaging_mode_tag(imaging_mode: str):
+    if imaging_mode not in FINER_IMAGING_MODES:
+        raise ValueError(f"Unsupported FINER imaging mode: {imaging_mode!r}")
+    return _text_tag(65000, imaging_mode)
 
 
 def _positive_integer(value: int, field: str) -> int:
@@ -48,6 +90,7 @@ def write_finer_import(
     qualified_compat: bool = False,
     acquisition_info: str | None = None,
     page_datetimes=None,
+    imaging_mode: str = DEFAULT_FINER_IMAGING_MODE,
 ) -> None:
     """Write a fully staged, exclusive FINER import copy.
 
@@ -76,7 +119,7 @@ def write_finer_import(
         excitation_nm=excitation_nm, emission_nm=emission_nm, magnification=magnification,
         numerical_aperture=numerical_aperture, pixel_size_xy_um=pixel_size_xy_um, z_step_um=z_step_um,
         qualified_compat=qualified_compat, acquisition_info=acquisition_info,
-        page_datetimes=page_datetimes,
+        page_datetimes=page_datetimes, imaging_mode=imaging_mode,
     )
 
 
@@ -95,6 +138,7 @@ def write_finer_import_pages(
     qualified_compat: bool = False,
     acquisition_info: str | None = None,
     page_datetimes=None,
+    imaging_mode: str = DEFAULT_FINER_IMAGING_MODE,
 ) -> None:
     """Exclusively publish either a qualified or legacy FINER import copy.
 
@@ -115,6 +159,7 @@ def write_finer_import_pages(
                     magnification=magnification, numerical_aperture=numerical_aperture,
                     pixel_size_xy_um=pixel_size_xy_um, z_step_um=z_step_um,
                     acquisition_info=acquisition_info, page_datetimes=page_datetimes,
+                    imaging_mode=imaging_mode,
                 )
                 stage.close()
                 if os.name == "nt":
@@ -153,7 +198,7 @@ def write_finer_import_pages(
     # Basic importer selector, not a vendor encoding or a native-save marker.
     lines.append("info=0")
     tags = [
-        _text_tag(65000, "2D-SIM-3"),
+        _imaging_mode_tag(imaging_mode),
         _text_tag(65005, str(ex)),
         _text_tag(65037, str(mag)),
         _text_tag(65052, f"{em}/-1"),
@@ -270,6 +315,7 @@ def write_finer_compatible_stage(
     z_step_um: float | None = None,
     acquisition_info: str | None = None,
     page_datetimes=None,
+    imaging_mode: str = DEFAULT_FINER_IMAGING_MODE,
 ) -> None:
     """Write one phase-major raw SIM stack into an EMPTY, caller-owned stage.
 
@@ -321,7 +367,7 @@ def write_finer_compatible_stage(
     # arbitrary 65107, and no opaque info string from a different image.
     # Empty / sentinel fields below are the tested plain-format defaults.
     tags = [
-        _text_tag(65000, "2D-SIM-3"),
+        _imaging_mode_tag(imaging_mode),
         _text_tag(65005, str(ex)),
         _text_tag(65008, "0"),
         _text_tag(65009, FINER_COMPAT_FORMAT_VERSION),

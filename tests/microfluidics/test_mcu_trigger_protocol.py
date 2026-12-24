@@ -27,6 +27,7 @@ class _FakeSerialPort:
 
     def write(self, frame):
         self.writes.append(bytes(frame))
+        return len(frame)
 
     def flush(self):
         self.flush_count += 1
@@ -66,46 +67,32 @@ class MCUTriggerProtocolTests(unittest.TestCase):
         self.assertEqual(worker.MCUSerialPort.writes, [])
         single_shot.assert_called_once()
 
-    def test_release_sort_sends_release_then_release_sort(self):
+    def test_manual_combined_release_sort_is_not_exposed(self):
+        worker = MCUTriggerWorker()
+        self.assertFalse(hasattr(worker, "slot_btn_triggerReleaseSort"))
+        self.assertFalse(hasattr(worker, "signal_btn_triggerReleaseSort_finish"))
+        self.assertTrue(hasattr(worker, "slot_btn_rinseChannelReleaseSort"))
+
+    def test_manual_release_sends_only_configured_release_pulse(self):
         worker = MCUTriggerWorker()
         worker.MCUSerialPort = _FakeSerialPort()
         worker.releaseTime = 10
-        worker.releaseSortTime = 3
-        worker.send_data_releaseSort = MCUTriggerWorker._mcu_frame(MCU_CMD_RELEASE_SORT, 3)
-
+        worker.send_data_release = worker._mcu_frame(MCU_CMD_RELEASE, 10)
         callbacks = []
 
-        def _capture_timer(_delay_ms, _timer_type, callback):
-            callbacks.append(callback)
+        def capture_timer(delay_ms, _timer_type, callback):
+            callbacks.append((delay_ms, callback))
 
-        with mock.patch("control_wangbo.MCUTriggerThread.QTimer.singleShot", side_effect=_capture_timer):
-            worker.slot_btn_triggerReleaseSort()
-            self.assertEqual(worker.MCUSerialPort.writes, [bytes([0xFB, 13])])
+        with mock.patch("control_wangbo.MCUTriggerThread.QTimer.singleShot", side_effect=capture_timer):
+            worker.slot_btn_triggerRelease()
+            self.assertEqual(worker.MCUSerialPort.writes, [bytes([0xFB, 10])])
             self.assertEqual(len(callbacks), 1)
-            callbacks.pop(0)()
+            delay, finish = callbacks.pop()
+            self.assertEqual(delay, 10)
+            finish()
 
-        self.assertEqual(worker.MCUSerialPort.writes, [bytes([0xFB, 13]), bytes([0xF3, 3])])
-        self.assertEqual(len(callbacks), 1)
-
-    def test_release_sort_long_release_uses_continuous_until_release_sort_preempts(self):
-        worker = MCUTriggerWorker()
-        worker.MCUSerialPort = _FakeSerialPort()
-        worker.releaseTime = 250
-        worker.releaseSortTime = 10
-        worker.send_data_releaseSort = MCUTriggerWorker._mcu_frame(MCU_CMD_RELEASE_SORT, 10)
-
-        callbacks = []
-
-        def _capture_timer(_delay_ms, _timer_type, callback):
-            callbacks.append(callback)
-
-        with mock.patch("control_wangbo.MCUTriggerThread.QTimer.singleShot", side_effect=_capture_timer):
-            worker.slot_btn_triggerReleaseSort()
-            self.assertEqual(worker.MCUSerialPort.writes, [bytes([0xFB, 0xFF])])
-            callbacks.pop(0)()
-
-        self.assertEqual(worker.MCUSerialPort.writes, [bytes([0xFB, 0xFF]), bytes([0xF3, 10])])
-        self.assertEqual(len(callbacks), 1)
+        self.assertEqual(worker.MCUSerialPort.writes, [bytes([0xFB, 10])])
+        self.assertEqual(callbacks, [])
 
 
 if __name__ == "__main__":

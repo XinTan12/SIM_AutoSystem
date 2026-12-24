@@ -87,11 +87,11 @@ def test_template_is_v25_without_bom_and_has_every_top_level_key():
     assert json.dumps(app_config_to_dict(config), sort_keys=True) == json.dumps(raw, sort_keys=True)
 
 
-def test_template_system_settings_are_exactly_the_51_settings_in_table_order():
+def test_template_system_settings_are_exactly_the_57_settings_in_table_order():
     settings = template_raw()["system_settings"]
 
     assert list(settings) == [spec.key for spec in MICROFLUIDICS_SETTINGS]
-    assert len(settings) == 51
+    assert len(settings) == 57
     for key in (*SIM_CAMERA_LEGACY_KEYS, *SAVE_PATH_LEGACY_KEYS, "sim_control", "spb_sCMOS_displayGray_max"):
         assert key not in settings
     # 值都是检查后原样的值（检查不改任何一项的值或类型）。

@@ -93,10 +93,28 @@ class UiRegressionTests(unittest.TestCase):
         self.assertFalse(hasattr(ui, "grp_collectedCellsROI_2"))
         self.assertFalse(hasattr(ui, "grp_sortROIView_2"))
         self.assertFalse(hasattr(ui, "groupBox_2"))
-        self.assertFalse(hasattr(ui, "grp_sortROI"))
-        self.assertFalse(hasattr(ui, "grp_sortROIView"))
-        self.assertFalse(hasattr(ui, "spb_sortROI_X"))
-        self.assertFalse(hasattr(ui, "btn_sortROI_view"))
+        self.assertTrue(hasattr(ui, "grp_sortROI"))
+        self.assertTrue(hasattr(ui, "grp_sortROIView"))
+        self.assertTrue(hasattr(ui, "spb_sortROI_X"))
+        self.assertTrue(hasattr(ui, "btn_sortROI_view"))
+        self.assertTrue(ui.grp_triggerControl.isAncestorOf(ui.btn_autoSort))
+        self.assertFalse(ui.btn_autoSort.isEnabled())
+        self.assertTrue(ui.grp_sortROI.isAncestorOf(ui.lb_autoSortStatus))
+        self.assertTrue(ui.grp_triggerControl.isAncestorOf(ui.spb_triggerSort_time))
+        self.assertFalse(ui.grp_sortROI.isAncestorOf(ui.spb_triggerSort_time))
+        self.assertIs(ui.gridLayout.itemAtPosition(4, 0).widget(), ui.spb_triggerSort_time)
+        self.assertIs(ui.gridLayout.itemAtPosition(4, 1).widget(), ui.btn_autoSort)
+        self.assertEqual(ui.gridLayout.rowCount(), 5)
+        self.assertFalse(hasattr(ui, "btn_triggerReleaseSort"))
+        self.assertFalse(hasattr(ui, "spb_triggerReleaseSort_time"))
+        self.assertFalse(hasattr(ui, "lb_triggerSort_time"))
+        self.assertEqual(ui.spb_triggerSort_time.toolTip(), "Sort Pulse (ms)")
+        self.assertEqual(ui.spb_triggerSort_time.accessibleName(), "Sort Pulse (ms)")
+        self.assertEqual(ui.spb_triggerSort_time.minimum(), 1)
+        self.assertEqual(ui.spb_triggerSort_time.maximum(), 254)
+        self.assertEqual(ui.spb_triggerSort_time.singleStep(), 1)
+        self.assertEqual(ui.spb_triggerSort_time.value(), 1)
+        self.assertEqual(ui.spb_triggerSort_time.decimals(), 0)
 
         # 3) 收集所有 QLabel/QPushButton/QGroupBox 文本，做"不应出现 / 应出现"集合断言。
         texts = {
@@ -120,8 +138,10 @@ class UiRegressionTests(unittest.TestCase):
         self.assertNotIn("Save (sCMOS)", all_text)
         self.assertNotIn("#Pre_T", all_text)
         self.assertNotIn("#Post_T", all_text)
-        self.assertNotIn("Sort ROI", all_text)
-        self.assertNotIn("Sort ROI View", all_text)
+        self.assertIn("Sort ROI", all_text)
+        self.assertIn("Sort ROI View", all_text)
+        self.assertIn("Auto Sort", all_text)
+        self.assertNotIn("Rel+Sort", all_text)
 
         # 5) 微流控表单自己的文字必须出现：Fast Camera 各 ROI 的 Width/Height、视频保存区的
         #    Save/Pre_T/Post_T（搬家前就在微流控那一列和隐藏区里）。新 SIM 相机/SLM 文字随 SIM 控件
@@ -160,7 +180,7 @@ class UiRegressionTests(unittest.TestCase):
             ui.spb_triggerCapture_time,
             ui.spb_triggerFunction_time,
             ui.spb_triggerRelease_time,
-            ui.spb_triggerReleaseSort_time,
+            ui.spb_triggerSort_time,
         ]
         for spinbox in trigger_time_spinboxes:
             with self.subTest(trigger_time_spinbox=spinbox.objectName()):
@@ -215,6 +235,7 @@ class UiRegressionTests(unittest.TestCase):
             (ui.grp_releaseROI, ui.grp_captureROIView),
             (ui.grp_captureROI, ui.grp_releaseROIView),
             (ui.grp_trappedROI, ui.grp_trappedROIView),
+            (ui.grp_sortROI, ui.grp_sortROIView),
             (ui.grp_collectedCellsROI, ui.grp_collectedROIView),
         ):
             self.assertTrue(panel.isAncestorOf(settings), settings.objectName())
@@ -222,6 +243,25 @@ class UiRegressionTests(unittest.TestCase):
             self.assertTrue(settings.rect().contains(QtCore.QRect(
                 view.mapTo(settings, QtCore.QPoint()), view.size(),
             )), view.objectName())
+        trapped, sort, save, experiment = (
+            QtCore.QRect(group.mapTo(panel, QtCore.QPoint()), group.size())
+            for group in (ui.grp_trappedROI, ui.grp_sortROI, ui.grp_videoSave, ui.groupBox)
+        )
+        self.assertEqual(trapped.left(), sort.left())
+        self.assertLess(trapped.bottom(), sort.top())
+        self.assertLess(sort.right(), save.left())
+        self.assertEqual(sort.top(), save.top())
+        self.assertEqual(save.left(), experiment.left())
+        self.assertEqual(save.width(), experiment.width())
+        self.assertLess(save.bottom(), experiment.top())
+        self.assertLessEqual(abs(experiment.bottom() - sort.bottom()), 1)
+        self.assertGreaterEqual(ui.pte_experiment_infomation.height(), 45)
+        for control in ui.groupBox.findChildren((QtWidgets.QPlainTextEdit, QtWidgets.QPushButton)):
+            rect = QtCore.QRect(control.mapTo(ui.groupBox, QtCore.QPoint()), control.size())
+            self.assertTrue(control.isVisible())
+            self.assertTrue(ui.groupBox.rect().contains(rect), control.objectName())
+        self.assertTrue(ui.grp_videoSave.isAncestorOf(ui.btn_enterSaveModel))
+        self.assertTrue(ui.groupBox.isAncestorOf(ui.btn_saveExperimentInfo))
 
     def test_flow_rate_detection_widgets_removed(self):
         """Flow Rate Detection ROI 模块已整体删除：相关控件与分隔线均不存在。"""

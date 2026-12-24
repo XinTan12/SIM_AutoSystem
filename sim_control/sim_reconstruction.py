@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from contextlib import contextmanager
 from functools import wraps
@@ -169,7 +170,12 @@ def _load_backend() -> Any:
         if module_dir_str not in sys.path:
             sys.path.insert(0, module_dir_str)
         try:
-            backend = importlib.import_module(_BACKEND_MODULE)
+            # 必须在临时线程里导入，不能直接在调用线程里导入。PyTorch（pybind11）首次导入时，会把当时的 Python 线程
+            # 状态记在那个线程自己的存储里。重建线程是 QThread：每个槽函数返回后这份状态就被销毁，记录却还在，下一个
+            # 槽函数再用 PyTorch，整个界面就会卡死（拿着 GIL 等 GIL）或崩溃。临时线程结束时，它的记录随线程一起消失，
+            # 不影响别的线程。pybind11 3.0.2 修了这个问题（PR #5870），但 PyTorch 2.12.0 带的是 3.0.1。
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="load-recon-backend") as pool:
+                backend = pool.submit(importlib.import_module, _BACKEND_MODULE).result()
         except ModuleNotFoundError as exc:
             missing = exc.name or str(exc)
             raise RuntimeError(
@@ -181,6 +187,12 @@ def _load_backend() -> Any:
             raise RuntimeError(
                 "Failed to import the SIM Wiener reconstruction backend "
                 f"({_BACKEND_MODULE}). Underlying error: {exc}."
+            ) from exc
+        except OSError as exc:  # PyTorch 的 DLL 加载失败，常见原因是系统没有 C++ 运行库或版本太旧。
+            raise RuntimeError(
+                "Failed to load the PyTorch DLLs for SIM Wiener reconstruction. For WinError 1114, 126 or 127, install "
+                "the latest Microsoft Visual C++ v14 Redistributable (x64), then restart this program. "
+                f"Underlying error: {exc}"
             ) from exc
 
         missing_attrs = [name for name in _REQUIRED_BACKEND_ATTRS if not hasattr(backend, name)]

@@ -58,6 +58,8 @@ def legacy_params_file() -> dict:
     values, errors = parse_microfluidics_settings({})
     assert errors == []
     params = dict(values)
+    for key in ("spb_sortROI_X", "spb_sortROI_Y", "spb_sortROI_width", "spb_sortROI_height", "spb_triggerSort_time", "spb_sortFrames"):
+        params.pop(key)
     params["spb_triggerSort_time"] = params.pop("spb_triggerReleaseSort_time")
     params.update(
         {
@@ -85,7 +87,7 @@ def test_save_path_keys_match_the_schema():
 
 
 def test_microfluidics_keys_and_old_names_do_not_overlap_the_shared_groups():
-    assert len(MICROFLUIDICS_SETTINGS) == 51
+    assert len(MICROFLUIDICS_SETTINGS) == 57
     shared = {
         LEGACY_SIM_SECTION_KEY,
         *LEGACY_SIM_CAMERA_KEYS,

@@ -77,3 +77,8 @@ def test_optics_sanitization_preserves_good_fields_and_rejects_invalid():
         "lateral_pixel_size_um": None, "objective_id": None, "mode": "2D-SIM-3",
         "immersion": "Water",
     }
+    good = {"illumination_na": 0.99, "finer_mode_tested": True}
+    assert sanitized_sim9_optics(good) == good
+    assert sanitized_sim9_optics({"illumination_na": float("nan"), "finer_mode_tested": "yes"}) == {
+        "illumination_na": None, "finer_mode_tested": False,
+    }

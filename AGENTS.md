@@ -17,7 +17,7 @@
 ## 环境与启动
 
 - 当前仓库根目录以本地实际工作区为准；本机当前工作区为 `E:\Intelligent_SR\SIM_AutoSystem`。
-- 每套系统只有一个配置文件，都是本机文件（不入库，`.gitignore` 忽略），两者互不影响：微流控 `systems/microfluidics/config/sim_control_config.json`，FLM `systems/flm/config/sim_control_config.json`。仓库只留微流控的默认模板 `systems/microfluidics/config/sim_control_config.default.json`（首次启动确认后用它新建；FLM 没有模板，用代码默认值）和只作字段参考的 production 示例（不要整份复制成本机配置）。配置 schema v25 起含 `save`（保存文件夹、后缀、起始号、下一个号）和 `system_settings`（系统专用参数：微流控那 51 项界面参数，FLM 为空）两段；不再有 `lastConfiguration.json`。两套共用的 `patterns/repzpro_presets/repzpro_*.ini` 是图案生成模板，不是系统运行配置。
+- 每套系统只有一个配置文件，都是本机文件（不入库，`.gitignore` 忽略），两者互不影响：微流控 `systems/microfluidics/config/sim_control_config.json`，FLM `systems/flm/config/sim_control_config.json`。仓库只留微流控的默认模板 `systems/microfluidics/config/sim_control_config.default.json`（首次启动确认后用它新建；FLM 没有模板，用代码默认值）和只作字段参考的 production 示例（不要整份复制成本机配置）。配置 schema v25 起含 `save`（保存文件夹、后缀、起始号、下一个号）和 `system_settings`（系统专用参数：微流控那 57 项界面参数，FLM 为空）两段；不再有 `lastConfiguration.json`。两套共用的 `patterns/repzpro_presets/repzpro_*.ini` 是图案生成模板，不是系统运行配置。
 - 从旧布局更新的机器（旧设置在拆分前的 `config/sim_control_config.json` + `control_wangbo/lastConfiguration.json`，或拆分后受跟踪的那两份）要先用迁移命令导入旧设置，步骤见 README；启动检查不再自动搬文件。
 - SIM 侧统一使用根目录 `.venv` 作为 Python 环境。
 - 不依赖 `control_wangbo` 目录里的旧 `.venv`；该旧环境不属于当前主流程。
@@ -143,7 +143,7 @@
 
 - `sim_control/`：SIM 侧主开发区、两套系统共用的核心，包含 GUI、采集控制、波形生成、预览、适配器、配置读写、数据模型和占位 pipeline；其中 `sim_control/main_window/` 是两套共用的 SIM 主界面 `SimMainWindow`（SIM 面板表单是 `sim_control/sim_main_panel.ui`）。`reconstruction/`、`patterns/`、`z-scan/`、`tools/` 与 `patterns/repzpro_presets/repzpro_*.ini` 也是两套共用。
 - `systems/`：按系统划分的入口与专用代码。顶层四个文件两套共用：`systems/__init__.py` 是系统登记表（每套系统的 key、显示名、配置路径、默认模板路径、启动脚本、红光波长），`systems/startup.py` 是启动前检查（纯函数、不依赖 Qt），`systems/launcher.py` 是 Qt 启动流程，`systems/migrate_settings.py` 是导入旧设置的迁移命令（不导入 PyQt5、启动流程或 `control_wangbo`）；只属于某套系统的放 `systems/<key>/`。
-- `systems/microfluidics/`：SIM-Microfluidics 专用。`app.py` 是微流控入口；`settings_schema.py` 是微流控 51 项参数的参数表和检查（不依赖 Qt、`control_wangbo` 和硬件库，启动检查和迁移命令在建窗口之前就用它；上下限与 `CellSorting_ui.ui` 有测试比对）；`config/` 放本机配置 `sim_control_config.json`（不入库）、默认模板 `sim_control_config.default.json` 和 production 示例；`control_wangbo/` 是队友历史微流控控制代码与微流控集成主界面（`main.py` 的 `MainWindow` 继承 `SimMainWindow`，再加上微流控那一列），默认只读，除非用户明确要求，否则不要修改。
+- `systems/microfluidics/`：SIM-Microfluidics 专用。`app.py` 是微流控入口；`settings_schema.py` 是微流控 57 项参数的参数表和检查（不依赖 Qt、`control_wangbo` 和硬件库，启动检查和迁移命令在建窗口之前就用它；上下限与 `CellSorting_ui.ui` 有测试比对）；`config/` 放本机配置 `sim_control_config.json`（不入库）、默认模板 `sim_control_config.default.json` 和 production 示例；`control_wangbo/` 是队友历史微流控控制代码与微流控集成主界面（`main.py` 的 `MainWindow` 继承 `SimMainWindow`，再加上微流控那一列），默认只读，除非用户明确要求，否则不要修改。
 - `systems/flm/`：SIM-FLM 专用。`app.py` 是 FLM 入口，主窗口是共用的 `SimMainWindow`；`config/` 放本机生成、不入库的 FLM 配置；FLM 专用代码以后放这里。
 - `sim_control/sim_acquisition_app.py`：独立 SIM 采集 GUI 启动入口，用于单独调试 SIM 采集链路；`--config` 必填。
 - `start_mf.cmd` / `start_flm.cmd`：两套系统的 Windows 启动脚本。
@@ -166,6 +166,7 @@ waveform.py                NI USB-6423 DAQ 波形生成与打包
 controller.py              采集控制器（QThread worker 模式）
 preview.py                 live 预览（线程安全最新帧快照 + QTimer 主线程轮询）
 pipeline.py                占位重建/特征/决策 pipeline
+cpp_runtime.py             导入 PyQt5 之前先加载系统的 msvcp140.dll，GUI 进程里才能用 PyTorch
 gui.py                     SimControlWindow（独立 SIM 采集 GUI）+ 主界面复用的 DAQ 线位下拉 helper
 summary.py                 SIM 设置摘要文本生成
 sim_camera_presets.py      相机 ROI 预设与对齐工具
@@ -185,9 +186,11 @@ legacy_settings.py         不依赖 Qt 的旧格式识别和候选设置解析�
 - 依赖只能由系统专用代码指向共用核心：`sim_control/` 不得 import `systems` 或 `control_wangbo`；`tests/` 根目录的测试不得 import 系统专用代码（`control_wangbo`、`systems.microfluidics`、`systems.flm`），这类测试放 `tests/microfluidics/` 或 `tests/flm/`。两条都有边界测试钉住。
 - `control_wangbo` 只用这一个顶层名 import（入口和 `tests/microfluidics/__init__.py` 会把 `systems/microfluidics` 加进 `sys.path`），不要写 `systems.microfluidics.control_wangbo.*`；入口模块只用 `systems.<key>.app` 这个名字。否则同一模块会被加载两份。
 - 集成主界面的所有图形入口必须经 `systems/<key>/app.py` 与启动前检查（`systems/startup.py`）：`.cmd` 用 `-m systems.<key>.app` 启动，直接运行 `main.py` 也委托给微流控入口；新增入口照此办理。检查必须在 import/创建主窗口、枚举硬件之前完成，只看本系统自己的配置文件（另一套系统的文件存在、损坏或红光不同都不影响）：不存在就弹确认（选“是”用模板或代码默认值新建）；存在就严格读取（不补默认值之前查：无 BOM、`config_version` 为 25 或微流控 AOTF 的 26、`system` 非空且与入口相符、顶层键和各段结构与字段类型齐全、整数字段在 32 位有符号范围内（界面控件只收 32 位；存图的“下一个号”不交给控件，不受这条限制）、`save` 段合法；微流控的 `system_settings` 还要过参数表，其中交给控件的整数同样限 32 位），版本小于 25 拒绝并提示先运行迁移命令，大于 26 提示先更新代码。拒绝启动或用户在确认框选“否”时不写任何文件。窗口用启动流程读好的那份配置，不再自己读。独立 SIM 采集 GUI（`sim_control.sim_acquisition_app`）属于 `sim_control/`，不经启动前检查，靠必填的 `--config` 显式指定配置并同样严格读取；指向的文件不存在时报错退出，不新建配置。
+- GUI 进程里用 PyTorch 有两条前提。① 图形入口第一次导入 PyQt5 之前，要先调用 `sim_control/cpp_runtime.py` 的 `preload_system_msvcp140()`（现在由 `systems/launcher.py` 和 `sim_control/sim_acquisition_app.py` 调用，新增入口照此办理），否则 PyQt5 自带的旧运行库会让 PyTorch 报 WinError 1114。② PyTorch 和重建引擎只经 `sim_reconstruction._load_backend()` 导入，它在临时线程里导入；有边界测试钉住。不要在 QThread 的槽函数里直接导入 PyTorch：它会记住导入时那个线程的 Python 状态，而这份状态在槽函数返回后就被销毁，之后再用会让整个界面卡死或崩溃。
 - 系统身份与红光分工：配置顶层字段 `system`（`microfluidics`/`flm`，schema v24 新增）决定用哪套入口、配置和以后的系统专用代码；`red_laser_nm` 仍只决定第四路红光波长。对应关系固定为 638 = 微流控、647 = FLM。正式配置（v25 / v26）必须写明 `system`；只有迁移命令和 Load 读旧版配置时，没有 `system` 才按红光推断（647 → `flm`，其余 → `microfluidics`）。配置身份或红光与入口不符时拒绝启动或加载；新建配置前仍需“是/否”确认。
 - 同一份配置只允许一个程序写：主界面（启动流程在启动检查之前拿）、独立 SIM 采集 GUI、迁移命令 `--write`、Save 导出写目标文件时，都持有按配置文件规范化路径（`realpath`）命名的 Windows 互斥量（`sim_control/config_lock.py`，`Global\` 命名空间、不建文件，进程退出自动释放）；拿不到就拒绝。配置路径只在拿锁时解析一次链接，记下真实路径（`ConfigLock.path`）；之后启动检查的读取和新建、交给窗口和写盘线程的路径、迁移命令和 Save 导出的核对与写入都只用这个固定路径（独立 SIM 采集 GUI 启动时同样只解析一次），底层写入不再解析链接，所以经链接打开的配置写回真实文件、链接本身不被替换；固定路径在运行期间变成符号链接时写入报错（每次替换前都复查），不跟随也不替换；读固定路径（启动检查、新建后读回、独立 GUI 的 Load Config、迁移命令拿锁后的核对和读回、Save 导出锁内读身份）也不跟随末级链接，是链接就拒绝。迁移命令拿锁后还要确认目标仍是预览时那个文件、两份备份都不是它。主界面对本系统配置的写入一律经后台写盘线程（`sim_control/config_writer.py`）：界面线程只交内存快照，不做同步磁盘 I/O；关窗时只提交一次最终快照并封口，写成、写盘线程退出之后才释放互斥量；最终快照写失败时弹非模态窗，只有“重试”和“不保存，直接关闭”（硬件已经收尾，不提供取消关闭）。Save 导出不能覆盖另一套系统的本机配置：按路径（入口工厂把另一套系统的本机配置路径交给窗口，`sim_control` 不 import `systems`）和按文件里已有的 `system` 两道检查。
 - 关窗一开始（`_sim_stage_position_closing` 置位）所有会开始新任务的入口都拒绝：采集、预览、找样品、设备连接和刷新、DAQ 测试和刷新、Z-Scan、LED、Load/Save，以及微流控向单片机派发操作指令的入口和高速相机录像、截图、背景提取、保存实验信息、导出 ROI 数据等入口；停止、关闭类分支照常。关窗前已拍到的 ROI 图像在写盘线程池关掉（`_close_system_final`）之前照常写，之后再到的只记日志丢弃。新增入口照此办理。
+- 微流控自动捕获与自动分选的授权相互独立：Run Single / Run Continue 发 Capture 后等待 Trapped ROI 结果，随后保持细胞、等待人工处理。Trapped 确认须有唯一面积合格的二值细胞轮廓接触指定 ROI 下边界。只有操作员明确点击 Sort ROI 模块的 Auto Sort 才对当前保持细胞启动自动分选，依序执行 Release ROI 检查、定时 Release（`0xFB`）完整提交并排空主机发送队列后立即开启 Sort ROI 检测（不等 Release 名义脉宽结束），命中后立即发送定时 Sort（`0xF7`，`spb_triggerSort_time`，单位 ms），Sort 名义脉宽结束后进入 Collected ROI。Release 尚在名义窗口时收到 F7 可能由固件替换而非叠加阀状态，禁止将主机串口排空视为固件或阀 ACK；两条已发送指令的名义定时窗口都结束前保持界面互斥，失败状态不得被较早定时器覆盖。Sort ROI miss 停止检测并等已发脉冲名义窗口结束，不发 Sort、不自行捕获下一枚细胞；人工 Release 保持独立。按当前自动会话和处理阶段过滤旧识别结果、重复结果和定时回调，停止或关窗后不得开启后续自动脉冲。
 - DAQ 线位以配置为准：controller 建好时就用配置里的线位；建 controller 时赋值失败、Load 收尾或补同步没能让 controller 与配置一致时进入“DAQ 未同步”，会按 controller 线位出光或输出 TTL 的入口（找样品、宽场、正式采集）都拒绝；DAQ Refresh 是重试入口，之后某次 Load 收尾时两边已经一致也会退出；补同步没做完时 DAQ 线位和设备改动一律还原，补同步成功后只有当前 controller 与当前配置一致才退出，否则按当前配置再同步；配置快照的 DAQ 段一律取配置，不从下拉框回读。 DAQ 页打开及 Refresh 只读枚举实际支持的 port0 输出，回填保留候选项；验证和应用成功后才提交用户改动，发现设备不自动换卡。
 - 存图编号不倒退、不覆盖：SIM9 原图先写临时文件再独占改名，撞名改存 `_2`、`_3`…（单帧和 Z-stack 撞名照旧拒绝）；“下一个号”在启动、Load、换文件夹时按文件夹里实际文件的最大号和本次运行已预留的号往后调；当前文件夹还在核对或读不了时，不开始任何会存图的采集（读不了时每次被拒绝都重扫，核对中的扫描超过 30 秒也重扫；重扫沿用被重扫那次的编号代次，之后手动改过起始号的只更新核对状态、不改号）。
 - NI USB-6423 规范接线固定为：`slm_enable=0, slm_trigger=1, slm_finish=2, camera_trigger=8, laser_405=9, laser_488=10, laser_561=11, laser_red=12`。第四路红光 DAQ 角色键为中性 `laser_red_line`（物理 line 12，与波长数字解耦）。

@@ -59,7 +59,7 @@ SIM_AutoSystem/
 │  ├─ migrate_settings.py    迁移命令：把旧布局的设置导入本系统的本机配置（python -m systems.migrate_settings）
 │  ├─ microfluidics/         SIM-Microfluidics
 │  │  ├─ app.py              微流控入口
-│  │  ├─ settings_schema.py  微流控 51 项界面参数的参数表和检查
+│  │  ├─ settings_schema.py  微流控 57 项界面参数的参数表和检查
 │  │  ├─ control_wangbo/     历史微流控控制代码与微流控主界面（默认只读）
 │  │  └─ config/             本机配置 sim_control_config.json（不入库）、默认模板 sim_control_config.default.json、
 │  │                         production 示例（只作字段参考）；模板和示例受 git 跟踪
@@ -91,6 +91,8 @@ SIM_AutoSystem/
 - `opencv-python`
 - `pandas`
 - `matplotlib`
+
+在线重建和离线 Wiener 重建还要用 PyTorch 和 SciPy（不在 `requirements.txt` 里，要另外安装）。PyTorch 需要系统装有较新的 Microsoft Visual C++ v14 运行库（x64，不低于 14.42，14.44 实测可用；[微软下载链接](https://aka.ms/vc14/vc_redist.x64.exe)）。运行库太旧时界面照常启动，但重建会报 `WinError 1114`。
 
 建议在仓库根目录执行：
 
@@ -183,8 +185,8 @@ start_flm.cmd
 两个入口在创建主窗口、枚举硬件之前，先检查本系统自己的那一份配置文件（微流控 `systems/microfluidics/config/sim_control_config.json`，FLM `systems/flm/config/sim_control_config.json`）。另一套系统的文件存在、损坏或红光不同，都不影响本系统启动：
 
 - 配置文件不存在：先弹“是/否”确认，选“是”才新建（微流控用模板 `sim_control_config.default.json`，FLM 用代码默认值）。这台机器如果原来有设置，应该选“否”，先用迁移命令导入（见下面的更新步骤）。
-- 配置文件存在：严格读取，不补默认值。开头带 BOM、不是合法 JSON、`system` 缺失或与入口不符、字段缺失或类型不对、`save` 段不合法（微流控还要过 51 项界面参数 `system_settings` 的检查），都拒绝启动，弹窗里逐条写原因和处理办法。
-- `config_version` 必须正好是 25：小于 25（旧版配置，或误复制的 production 示例）拒绝，并提示先运行迁移命令；大于 25 提示先更新代码。
+- 配置文件存在：严格读取。开头带 BOM、不是合法 JSON、`system` 缺失或与入口不符、必填字段缺失或类型不对、`save` 段不合法（微流控还要过 57 项界面参数 `system_settings` 的检查），都拒绝启动，弹窗里逐条写原因和处理办法。已有 v25/v26 微流控配置中新增 Sort 参数缺失时使用参数表默认值，显式非法值仍报错。
+- `config_version` 为 25，微流控启用 AOTF 时可为 26；小于 25（旧版配置，或误复制的 production 示例）拒绝，并提示先运行迁移命令；超过本入口支持的版本提示先更新代码。
 - 第四路红光按入口固定。微流控显示 `Laser 638`，FLM 显示 `Laser 647`。DAQ 页只保留该通道的线位映射，不再切换红光波长。配置与本系统波长不一致时拒绝启动或加载，迁移命令也不会写入不匹配的结果。LED 控制仅在微流控入口启用。
 - 这份配置已被另一个程序打开时（另一个主界面、独立 SIM 采集 GUI、迁移命令 `--write`），拒绝启动。
 
@@ -219,6 +221,19 @@ SLM 的 USB 连接成功不等于 DAQ 已确认输出全低。若提示设备不
 3. **FINER 兼容 TIFF** 默认勾选（记忆上一次选择）。实机已验证的光学组合为 Ex 561 nm、Em 609 nm、60× NA1.2。确认采样尺寸且采集模式符合条件时，单组 SIM9 与完整规则 Z 栈优先保存单个兼容文件；其他参数齐全的光学组合保留普通原图并另存候选兼容 TIFF，仍需核实 FINER 重建结果；如光学参数未填写、模式不符合或兼容保存失败，仍保存普通 TIFF，不影响采集、原始像素及编号。取消勾选始终保留普通 TIFF。
 
 在 FINER 1.3.9a 中打开兼容文件，不要把它当作重建结果。Wiener 所需的 OTF 和可选背景去除 OTF 仍由 FINER 安装和实际光路决定，不随采集文件生成；验证不能泛化到未经实测的所有物镜、波长和重建参数。发射带宽未知，不写入其他设备的参数。
+
+文件里的成像模式标签（TIFF 65000）要和照明 NA 相配，差得太远 FINER 就会估错条纹，重建出的细节不可信。程序按板载图案半径自动写标签，100× 物镜按同样的半径分档：
+
+| 图案半径 | 60× 照明 NA | 标签 | 依据 |
+|---|---|---|---|
+| 1.1–1.3 mm | 0.49–0.58 | `2D-SIM-1` | 推算，没在 FINER 里试过；1.1 mm 把握更小 |
+| 1.4–1.75 mm | 0.63–0.79 | `2D-SIM-3` | 1.4、1.75 mm 试过，正确；其余推算 |
+| 1.8–2.2 mm | 0.81–0.99 | `TIRF-SIM-2` | 2.2 mm 试过，正确；其余推算 |
+| 2.4–2.7 mm | 1.08–1.21 | `TIRF-SIM-2` | 没有足够接近的标签，预计仍会估错 |
+
+采集元数据的 `sim9_optics` 里记有照明 NA（`illumination_na`）和 `finer_mode_tested`；后者只在 561 nm、60× NA 1.2 且半径为 1.4、1.75 或 2.2 mm 时是 `true`。其他情况重建后先核对条纹再用：FINER 界面的质量等级为 C 时，多半是条纹估错了。照明 NA 算不出来时写 `2D-SIM-3`，`illumination_na` 为空。
+
+以前保存的文件标签不变。以前拍的 NA 0.99 数据要另写一份 `TIRF-SIM-2` 标签的副本才能在 FINER 里正确重建：用 `sim_control/finer_tiff.py` 的 `write_finer_compatible_stage`，加参数 `imaging_mode="TIRF-SIM-2"`。普通层扫原图是先层后相位，要先排成先相位后层，写完核对像素。
 
 连续 N 组保留一个按时间顺序保存的 9N 页 TIFF，并另按组导出 9 页兼容副本（`FINER_IMPORT`），不会冒充 Z 栈。完整规则 Z 栈的兼容文件采用相位优先、层号变化更快的页序，并保留对应原始帧序与采集元数据。此选项不改变 SIM-FLM，也不会处理以前拍摄的文件。
 
@@ -381,7 +396,9 @@ stable worktree（`E:\Intelligent_SR\SIM_AutoSystem-stable`）等 `main` 更新�
 - `save`
   保存文件夹、文件名后缀、起始号和下一个号。存图编号在启动、Load、换保存文件夹时，会按文件夹里实际文件的最大号往后调，不会倒退，也不会覆盖已有文件。
 - `system_settings`
-  系统专用的界面参数：微流控是 51 项（阈值、ROI 等），FLM 为空。
+  系统专用的界面参数：微流控是 57 项（阈值、ROI 等），FLM 为空。已有 v25/v26 微流控配置缺少新增的 Sort ROI 坐标尺寸、Sort Frames、Sort(ms) 时使用默认值，正常保存时补齐。
+
+微流控的 Run Single / Run Continue 用于自动捕获并保持细胞。在图像处理模式下点击 Sort ROI 模块的 **Auto Sort**，才对当前保持细胞执行 Release ROI → Release → Sort ROI → Sort → Collected ROI。Sort ROI 命中时使用独立 Sort(ms) 脉冲，Sort Frames 控制其检测帧数。分选结束后可以重新启动捕获。
 
 同一份配置同一时间只允许一个程序打开：主界面、独立 SIM 采集 GUI、迁移命令 `--write` 在读写它时都会占用同一个 Windows 互斥量，已经有程序在用时，第二个会被拒绝并提示。先关掉正在用的那个再重试。
 

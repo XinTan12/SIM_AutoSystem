@@ -23,6 +23,8 @@
 """
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -123,6 +125,22 @@ def test_microfluidics_window_factory_hands_the_strict_config_and_the_lock_to_th
         expected_red_laser_nm=638,
     )
     assert window is window_class.return_value
+
+
+def test_microfluidics_entry_reaches_the_launcher_before_pyqt5_is_imported():
+    """``systems.launcher`` 先加载系统 C++ 运行库再导入 PyQt5；入口若更早导入 PyQt5，这一步就白做了。"""
+    script = (
+        "import sys, types\n"
+        "seen = []\n"
+        "def run(*args, **kwargs):\n"
+        "    seen.append('PyQt5' in sys.modules)\n"
+        "    return 0\n"
+        "sys.modules['systems.launcher'] = types.SimpleNamespace(run=run)\n"
+        "from systems.microfluidics import app\n"
+        "app.main([])\n"
+        "assert seen == [False], seen\n"
+    )
+    subprocess.run([sys.executable, "-c", script], cwd=PROJECT_ROOT, check=True, timeout=60)
 
 
 def test_only_system_specific_windows_launchers_are_present():

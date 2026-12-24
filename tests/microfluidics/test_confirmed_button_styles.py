@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import QMessageBox
 from sim_control.aotf import AotfConfig
 from sim_control.errors import HardwareError
 from sim_control.sim_adapters import SimulatedLedPowerAdapter
-from tests.test_aotf_sim9_pattern_handoff import mf_live
+from tests.microfluidics.test_aotf_sim9_pattern_handoff import mf_live
 from tests.test_aotf_standalone_gui import _lit, _observe, _ready_to_arm
 
 

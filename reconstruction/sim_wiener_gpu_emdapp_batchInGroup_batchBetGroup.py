@@ -298,7 +298,8 @@ def _full_fft_corr(a: Tensor, b: Tensor) -> Tensor:
     out_w = a.shape[-1] + b.shape[-1] - 1
     fa = torch.fft.fft2(a, s=(out_h, out_w))
     fb = torch.fft.fft2(b, s=(out_h, out_w))
-    return torch.fft.ifft2(fa * fb).real
+    # 保留复数：边带互相关带有照明初相位，先取实部会让峰值按 cos(初相位) 衰减，接近 ±90° 时会选错峰。
+    return torch.fft.ifft2(fa * fb)
 
 
 def _phase_matrix(theta_ratio: Iterable[int], regul: float, device: torch.device, complex_dtype: torch.dtype) -> Tensor:
@@ -568,6 +569,42 @@ class SIMWienerGPUReconstructor:
         raw_t = raw_t.view(avg_groups, num_modes, raw_t.shape[-2], raw_t.shape[-1])
         return raw_t.mean(dim=0)
 
+    def _equalize_frames(self, di_group: Tensor, inv_phase_all: Tensor) -> Tensor:
+        """
+        校正每组各帧之间的照明亮度差异。di_group: [G, A, P, n, n]，各帧（扣背景、乘掩模后）的频谱，零频在中心。
+
+        亮度漂移会让相位分离把零级分量漏进边带，重建图上留下照明条纹频率的假条纹。与 BF-SIM 的 merge_all_component
+        一样，把各帧总强度拉到该组平均值即可。但样品稀疏（例如只有几颗荧光珠）时，条纹落点不同本来就会让同一方向
+        三帧的总强度不同，不能拉平。两者的区别：漂移漏进来的是零级分量，在边带零频处形成孤立尖峰；样品自身的频谱在
+        这附近没有这样的尖峰。所以只有边带零频值超过周围均方根的 3 倍时，才校正方向内的差异。方向之间的差异按分离出的
+        零级分量比较，与条纹落点无关，总是校正。
+
+        背景图只应含相机本底。样品的雾光会随照明一起漂移，若也当作背景扣掉，剩下的强度会夸大漂移，这里就会校正过头。
+        某帧总强度不到该组平均的 10%（缺帧，或背景扣过头）时，校正系数会超过 10 倍，噪声也跟着放大，所以该组保持原样
+        并给出警告。
+        """
+        n = di_group.shape[-1]
+        r = math.ceil(40 * (n / 512))
+        near_dc = di_group[..., n // 2 - r:n // 2 + r + 1, n // 2 - r:n // 2 + r + 1]  # 零频附近 [G, A, P, 2r+1, 2r+1]
+        axis = torch.arange(-r, r + 1, device=self.device)
+        dist = torch.hypot(axis[:, None].to(self.real_dtype), axis[None, :].to(self.real_dtype))
+        ring = (dist >= r / 2) & (dist <= r)
+        side = torch.einsum("aj,gajxy->gaxy", inv_phase_all[:, 1], near_dc).abs()  # 分离出的 +1 级分量
+        drifted = side[..., r, r] > 3 * (side[..., ring] ** 2).mean(dim=-1).sqrt()  # [G, A]
+
+        level = near_dc[..., r, r].real  # 每帧总强度 [G, A, P]
+        zero_order = torch.einsum("aj,gaj->ga", inv_phase_all[:, 0], near_dc[..., r, r]).real[..., None]  # 各方向的零级总强度
+        group_level = level.mean(dim=(1, 2), keepdim=True)
+        usable = ((group_level > 0) & (torch.minimum(level, zero_order) > 0.1 * group_level)).flatten(1).all(dim=1)  # [G]
+        if not bool(usable.all().item()):
+            warnings.warn(
+                "Frame brightness equalization skipped: after background subtraction a raw frame has almost no signal "
+                "(below 10% of the group mean). Check for missing frames or a wrong background image."
+            )
+        level = torch.where(drifted[..., None], level, zero_order)
+        scale = torch.where(usable[:, None, None], level.mean(dim=(1, 2), keepdim=True) / level, torch.ones_like(level))
+        return di_group * scale[..., None, None]
+
     def _save_param_files(self, param, prefix, cfg):
         return
 
@@ -761,7 +798,7 @@ class SIMWienerGPUReconstructor:
         zuobiaox = torch.full((num_modes,), float(n), device=self.device, dtype=self.real_dtype)
         zuobiaoy = torch.full((num_modes,), float(n), device=self.device, dtype=self.real_dtype)
         h_rev = torch.flip(h1, dims=(0, 1))
-        cishu = _full_fft_corr(h1, h_rev)
+        cishu = _full_fft_corr(h1, h_rev).real  # 两个实数掩膜的重叠像素数
         ci = (cishu >= 0.9).to(self.real_dtype)
         freq2 = torch.arange(-n + 1, n, device=self.device, dtype=self.real_dtype)
         ky2, kx2 = torch.meshgrid(freq2, freq2, indexing="ij")
@@ -784,38 +821,39 @@ class SIMWienerGPUReconstructor:
             sp_side_big = _center_embed(sp_side, (2 * n, 2 * n))
             sp_center_big = _center_embed(sp_center, (2 * n, 2 * n))
             sp_side_big_spatial = _centered_ifft2(sp_side_big)
-            kyc = 2 * math.pi * (maxx - n) / (2 * n)
-            kxc = 2 * math.pi * (maxy - n) / (2 * n)
-            he = self._overlap_score_from_spatial(kxc, kyc, h1_big_spatial, h_big_spatial, h1_big, h_big, sp_side_big_spatial, sp_center_big)
-            test1 = self._overlap_score_from_spatial(2 * math.pi * ((maxy - 1e-5) - n) / (2 * n), kyc, h1_big_spatial, h_big_spatial, h1_big, h_big, sp_side_big_spatial, sp_center_big)
-            test2 = self._overlap_score_from_spatial(2 * math.pi * ((maxy + 1e-5) - n) / (2 * n), kyc, h1_big_spatial, h_big_spatial, h1_big, h_big, sp_side_big_spatial, sp_center_big)
-            test3 = self._overlap_score_from_spatial(kxc, 2 * math.pi * ((maxx - 1e-5) - n) / (2 * n), h1_big_spatial, h_big_spatial, h1_big, h_big, sp_side_big_spatial, sp_center_big)
-            test4 = self._overlap_score_from_spatial(kxc, 2 * math.pi * ((maxx + 1e-5) - n) / (2 * n), h1_big_spatial, h_big_spatial, h1_big, h_big, sp_side_big_spatial, sp_center_big)
-            flag_maxy = -1.0 if test1 > test2 else 1.0
-            flag_maxx = -1.0 if test3 > test4 else 1.0
+
+            def score_at(px, py):
+                """频率偏移取 (px, py) 时的边带重叠分数，坐标与 maxx/maxy 相同。"""
+                return self._overlap_score_from_spatial(
+                    2 * math.pi * (py - n) / (2 * n),
+                    2 * math.pi * (px - n) / (2 * n),
+                    h1_big_spatial, h_big_spatial, h1_big, h_big, sp_side_big_spatial, sp_center_big
+                )
+
+            he = score_at(maxx, maxy)
+            # 判断方向用的试探步长（像素）。MATLAB 原版用 1e-5，但 single 精度下它引起的分数差与舍入误差同量级，方向不可靠。
+            shitan = 1e-2
             buchangx = 1.0
             buchangy = 1.0
             while (buchangx > 1e-4) or (buchangy > 1e-4):
+                # 每轮都按当前位置重新判断上升方向（与 MATLAB 原版 determine_p 一致）：
+                # 一个坐标移动后，另一个坐标的上升方向可能反过来；只在开头判断一次会停在错误的位置。
+                if buchangx > 1e-4:
+                    flag_maxx = -1.0 if score_at(maxx - shitan, maxy) > score_at(maxx + shitan, maxy) else 1.0
                 while buchangx > 1e-4:
                     candx = maxx + flag_maxx * buchangx
-                    score = self._overlap_score_from_spatial(
-                        2 * math.pi * (maxy - n) / (2 * n),
-                        2 * math.pi * (candx - n) / (2 * n),
-                        h1_big_spatial, h_big_spatial, h1_big, h_big, sp_side_big_spatial, sp_center_big
-                    )
+                    score = score_at(candx, maxy)
                     if score <= he:
                         buchangx *= 0.5
                     else:
                         he = score
                         maxx = candx
                         break
+                if buchangy > 1e-4:
+                    flag_maxy = -1.0 if score_at(maxx, maxy - shitan) > score_at(maxx, maxy + shitan) else 1.0
                 while buchangy > 1e-4:
                     candy = maxy + flag_maxy * buchangy
-                    score = self._overlap_score_from_spatial(
-                        2 * math.pi * (candy - n) / (2 * n),
-                        2 * math.pi * (maxx - n) / (2 * n),
-                        h1_big_spatial, h_big_spatial, h1_big, h_big, sp_side_big_spatial, sp_center_big
-                    )
+                    score = score_at(maxx, candy)
                     if score <= he:
                         buchangy *= 0.5
                     else:
@@ -1192,6 +1230,7 @@ class SIMWienerGPUReconstructor:
             di_bar_flat = _centered_fft2(d_pad_flat)
             di_bar = di_bar_flat.view(curr_batch, num_modes, n, n)
             di_group = di_bar.view(curr_batch, cfg.nangles, cfg.nphases, n, n)
+            di_group = self._equalize_frames(di_group, inv_phase_all)
             sp_now = torch.einsum("ajk,gakxy->gajxy", inv_phase_all, di_group)
             sp_now = sp_now.reshape(curr_batch, num_modes, n, n)
             sp_now = sp_now * jiequ_b
@@ -1207,7 +1246,7 @@ class SIMWienerGPUReconstructor:
             tmprc1 = xishu_b * retirff * reh_b / denom_c
             dr = tmprc1.sum(dim=1)
             drr = dr * bhs_c
-            fimage = torch.abs(_centered_ifft2(drr))
+            fimage = _centered_ifft2(drr).real  # 不取绝对值：负的波动会被翻成假信号，应在末尾截零
             frame_batch = fimage[:, n - sx:n + sx, n - sy:n + sy]
             for gi in range(curr_batch):
                 recon_frames.append(frame_batch[gi].real.to(self.real_dtype))
@@ -1530,6 +1569,7 @@ class SIMWienerGPUReconstructor:
             di_bar = di_bar_flat.view(curr_batch, num_modes, n, n)  # [G, K, n, n]
 
             di_group = di_bar.view(curr_batch, cfg.nangles, cfg.nphases, n, n)  # [G, A, P, n, n]
+            di_group = self._equalize_frames(di_group, inv_phase_all)  # [G, A, P, n, n]
             sp_now = torch.einsum("ajk,gakxy->gajxy", inv_phase_all, di_group)  # [G, A, P, n, n]
             sp_now = sp_now.reshape(curr_batch, num_modes, n, n)  # [G, K, n, n]
             sp_now = sp_now * jiequ_b  # [G, K, n, n]
@@ -1556,7 +1596,7 @@ class SIMWienerGPUReconstructor:
 
             # === final image ===
             drr = dr * bhs_c  # [G, 2n, 2n]
-            fimage = torch.abs(_centered_ifft2(drr))  # [G, 2n, 2n]
+            fimage = _centered_ifft2(drr).real  # [G, 2n, 2n]；不取绝对值：负的波动会被翻成假信号，应在末尾截零
             frame_batch = fimage[:, n - sx:n + sx, n - sy:n + sy]  # [G, out_h, out_w]
 
             for gi in range(curr_batch):

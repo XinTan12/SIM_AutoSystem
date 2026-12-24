@@ -59,6 +59,7 @@ def test_derivative_never_changes_original_and_grouping_is_not_z(tmp_path, group
     {"lateral_pixel_size_um": float("nan")},
     {"lateral_pixel_size_source": None},
     {"mode": None},
+    {"mode": "TIRF-SIM-3"},
 ])
 def test_derivative_invalid_optics_does_not_alter_raw_or_create_output(tmp_path, overrides):
     raw = _publish_raw_stack_exclusively(
@@ -67,6 +68,16 @@ def test_derivative_invalid_optics_does_not_alter_raw_or_create_output(tmp_path,
     with pytest.raises(ValueError):
         export_finer_derivatives(raw)
     assert raw.is_file() and not (tmp_path / "FINER_IMPORT").exists()
+
+
+@pytest.mark.parametrize("mode", ["2D-SIM-1", "2D-SIM-3", "TIRF-SIM-2"])
+def test_derivative_carries_the_recorded_imaging_mode(tmp_path, mode):
+    raw = _publish_raw_stack_exclusively(
+        np.zeros((9, 3, 4), dtype=np.uint16), tmp_path / "raw.tif", optics=_optics(mode=mode),
+    )
+    exported, = export_finer_derivatives(raw)
+    with tifffile.TiffFile(exported) as saved:
+        assert saved.pages[0].tags[65000].value.rstrip(b"\0") == mode.encode()
 
 
 def test_opt_out_does_not_create_derivative(tmp_path):
@@ -84,7 +95,7 @@ def test_z_derivative_transposes_pages_without_touching_raw(tmp_path):
     try:
         writer.begin_job(SeriesWriteJob(
             "job", "zstack", raw, 2, (3, 4), 561, 20_000, "formal",
-            sim9_optics=_optics(), z_step_um=0.3,
+            sim9_optics=_optics(mode="TIRF-SIM-2"), z_step_um=0.3,
         ))
         for z in range(2):
             writer.submit_z_layer(z, pixels[z], z * 0.3, z * 0.3, f"layer{z}")
@@ -97,6 +108,7 @@ def test_z_derivative_transposes_pages_without_touching_raw(tmp_path):
     with tifffile.TiffFile(exported) as saved:
         assert len(saved.pages) == 18
         assert saved.pages[0].tags[65091].value.startswith(b"1-1-9-2-")
+        assert saved.pages[0].tags[65000].value.rstrip(b"\0") == b"TIRF-SIM-2"
         np.testing.assert_equal(saved.asarray().reshape(-1, 3, 4), pixels.transpose(1, 0, 2, 3).reshape(-1, 3, 4))
 
 

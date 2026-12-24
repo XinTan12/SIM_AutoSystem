@@ -18,10 +18,11 @@ def sanitized_sim9_optics(optics):
     """Validate only documented metadata keys without affecting raw save."""
     identity = ("objective_id", "immersion", "mode", "lateral_pixel_size_source",
                 "lateral_pixel_size_confirmed_utc")
-    numeric = ("emission_nm", "magnification", "numerical_aperture", "lateral_pixel_size_um")
+    numeric = ("emission_nm", "magnification", "numerical_aperture", "lateral_pixel_size_um",
+               "illumination_na")
+    flags = ("finer_export_enabled", "finer_mode_tested")
     return {
-        **({"finer_export_enabled": optics["finer_export_enabled"] is True}
-           if "finer_export_enabled" in optics else {}),
+        **{key: optics[key] is True for key in flags if key in optics},
         **{key: optics[key].strip() if isinstance(optics[key], str) and optics[key].strip() else None
            for key in identity if key in optics},
         **{key: positive_finite(optics[key]) for key in numeric if key in optics},

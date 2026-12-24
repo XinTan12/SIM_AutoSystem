@@ -393,6 +393,8 @@ class MainWindow(SimMainWindow):
     def _snapshot_sim9_optics(self, config, task):
         import re
 
+        from sim_control.finer_tiff import finer_imaging_mode
+        from sim_control.illumination_na import illumination_na_from_radius
         from sim_control.models import SIM_OBJECTIVES
 
         excitation = int(task.laser_wavelength_nm)
@@ -406,7 +408,12 @@ class MainWindow(SimMainWindow):
             running_order,
             re.IGNORECASE,
         )
-        mode = "2D-SIM-3" if supported_order else None
+        # 用任务里的板载半径，与文件名里的 NA、控制器实际选用的图案一致。
+        illumination_na = illumination_na_from_radius(task.mask_radius_mm, objective_id)
+        mode, mode_tested = finer_imaging_mode(
+            illumination_na, excitation_nm=excitation, magnification=objective.magnification,
+            numerical_aperture=objective.numerical_aperture,
+        ) if supported_order else (None, False)
         specimen_pitch, pitch_confirmed_utc = self._finer_specimen_pitch_preference(objective_id)
         return {
             "excitation_nm": excitation,
@@ -420,6 +427,8 @@ class MainWindow(SimMainWindow):
             "lateral_pixel_size_source": "operator_confirmed_specimen_pitch" if specimen_pitch is not None else None,
             "lateral_pixel_size_confirmed_utc": pitch_confirmed_utc,
             "mode": mode,
+            "illumination_na": illumination_na,
+            "finer_mode_tested": mode_tested,
         }
 
     signal_sendImageProcessingPara = pyqtSignal(dict)  #以字典的形式发送图像处理相关参数
@@ -438,10 +447,11 @@ class MainWindow(SimMainWindow):
     signal_sendBackgroundFrame = pyqtSignal(object)
     # 手动控制Trigger的信号
     signal_btn_triggerCapture        = pyqtSignal()
-    signal_btn_triggerReleaseSort    = pyqtSignal()
     signal_btn_triggerRelease        = pyqtSignal() 
     signal_updataFastCamera_maxGray  = pyqtSignal(int) 
     signal_setImageProcessingWay_UIThread = pyqtSignal(int) #改变ROI的识别模式
+    signal_mf_auto_stop_roi = pyqtSignal(int, int)
+    signal_mf_auto_session = pyqtSignal(int, int)  # session ID, 0=stop / 1=single / 2=continuous / 3=sort held cell
     #手动捕获细胞是否为目标细胞
     signal_isTarget = pyqtSignal(int,int)  #第一位只能是7；第二位： -1:非目标细胞; 0:非目标细胞,miss了; 1:目标细胞
     signal_roi_export_finished = pyqtSignal(bool, str, object)
@@ -646,7 +656,7 @@ class MainWindow(SimMainWindow):
         # 定义压力信息确认状态，只有确认状态下才会用其数值作为图像保存的名字
         self.ui.spb_triggerCapture_time.valueChanged.connect(self.update_image_processing_para)
         self.ui.spb_triggerRelease_time.valueChanged.connect(self.update_image_processing_para)
-        self.ui.spb_triggerReleaseSort_time.valueChanged.connect(self.update_image_processing_para)
+        self.ui.spb_triggerSort_time.valueChanged.connect(self.update_image_processing_para)
         self.ui.spb_triggerFunction_time.valueChanged.connect(self.update_image_processing_para)
 
         self.ui.btn_missEventVideoSaveModel.clicked.connect(self.update_image_processing_para)
@@ -676,6 +686,15 @@ class MainWindow(SimMainWindow):
         self.ui.spb_trappedROI_Y.valueChanged.connect(self.update_image_processing_para)
         self.ui.spb_trappedROI_width.valueChanged.connect(self.update_image_processing_para)
         self.ui.spb_trappedROI_height.valueChanged.connect(self.update_image_processing_para)
+        """Sort ROI 模块"""
+        self.btn_sortROI_view_state = False
+        self._mf_sort_view_has_result = False
+        self._mf_sort_keyframe_labels("等待分选", "启动 Auto Sort 后，在 Sort ROI 有判定结果时更新。")
+        self.ui.btn_sortROI_view.clicked.connect(self.btn_sortROI_view_function)
+        self.ui.spb_sortROI_X.valueChanged.connect(self.update_image_processing_para)
+        self.ui.spb_sortROI_Y.valueChanged.connect(self.update_image_processing_para)
+        self.ui.spb_sortROI_width.valueChanged.connect(self.update_image_processing_para)
+        self.ui.spb_sortROI_height.valueChanged.connect(self.update_image_processing_para)
         """sCMOS Function Measurement ROI 模块"""
         """Collected ROI 模块"""
         self.btn_collectedROI_view_state = False
@@ -691,23 +710,24 @@ class MainWindow(SimMainWindow):
         """Trigger Control 模块"""
 
         self.ui.btn_triggerCapture.setEnabled(False)
-        self.ui.btn_triggerReleaseSort.setEnabled(False)
+        self.ui.btn_autoSort.setEnabled(False)
         self.ui.btn_triggerRelease.setEnabled(False)
         self.ui.btn_triggerFunction.setEnabled(False)
         self.ui.btn_triggerCapture.clicked.connect(self.btn_triggerCapture_function)    # Trigger单片机发送信号的按钮连接
-        self.ui.btn_triggerReleaseSort.clicked.connect(self.btn_triggerReleaseSort_function)
+        self.ui.btn_autoSort.clicked.connect(self.btn_autoSort_function)
         self.ui.btn_triggerRelease.clicked.connect(self.btn_triggerRelease_function)
         self.ui.btn_triggerFunction.clicked.connect(self.slot_btn_triggerFunction_function)
                 
         #单片机信号发生变化时更新子线程的参数
         self.ui.spb_triggerCapture_time.valueChanged.connect(self.updata_MCU_tirgger_para)
-        self.ui.spb_triggerReleaseSort_time.valueChanged.connect(self.updata_MCU_tirgger_para)
+        self.ui.spb_triggerSort_time.valueChanged.connect(self.updata_MCU_tirgger_para)
         self.ui.spb_triggerRelease_time.valueChanged.connect(self.updata_MCU_tirgger_para)
         self.ui.spb_triggerFunction_time.valueChanged.connect(self.updata_MCU_tirgger_para)
            
         """Image Processing Settings 模块"""
         self.ui.spb_trapFrames.setEnabled(False)
         self.ui.spb_trapBalance_Time.setEnabled(False)
+        self.ui.spb_sortFrames.setEnabled(False)
         self.ui.spb_collectFrames.setEnabled(False)
         self.ui.spb_maxArea.setEnabled(False)
         self.ui.spb_minArea.setEnabled(False)       
@@ -722,22 +742,19 @@ class MainWindow(SimMainWindow):
         self.ui.btn_enterImageProcessingModel.clicked.connect(self.btn_enterImageProcessingModel_function)
         self.ui.spb_minArea.valueChanged.connect(self.update_image_processing_para)
         self.ui.spb_maxArea.valueChanged.connect(self.update_image_processing_para)
+        self.ui.spb_sortFrames.valueChanged.connect(self.update_image_processing_para)
         self.ui.spb_collectFrames.valueChanged.connect(self.update_image_processing_para)
         self.ui.spb_trapFrames.valueChanged.connect(self.update_image_processing_para)
         self.ui.spb_trapFrames.valueChanged.connect(self.updata_MCU_tirgger_para)
         self.ui.spb_trapBalance_Time.valueChanged.connect(self.updata_MCU_tirgger_para)
         self.ui.chb_isTarget.toggled.connect(self.updata_MCU_tirgger_para)
-        self.ui.btn_runScreenCell_continue.clicked.connect(self.update_image_processing_para)
-        self.ui.btn_runScreenCell_single.clicked.connect(self.update_image_processing_para)
         
         # 发送参数
         # 将Image trigger的按钮和函数连接
         self.ui.btn_recountCell_number.clicked.connect(self.btn_recountCell_number_function)
         self.ui.btn_saveROIImage.clicked.connect(self.btn_saveROIImage_function)
         self.ui.btn_runScreenCell_continue.clicked.connect(self.btn_runScreenCell_continue_function)
-        self.ui.btn_runScreenCell_continue.clicked.connect(self.updata_MCU_tirgger_para)
         self.ui.btn_runScreenCell_single.clicked.connect(self.slot_btn_runScreenCell_single_function)
-        self.ui.btn_runScreenCell_single.clicked.connect(self.updata_MCU_tirgger_para)
 
         # 导出roi的处理参数
         self.ui.btn_exportROIData.clicked.connect(self.btn_exportROIData_function)
@@ -767,6 +784,8 @@ class MainWindow(SimMainWindow):
         self.totalNumb_trapped = 0
         self.trappedCell_miss  = 0
         self.totalNumb_relese = 0
+        self.totalNumb_sort = 0
+        self.sortCell_miss = 0
         self.totalNumb_functionMeasurement_start = 0
         self.totalNumb_functionMeasurement_end = 0
         self.functionMeasurement_start_miss = 0
@@ -809,6 +828,14 @@ class MainWindow(SimMainWindow):
         self.btn_enterImageProcessingModel_state   = False
         self.btn_runScreenCell_continue_state      = False
         self.btn_runScreenCell_single_state        = False
+        self._legacy_trigger_release_sort_time = 1  # archived value only, never submitted to MCU
+        self._mf_auto_run_id = 0
+        self._mf_capture_held = False
+        self._mf_capture_pulse_pending = False
+        self._mf_held_has_roi_id = False
+        self._mf_manual_release_pending = None
+        self._mf_sort_state = "idle"
+        self._mf_auto_sort_blocked = False
         self.btn_saveROIImage_state                = False
         self.clouseVideoSivingModel     = False
         # 提取背景图片按钮状态
@@ -864,6 +891,12 @@ class MainWindow(SimMainWindow):
         """
         mcu_worker = getattr(getattr(self, "MCUTriggerThread", None), "worker", None)
         processor = getattr(getattr(self, "FastCameraThread", None), "image_processor", None)
+        result_slot = getattr(mcu_worker, "slot_finish_auto_ROI_processing", None)
+        if result_slot is not None:
+            _disconnect_signal_slot(processor, "signal_finish_auto_ROI_processing", result_slot)
+        mode_slot = getattr(processor, "slot_set_auto_processing_way", None)
+        if mode_slot is not None:
+            _disconnect_signal_slot(mcu_worker, "signal_set_auto_processing_way", mode_slot)
         result_slot = getattr(mcu_worker, "slot_finish_ROI_processing", None)
         if result_slot is not None:
             _disconnect_signal_slot(self, "signal_isTarget", result_slot)
@@ -881,6 +914,11 @@ class MainWindow(SimMainWindow):
                     stop(self)
                 except Exception as exc:
                     print(f"关窗时关闭筛选失败（{state_name}）: {exc}")
+        if self._mf_sort_state == "running":
+            self._mf_change_run(0)
+        # The legacy camera slot intentionally ignores untagged events once a tagged session exists.
+        self._mf_auto_run_id += 1
+        self.signal_mf_auto_stop_roi.emit(self._mf_auto_run_id, -1)
         self.signal_setImageProcessingWay_UIThread.emit(-1)
 
     def _close_system_begin(self):
@@ -1013,6 +1051,11 @@ class MainWindow(SimMainWindow):
             ui.spb_trappedROI_Y.setValue(parsed['spb_trappedROI_Y'])
             ui.spb_trappedROI_width.setValue(parsed['spb_trappedROI_width'])
             ui.spb_trappedROI_height.setValue(parsed['spb_trappedROI_height'])
+            # Sort ROI 模块
+            ui.spb_sortROI_X.setValue(parsed['spb_sortROI_X'])
+            ui.spb_sortROI_Y.setValue(parsed['spb_sortROI_Y'])
+            ui.spb_sortROI_width.setValue(parsed['spb_sortROI_width'])
+            ui.spb_sortROI_height.setValue(parsed['spb_sortROI_height'])
             # Function Measurement ROI 模块（没有控件，赋给属性；旧键名的回退已在解析时做完）
             self.functionROI_X = parsed['spb_sCMOS_functionROI_X']
             self.functionROI_Y = parsed['spb_sCMOS_functionROI_Y']
@@ -1030,7 +1073,8 @@ class MainWindow(SimMainWindow):
             ui.spb_collectedROI_height.setValue(parsed['spb_collectedCellsROI_height'])
             # Trigger Control 模块
             ui.spb_triggerCapture_time.setValue(parsed['spb_triggerCapture_time'])
-            ui.spb_triggerReleaseSort_time.setValue(parsed['spb_triggerReleaseSort_time'])
+            self._legacy_trigger_release_sort_time = parsed['spb_triggerReleaseSort_time']
+            ui.spb_triggerSort_time.setValue(parsed['spb_triggerSort_time'])
             ui.spb_triggerRelease_time.setValue(parsed['spb_triggerRelease_time'])
             ui.spb_triggerFunction_time.setValue(parsed['spb_triggerFunction_time'])
             # Image Processing Settings 模块
@@ -1046,6 +1090,7 @@ class MainWindow(SimMainWindow):
             self.sCMOS_minArea = parsed['spb_sCMOS_minArea']
             ui.spb_trapFrames.setValue(parsed['spb_trapFrames'])
             ui.spb_trapBalance_Time.setValue(parsed['spb_trapBalance_Time'])
+            ui.spb_sortFrames.setValue(parsed['spb_sortFrames'])
             ui.spb_collectFrames.setValue(parsed['spb_collectFrames'])
             # Binary ROI 模块
             ui.spb_threshold_Bi.setValue(parsed['spb_threshold_Bi'])
@@ -1054,7 +1099,7 @@ class MainWindow(SimMainWindow):
             self._loading_configure_settings = previous_loading_state
 
     def _collect_system_settings(self):
-        """生成配置快照时的当前 51 项参数：键名用参数表里的现名，顺序同参数表。
+        """生成配置快照时的当前 57 项参数：键名用参数表里的现名，顺序同参数表。
 
         不写旧键名、SIM 相机界面值、保存路径和 ``sim_control``（它们属于配置的别的段）。
         结果能通过 ``parse_microfluidics_settings`` 并解析回同样的值。
@@ -1088,6 +1133,11 @@ class MainWindow(SimMainWindow):
             'spb_trappedROI_Y': ui.spb_trappedROI_Y.value(),
             'spb_trappedROI_width': ui.spb_trappedROI_width.value(),
             'spb_trappedROI_height': ui.spb_trappedROI_height.value(),
+            # Sort ROI 模块
+            'spb_sortROI_X': ui.spb_sortROI_X.value(),
+            'spb_sortROI_Y': ui.spb_sortROI_Y.value(),
+            'spb_sortROI_width': ui.spb_sortROI_width.value(),
+            'spb_sortROI_height': ui.spb_sortROI_height.value(),
             # Function Measurement ROI 模块
             'spb_sCMOS_functionROI_X': self.functionROI_X,
             'spb_sCMOS_functionROI_Y': self.functionROI_Y,
@@ -1105,12 +1155,14 @@ class MainWindow(SimMainWindow):
             'spb_collectedCellsROI_height': ui.spb_collectedROI_height.value(),
             # Trigger Control 模块
             'spb_triggerCapture_time': ui.spb_triggerCapture_time.value(),
-            'spb_triggerReleaseSort_time': ui.spb_triggerReleaseSort_time.value(),
+            'spb_triggerReleaseSort_time': self._legacy_trigger_release_sort_time,
+            'spb_triggerSort_time': ui.spb_triggerSort_time.value(),
             'spb_triggerRelease_time': ui.spb_triggerRelease_time.value(),
             'spb_triggerFunction_time': ui.spb_triggerFunction_time.value(),
             # Image Processing Settings 模块
             'spb_trapFrames': ui.spb_trapFrames.value(),
             'spb_trapBalance_Time': ui.spb_trapBalance_Time.value(),
+            'spb_sortFrames': ui.spb_sortFrames.value(),
             'spb_collectFrames': ui.spb_collectFrames.value(),
             'spb_minArea': ui.spb_minArea.value(),
             'spb_maxArea': ui.spb_maxArea.value(),
@@ -1172,6 +1224,7 @@ class MainWindow(SimMainWindow):
 
            self.ui.spb_trapFrames.setEnabled(False)
            self.ui.spb_trapBalance_Time.setEnabled(False)
+           self.ui.spb_sortFrames.setEnabled(False)
            self.ui.spb_collectFrames.setEnabled(False)
            self.ui.btn_runScreenCell_single.setEnabled(False)
            self.ui.btn_runScreenCell_continue.setEnabled(False)  
@@ -1180,6 +1233,9 @@ class MainWindow(SimMainWindow):
                self.btn_runScreenCell_continue_function()
            if self.btn_runScreenCell_single_state:
                self.slot_btn_runScreenCell_single_function()
+           if self._mf_sort_state == "running":
+               self._mf_change_run(0)
+           self._mf_update_auto_sort_button()
         else:
             # 关窗开始后不再进入识别筛选模式；已在模式里的照常退出（上一支是停止类）。
             if _window_closing(self):
@@ -1187,66 +1243,216 @@ class MainWindow(SimMainWindow):
             self.FastCameraThread.camera_worker.enterImageProcessor_state = True  #进入图像识别的筛选模式
             self.btn_enterImageProcessingModel_state = True
             self.ui.btn_enterImageProcessingModel.setStyleSheet("background-color: #4EEE94")
-            self.ui.btn_runScreenCell_continue.setEnabled(True)
-            self.ui.btn_runScreenCell_single.setEnabled(True)
+            self._mf_render_run(0)
             self.ui.spb_maxArea.setEnabled(True)
             self.ui.spb_minArea.setEnabled(True)
             self.ui.spb_trapFrames.setEnabled(True)
             self.ui.spb_trapBalance_Time.setEnabled(True)
+            self.ui.spb_sortFrames.setEnabled(True)
             self.ui.spb_collectFrames.setEnabled(True)
 
-    def btn_runScreenCell_continue_function(self):
-        "自动化连续运行整个筛选细胞的流程"
-        # 关窗开始后不再启动连续筛选；已开着的照常关（-1 是停止类）。
-        if _window_closing(self) and not self.btn_runScreenCell_continue_state:
+    def _mf_auto_sort_can_start(self):
+        return (
+            self._mf_sort_state == "idle" and self._mf_capture_held
+            and not self._mf_auto_sort_blocked
+            and not self._mf_capture_pulse_pending
+            and self.btn_enterImageProcessingModel_state
+            and self.FastCameraThread is not None
+            and self.FastCameraThread.isRunning()
+            and self._legacy_camera_stop_pending is None
+            and self._mf_manual_release_pending is None
+            and not self.btn_enterRinseChannelModel_state
+            and not self.btn_runScreenCell_single_state and not self.btn_runScreenCell_continue_state
+            and MainWindow._mcu_manual_ready(self)
+            and not _window_closing(self)
+        )
+
+    def _mf_update_auto_sort_button(self):
+        running = self._mf_sort_state == "running"
+        stopping = self._mf_sort_state == "stopping"
+        button = self.ui.btn_autoSort
+        button.setText("Stop Sort" if running else "Stopping…" if stopping else "Auto Sort")
+        button.setStyleSheet("background-color: #4EEE94" if running else "background-color: #E1E1E1")
+        button.setEnabled(not _window_closing(self) and (running or self._mf_auto_sort_can_start()))
+        button.setToolTip("分选当前保持的细胞，命中 Sort ROI 后才触发 Sort")
+
+    def _mf_render_run(self, mode):
+        self.btn_runScreenCell_single_state = mode == 1
+        self.btn_runScreenCell_continue_state = mode == 2
+        # A completed Capture remains available for optional Auto Sort, but
+        # must not prevent the operator from explicitly starting another Run.
+        # Valve/serial uncertainty, finite-pulse and sorting guards still apply.
+        allow_run = (self.btn_enterImageProcessingModel_state and not _window_closing(self)
+                     and not self._mf_auto_sort_blocked and self._mf_manual_release_pending is None
+                     and self._mf_sort_state == "idle")
+        for button, active in ((self.ui.btn_runScreenCell_single, mode == 1),
+                               (self.ui.btn_runScreenCell_continue, mode == 2)):
+            button.setStyleSheet("background-color: #4EEE94" if active else "background-color: #E1E1E1")
+            button.setEnabled(allow_run and (active or (mode == 0 and not self._mf_capture_pulse_pending)))
+            if self._mf_auto_sort_blocked:
+                tip = "阀状态未确认，请核实并人工放行"
+            elif self._mf_capture_pulse_pending and not active:
+                tip = "等待当前捕获脉冲结束"
+            elif active:
+                tip = "点击停止当前筛选"
+            elif self._mf_capture_held:
+                tip = "本轮已结束，可手动再次启动、Release 或 Auto Sort"
+            else:
+                tip = "检测到捕获后结束本轮，不会自动释放或开启下一轮"
+            button.setToolTip(tip)
+        processor = getattr(getattr(self, "FastCameraThread", None), "image_processor", None)
+        if processor is not None:
+            processor.singleRun = mode == 1
+        self._mf_update_auto_sort_button()
+        if self._mf_sort_state != "idle":
+            for button in (self.ui.btn_triggerCapture, self.ui.btn_triggerRelease,
+                           self.ui.btn_enterRinseChannelModel):
+                button.setEnabled(False)
+
+    def _mf_change_run(self, mode):
+        """Only the current session may turn ROI results into valve commands."""
+        if mode == 3:
+            if not self._mf_auto_sort_can_start():
+                return
+        elif mode and (_window_closing(self) or self._mf_auto_sort_blocked
+                       or self._mf_capture_pulse_pending or self._mf_manual_release_pending
+                       or self._mf_sort_state != "idle" or self.btn_runScreenCell_single_state
+                       or self.btn_runScreenCell_continue_state):
             return
-        if getattr(self, "_offline_wiener_thread", None) is not None and not self.btn_runScreenCell_continue_state:
+        if mode and getattr(self, "_offline_wiener_thread", None) is not None:
             print("自动筛选启动已阻止：正在离线 Wiener 重建。")
             return
-        # single和continue筛选只能存在一个
-        if self.btn_runScreenCell_single_state:
-            self.slot_btn_runScreenCell_single_function()
-
-        if self.btn_runScreenCell_continue_state:
-            self.btn_runScreenCell_continue_state = False
-            self.ui.btn_runScreenCell_continue.setStyleSheet("background-color: #E1E1E1")
-            self.signal_setImageProcessingWay_UIThread.emit(-1)  #关闭ROI图像处理          
+        self._mf_auto_run_id += 1
+        worker = getattr(getattr(self, "MCUTriggerThread", None), "worker", None)
+        if worker is not None:
+            # A thread-safe admission check only: revoke queued results before yielding to Qt.
+            worker.advance_auto_admission(self._mf_auto_run_id)
+        if mode == 3:
+            self._mf_sort_state = "running"
+            self._mf_sort_view_has_result = False
+            self._mf_sort_keyframe_labels("待判定", "等待本轮 Sort ROI 判定，不显示上轮关键帧。")
+            self.ui.lb_sortROI_state.setText("待判定")
+            self.ui.lb_sortROI_state.setToolTip("等待本轮 Sort ROI 判定")
+            if not self._mf_held_has_roi_id:
+                # Manual Capture has no Capture ROI record; allocate once for its sorting records.
+                self.cell_ID += 1
+                self._mf_held_has_roi_id = True
+            self.ui.lb_autoSortStatus.setText("自动分选中")
+        elif mode in (1, 2):
+            # Retain an earlier held cell/ID until an actual new Capture ROI hit.
+            # Stopping a new Run before a hit must not discard the held cell.
+            if not self._mf_capture_held:
+                self._mf_held_has_roi_id = False
+            self.ui.lb_autoSortStatus.setText("等待 Capture ROI")
+            self.ui.lb_trappedROI_state.setText("新一轮检测中")
+        elif mode == 0 and self._mf_sort_state == "running":
+            self._mf_sort_state = "stopping"
+            self.ui.lb_autoSortStatus.setText("正在停止")
+        self._mf_render_run(mode)
+        # The MCU starts ROI detection only after accepting the tagged session.
+        if mode:
+            self.update_image_processing_para()
         else:
-            self.btn_runScreenCell_continue_state = True
-            self.ui.btn_runScreenCell_continue.setStyleSheet("background-color: #4EEE94")
-            self.signal_setImageProcessingWay_UIThread.emit(0) #开始进入capture ROI的筛选
+            # Stop the camera's old ROI session immediately, even if the MCU is shutting down.
+            self.signal_mf_auto_stop_roi.emit(self._mf_auto_run_id, -1)
+            self.signal_setImageProcessingWay_UIThread.emit(-1)
+        self.updata_MCU_tirgger_para()
+        self.signal_mf_auto_session.emit(self._mf_auto_run_id, mode)
+
+    def btn_runScreenCell_continue_function(self):
+        self._mf_change_run(0 if self.btn_runScreenCell_continue_state else 2)
 
     @pyqtSlot()
     def slot_btn_runScreenCell_single_function(self):
-        """单次筛选只进行一次细胞捕获"""
-        """非目标细胞则releaseTrigger后结束"""
-        """目标细胞则往后执行到collectedROI分析,然后结束"""
-        # 关窗开始后不再启动单次筛选；已开着的照常关。
-        if _window_closing(self) and not self.btn_runScreenCell_single_state:
+        self._mf_change_run(0 if self.btn_runScreenCell_single_state else 1)
+
+    def btn_autoSort_function(self):
+        if self._mf_sort_state == "running":
+            self._mf_change_run(0)
+        elif self._mf_sort_state == "idle":
+            self._mf_change_run(3)
+
+    @pyqtSlot(int, bool, bool)
+    def _mf_auto_capture_held(self, session_id, confirmed, eligible):
+        if (_window_closing(self) or session_id != self._mf_auto_run_id or
+                self._mf_manual_release_pending or not MainWindow._mcu_signal_is_current(self)):
             return
-        if getattr(self, "_offline_wiener_thread", None) is not None and not self.btn_runScreenCell_single_state:
-            print("自动筛选启动已阻止：正在离线 Wiener 重建。")
+        self._mf_capture_held = True
+        self._mf_auto_sort_blocked = not eligible
+        if not eligible:
+            self._mf_capture_pulse_pending = False
+        if self._mf_sort_state == "stopping":
+            self._mf_finish_auto_sort_ui(True, "分选已停止，等待人工释放")
             return
-        # single和continue筛选只能存在一个
-        if self.btn_runScreenCell_continue_state:
-            self.btn_runScreenCell_continue_function()
-        if self.btn_runScreenCell_single_state:
-            self.btn_runScreenCell_single_state = False
-            self.ui.btn_runScreenCell_single.setStyleSheet("background-color: #E1E1E1")
-            self.FastCameraThread.image_processor.singleRun = False
-            self.signal_setImageProcessingWay_UIThread.emit(-1)  #关闭ROI图像处理  
+        self._mf_render_run(0)
+        status = "已捕获" if confirmed else "捕获结果未确认"
+        self.ui.lb_trappedROI_state.setText(
+            status + "，本轮结束" if eligible else "阀指令未确认，请检查串口")
+        if self._mf_capture_pulse_pending:
+            self.ui.lb_autoSortStatus.setText("捕获脉冲进行中")
         else:
-            self.btn_runScreenCell_single_state = True
-            self.ui.btn_runScreenCell_single.setStyleSheet("background-color: #4EEE94")
-            self.FastCameraThread.image_processor.singleRun = True
-            self.signal_setImageProcessingWay_UIThread.emit(0) #开始进入capture ROI的筛选
+            self.ui.lb_autoSortStatus.setText("保持细胞，可再次启动或 Auto Sort" if eligible else "阀状态未确认")
+        if not eligible:
+            self.ui.btn_triggerCapture.setEnabled(False)
+        if eligible:
+            print(f"{status}；本轮结束，可再次手动启动、Release 或 Auto Sort；不会自动释放。")
+        else:
+            print("阀状态未确认；请核实并人工 Release。")
+
+    @pyqtSlot(int)
+    def _mf_auto_run_finished(self, session_id):
+        if (not _window_closing(self) and session_id == self._mf_auto_run_id
+                and MainWindow._mcu_signal_is_current(self)):
+            if self._mf_sort_state == "stopping":
+                self._mf_finish_auto_sort_ui(False, "自动分选已停止")
+            else:
+                self._mf_render_run(0)
+
+    @pyqtSlot(int, bool, bool, str)
+    def _mf_auto_sort_finished(self, session_id, held, eligible, message):
+        if (_window_closing(self) or session_id != self._mf_auto_run_id
+                or not MainWindow._mcu_signal_is_current(self)):
+            return
+        self._mf_auto_sort_blocked = held and not eligible
+        self._mf_finish_auto_sort_ui(held, message)
+
+    def _mf_finish_auto_sort_ui(self, held, message):
+        self._mf_sort_state = "idle"
+        self._mf_capture_held = held
+        if not held:
+            self._mf_auto_sort_blocked = False
+            self._mf_held_has_roi_id = False
+        self._mf_render_run(0)
+        self.ui.lb_trappedROI_state.setText("等待人工处理" if held else "已释放")
+        self.ui.lb_autoSortStatus.setText(message.split("：", 1)[0])
+        detail = message
+        if self._mf_auto_sort_blocked:
+            detail += "。若命令部分写入或阀状态不明，请先核实并重新连接，再人工放行。"
+        self.ui.lb_autoSortStatus.setToolTip(detail)
+        if not self._mf_sort_view_has_result:
+            self._mf_sort_keyframe_labels("无关键帧", f"本轮未取得 Sort ROI 判定帧：{message}")
+            self.ui.lb_sortROI_state.setText("无关键帧")
+            self.ui.lb_sortROI_state.setToolTip(message)
+        self.updata_MCU_tirgger_para()
+        ready = MainWindow._mcu_manual_ready(self) and self._mf_manual_release_pending is None
+        self.ui.btn_triggerCapture.setEnabled(ready and not self._mf_auto_sort_blocked)
+        for button in (self.ui.btn_triggerRelease, self.ui.btn_enterRinseChannelModel):
+            button.setEnabled(ready)
+        print(message)
+
+    def _mf_take_manual_control(self):
+        if self.btn_runScreenCell_single_state or self.btn_runScreenCell_continue_state:
+            self._mf_change_run(0)
 
     def btn_recountCell_number_function(self):
         "将统计的细胞数值归0"
         self.cell_ID = 0                   # 用来记录是哪次细胞的
+        self._mf_held_has_roi_id = False
         self.totalNumb_capture = 0
         self.totalNumb_trapped = 0
         self.totalNumb_relese = 0
+        self.totalNumb_sort = 0
+        self.sortCell_miss = 0
         self.totalNumb_collected = 0
         self.totalNumb_functionMeasurement_start = 0
         self.totalNumb_functionMeasurement_end = 0
@@ -1334,6 +1540,7 @@ class MainWindow(SimMainWindow):
         para["threshold_Bi"]            = self.ui.spb_threshold_Bi.value()
         para["minArea"]                 = self.ui.spb_minArea.value()
         para["maxArea"]                 = self.ui.spb_maxArea.value()
+        para["sortFrames"]              = self.ui.spb_sortFrames.value()
         para["collectFrames"]           = self.ui.spb_collectFrames.value()
         para["trapFrames"]              = self.ui.spb_trapFrames.value()
         para["displayGray_max"]         = self.ui.spb_fastCamera_displayGray_max.value()
@@ -1354,11 +1561,11 @@ class MainWindow(SimMainWindow):
         para["cellFlowThroughROI_Y"]            = self.ui.spb_cellFlowThroughROI_Y.value()
         para["cellFlowThroughROI_width"]        = self.ui.spb_cellFlowThroughROI_width.value()
         para["cellFlowThroughROI_height"]       = self.ui.spb_cellFlowThroughROI_height.value()
-        # Hidden compatibility values for legacy FastCameraThread way 3; no UI controls feed these fields.
-        para["sortROI_X"]               = 0
-        para["sortROI_Y"]               = 0
-        para["sortROI_width"]           = 1
-        para["sortROI_height"]          = 1
+        # Sort ROI
+        para["sortROI_X"]               = self.ui.spb_sortROI_X.value()
+        para["sortROI_Y"]               = self.ui.spb_sortROI_Y.value()
+        para["sortROI_width"]           = self.ui.spb_sortROI_width.value()
+        para["sortROI_height"]          = self.ui.spb_sortROI_height.value()
 
         # collected Cells ROI
         para["collectedROI_X"]               = self.ui.spb_collectedROI_X.value()
@@ -1401,7 +1608,7 @@ class MainWindow(SimMainWindow):
         experiment_imfo["spb_triggerCapture_time"] = str(self.ui.spb_triggerCapture_time.value())
         experiment_imfo["spb_triggerFunction_time"] = str(self.ui.spb_triggerFunction_time.value())
         experiment_imfo["spb_triggerRelease_time"] = str(self.ui.spb_triggerRelease_time.value())
-        experiment_imfo["spb_triggerReleaseSort_time"] = str(self.ui.spb_triggerReleaseSort_time.value())
+        experiment_imfo["spb_triggerSort_time"] = str(self.ui.spb_triggerSort_time.value())
         experiment_imfo["spb_preTriggerBuffer"] = str(self.ui.spb_preTriggerBuffer.value())
         experiment_imfo["spb_sCMOS_preTriggerBuffer"] = str(self.ui.spb_sCMOS_preTriggerBuffer.value())
         experiment_imfo["fastCameraMaxGrayscale"] =  self.ui.spb_fastCamera_displayGray_max.value()        
@@ -1415,17 +1622,19 @@ class MainWindow(SimMainWindow):
             0: ("Capture_ROI",self.ui.lb_cellFlowThroughROIView_original,self.ui.lb_cellFlowThroughROIView_processed,self.ui.lb_cellFlowThroughROIView_target),
             1: ("Trapped_ROI",self.ui.lb_trappedROIView_original,self.ui.lb_trappedROIView_processed,self.ui.lb_trappedROIView_target),
             2: ("Release_ROI",self.ui.lb_cellFlowThroughROIView_original,self.ui.lb_cellFlowThroughROIView_processed,self.ui.lb_cellFlowThroughROIView_target),
+            3: ("Sort_ROI",self.ui.lb_sortROIView_original,self.ui.lb_sortROIView_processed,self.ui.lb_sortROIView_target),
             4: ("Collected_ROI",self.ui.lb_collectedROIView_original,self.ui.lb_collectedROIView_processed,self.ui.lb_collectedROIView_target),
         }
         #参数为0时-capture:1.ID; 2.area; 3.X; 4.Y; 5.total; 6.算法时间; 7. 间隔时间;
         #参数为1时-capture:1.ID; 2.area; 3.total; 4.miss;  5.ROI_result-state;
         #参数为2时-capture:1.ID;  2.total; 3.算法时间; 4. 间隔时间; 
-        #参数为4时-capture:1.ID; 2.area; 3.X; 4.Y; 5.total; 6.miss;  7.算法时间; 8. 间隔时间; 9.ROI_result-state;
+        #参数为3或4时:1.ID; 2.area; 3.X; 4.Y; 5.total; 6.miss;  7.算法时间; 8. 间隔时间; 9.ROI_result-state;
         #7代表Function Measurement ROI分析的参数。1.ID; 2.total; 3.miss; 4.state; 5.Lenth(pixel)就是轮廓最低点的y位置;
         self.roi_display_lb = {
             0: (self.ui.lb_captureCell_id,self.ui.lb_captureCellArea, self.ui.lb_captureCell_X,self.ui.lb_captureCell_Y,self.ui.lb_captureCell_total,self.ui.lb_captureCell_algorithmTime,self.ui.lb_captureCell_intervalTime),
             1: (self.ui.lb_trappedCell_id,self.ui.lb_trappedCellArea,self.ui.lb_trappedCell_total,self.ui.lb_trappedCell_miss,self.ui.lb_trappedROI_state),
             2: (self.ui.lb_releaseCell_id,self.ui.lb_releaseCell_total,self.ui.lb_releaseCell_algorithmTime,self.ui.lb_releaseCell_intervalTime),
+            3: (self.ui.lb_sortCell_id,self.ui.lb_sortCellArea,self.ui.lb_sortCell_X,self.ui.lb_sortCell_Y,self.ui.lb_sortCell_total,self.ui.lb_sortCell_miss,self.ui.lb_sortCell_algorithmTime,self.ui.lb_sortCell_intervalTime,self.ui.lb_sortROI_state),
             4: (self.ui.lb_collectedCell_id,self.ui.lb_collectedCellArea, self.ui.lb_collectedCell_X,self.ui.lb_collectedCell_Y,self.ui.lb_collectedCell_total,self.ui.lb_collectedCell_miss,self.ui.lb_collectiveCell_algorithmTime,self.ui.lb_collectedCell_intervalTime,self.ui.lb_collectedROI_state),
         }
         # 二值化阈值
@@ -1447,6 +1656,11 @@ class MainWindow(SimMainWindow):
         self.trappedROI_Y       = self.ui.spb_trappedROI_Y.value()
         self.trappedROI_width   = self.ui.spb_trappedROI_width.value()
         self.trappedROI_height  = self.ui.spb_trappedROI_height.value()
+        # Sort ROI
+        self.sortROI_X = self.ui.spb_sortROI_X.value()
+        self.sortROI_Y = self.ui.spb_sortROI_Y.value()
+        self.sortROI_width = self.ui.spb_sortROI_width.value()
+        self.sortROI_height = self.ui.spb_sortROI_height.value()
         # collected ROI
         self.collectedROI_X = self.ui.spb_collectedROI_X.value()
         self.collectedROI_Y = self.ui.spb_collectedROI_Y.value()
@@ -1457,11 +1671,13 @@ class MainWindow(SimMainWindow):
             0: (self.captureROI_X+self.cellFlowThroughROI_X, self.cellFlowThroughROI_Y, self.captureROI_width, self.cellFlowThroughROI_height),
             1: (self.trappedROI_X, self.trappedROI_Y, self.trappedROI_width, self.trappedROI_height),
             2: (self.cellFlowThroughROI_X, self.cellFlowThroughROI_Y, self.cellFlowThroughROI_width, self.cellFlowThroughROI_height),
+            3: (self.sortROI_X, self.sortROI_Y, self.sortROI_width, self.sortROI_height),
             4: (self.collectedROI_X, self.collectedROI_Y, self.collectedROI_width, self.collectedROI_height),
         }
         self.roi_diff_disply_lb = {
             1:(self.ui.lb_trappedROIView_BgDiff_Bi),
             2:(self.ui.lb_cellFlowThroughROIView_BgDiff_Bi),
+            3:(self.ui.lb_sortROIView_BgDiff_Bi),
             4:(self.ui.lb_collectedROIView_BgDiff_Bi),
         } 
 
@@ -1503,6 +1719,11 @@ class MainWindow(SimMainWindow):
         else:
             self.btn_trappedROI_view_state = True
             self.ui.btn_trappedROI_view.setStyleSheet("background-color: #FFCCCC")
+
+    def btn_sortROI_view_function(self):
+        self.btn_sortROI_view_state = not self.btn_sortROI_view_state
+        color = "#87CEEB" if self.btn_sortROI_view_state else "#E1E1E1"
+        self.ui.btn_sortROI_view.setStyleSheet(f"background-color: {color}")
 
     def btn_collectedROI_view_function(self):
         """collected cells ROI启动按钮功能"""
@@ -1716,32 +1937,27 @@ class MainWindow(SimMainWindow):
             #保连接保存完成的信号  开始保存发送 0 ，保存结束发送 1 sCMOS
             #self.sCMOSCameraThread.sCMOS_video_saver.signal_finished_triggerSaveVideo.connect(self.slot_handle_sCMOS_save_video_finis
             #将图像处理的参数发送和图像处理线程的接收函数连接
-            self.signal_sendImageProcessingPara.connect(self.FastCameraThread.image_processor.slot_image_processing_parameters)
+            self.signal_sendImageProcessingPara.connect(
+                self.FastCameraThread.image_processor.slot_image_processing_parameters, Qt.DirectConnection
+            )
             #先发送一次参数
             #连接图像处理完和显示的信号
             self.FastCameraThread.image_processor.signal_processedROIImage_for_view.connect(self.slot_display_processed_ROI_image)
-            #这是手动选择是否为目标细胞
-            self.signal_isTarget.connect(self.MCUTriggerThread.worker.slot_finish_ROI_processing)
-
-            #连接连续筛选的信号
-            self.FastCameraThread.image_processor.signal_finishROIProcessing.connect(self.MCUTriggerThread.worker.slot_finish_ROI_processing)
-            #将单片机的trigger信号和视频保存联系在一起
-            self.MCUTriggerThread.worker.signal_sendTriggerforVideoSaving.connect(self.btn_triggerSaveVideo_function)
-            self.MCUTriggerThread.worker.signal_sendTriggerforVideoSaving_sCMOS.connect(self.btn_sCMOS_videoSave_function)
-            #连接图像保存的实验参数信号
+            # The image processor only reports observations for the session that saw the frame.
+            processor = self.FastCameraThread.image_processor
+            worker = self.MCUTriggerThread.worker
+            processor.signal_finish_auto_ROI_processing.connect(worker.slot_finish_auto_ROI_processing)
+            worker.signal_sendTriggerforVideoSaving.connect(self.btn_triggerSaveVideo_function)
+            worker.signal_sendTriggerforVideoSaving_sCMOS.connect(self.btn_sCMOS_videoSave_function)
             self.signal_sendExperimentImfo.connect(self.FastCameraThread.video_saver.slot_receive_expeimentData_forVideoNamed)
-            # 把singleRun和其关闭信号连接
-            self.MCUTriggerThread.worker.signal_close_btn_runScreenCell_single_function.connect(self.slot_btn_runScreenCell_single_function)
-            # 把singleRun和其关闭信号连接
-            #连接MCU信号和图像处理状态
-            self.MCUTriggerThread.worker.signal_setImageProcessingWay_MCUThread.connect(self.FastCameraThread.image_processor.slot_set_image_processing_way)
-
-            self.signal_setImageProcessingWay_UIThread.connect(self.FastCameraThread.image_processor.slot_set_image_processing_way)
-            #专门为了Delay Sort Trigger Model 使用，防止连续发送release和sort 信号导致单片机报错，所以通过信号转折一下
-
-            self.MCUTriggerThread.worker.signal_forDelaySort.connect(self.FastCameraThread.image_processor.slot_forDelaySort)
+            # These direct slots take a short state lock only. Recognition runs off the acquisition thread.
+            worker.signal_set_auto_processing_way.connect(processor.slot_set_auto_processing_way, Qt.DirectConnection)
+            self.signal_mf_auto_stop_roi.connect(processor.slot_set_auto_processing_way, Qt.DirectConnection)
+            self.signal_setImageProcessingWay_UIThread.connect(processor.slot_set_image_processing_way)
             # 背景图片发送给图像处理线程
-            self.signal_sendBackgroundFrame.connect(self.FastCameraThread.image_processor.slot_updateBackgroundFrame)
+            self.signal_sendBackgroundFrame.connect(
+                self.FastCameraThread.image_processor.slot_updateBackgroundFrame, Qt.DirectConnection
+            )
             # 关闭missEvent视频保存按钮
             self.FastCameraThread.image_processor.signal_closeMissEventVideoSave.connect(self.btn_missEventVideoSaveModel_function)
 
@@ -1830,6 +2046,16 @@ class MainWindow(SimMainWindow):
             self._mcu_stop_bridge = None
         if self.MCUTriggerThread is thread:
             self.MCUTriggerThread = None
+            self._mf_auto_run_id = getattr(self, "_mf_auto_run_id", 0) + 1
+            self._mf_capture_held = False
+            self._mf_capture_pulse_pending = False
+            self._mf_held_has_roi_id = False
+            self._mf_manual_release_pending = None
+            self._mf_sort_state = "idle"
+            self._mf_auto_sort_blocked = False
+            if hasattr(self, "ui"):
+                self.ui.btn_autoSort.setText("Auto Sort")
+                self.ui.btn_autoSort.setEnabled(False)
         try:
             thread.deleteLater()
         except (AttributeError, RuntimeError):
@@ -1850,6 +2076,10 @@ class MainWindow(SimMainWindow):
     def disconnection_camera_function(self):
         """断开连接的相机"""
         if self.FastCameraThread:
+            if (self.btn_runScreenCell_single_state or self.btn_runScreenCell_continue_state
+                    or self._mf_sort_state == "running"):
+                self._mf_change_run(0)
+            self.ui.btn_autoSort.setEnabled(False)
             self._request_legacy_camera_stop()
 
     @pyqtSlot()
@@ -1893,15 +2123,17 @@ class MainWindow(SimMainWindow):
         #信号和槽函数的连接----trigger信号的连接
         #Capture信号的连接
         self.signal_btn_triggerCapture.connect(self.MCUTriggerThread.worker.slot_btn_triggerCapture)
+        self.MCUTriggerThread.worker.signal_capture_pulse_started.connect(self._mf_capture_pulse_started)
         self.MCUTriggerThread.worker.signal_btn_triggerCapture_finish.connect(self.slot_btn_triggerCapture_finish)
         #Release信号连接
         self.signal_btn_triggerRelease.connect(self.MCUTriggerThread.worker.slot_btn_triggerRelease)
         self.MCUTriggerThread.worker.signal_btn_triggerRelease_finish.connect(self.slot_btn_triggerRelease_finish)
         #Function只作为等待时间: 自动筛选路径由MCU状态机等待, 手动按钮在UI线程本地等待。
-        self.MCUTriggerThread.worker.signal_btn_triggerFunction_finish.connect(self.slot_btn_triggerFunction_finish)
-        #Release+Sort信号连接
-        self.signal_btn_triggerReleaseSort.connect(self.MCUTriggerThread.worker.slot_btn_triggerReleaseSort)
-        self.MCUTriggerThread.worker.signal_btn_triggerReleaseSort_finish.connect(self.slot_btn_triggerReleaseSort_finish)
+        self.signal_mf_auto_session.connect(self.MCUTriggerThread.worker.slot_set_auto_session)
+        self.MCUTriggerThread.worker.signal_auto_capture_held.connect(self._mf_auto_capture_held)
+        self.MCUTriggerThread.worker.signal_manual_pressure_failed.connect(self._mf_pressure_failed)
+        self.MCUTriggerThread.worker.signal_auto_run_finished.connect(self._mf_auto_run_finished)
+        self.MCUTriggerThread.worker.signal_auto_sort_finished.connect(self._mf_auto_sort_finished)
         # 把目前界面上的毫秒参数排在打开串口之前；这一步不需要高速相机，
         # 并且 MCU 就绪通知不会早于这份参数。
         self.signal_updataMCURecevieParameter.connect(self.MCUTriggerThread.worker.slot_MCU_updata_receive_parameter)
@@ -1923,7 +2155,9 @@ class MainWindow(SimMainWindow):
     def updata_MCU_tirgger_para(self):
         para = {}
         # 筛选模式
-        if self.btn_runScreenCell_continue_state:
+        if self._mf_sort_state == "running":
+            para["runModel"] = 3
+        elif self.btn_runScreenCell_continue_state:
             para["runModel"] = 2 #连续筛选模式
         elif self.btn_runScreenCell_single_state:
             para["runModel"] = 1 #单次筛选模式
@@ -1934,7 +2168,7 @@ class MainWindow(SimMainWindow):
         para["spb_triggerCapture_time"]                 = self.ui.spb_triggerCapture_time.value()
         para["spb_triggerFunction_time"]                = self.ui.spb_triggerFunction_time.value()
         para["spb_triggerRelease_time"]                 = self.ui.spb_triggerRelease_time.value()
-        para["spb_triggerReleaseSort_time"]             = self.ui.spb_triggerReleaseSort_time.value()
+        para["spb_triggerSort_time"]                    = self.ui.spb_triggerSort_time.value()
         para["trapFrames"]                              = self.ui.spb_trapFrames.value()
         para["trapBalance_Time"]                        = self.ui.spb_trapBalance_Time.value()
         para["isTarget"]                                = self.ui.chb_isTarget.isChecked()
@@ -1963,6 +2197,8 @@ class MainWindow(SimMainWindow):
             self.btn_cellFlowThroughROI_view_function()
         if self.btn_trappedROI_view_state:
             self.btn_trappedROI_view_function()
+        if self.btn_sortROI_view_state:
+            self.btn_sortROI_view_function()
         if self.btn_collectedROI_view_state:
             self.btn_collectedROI_view_function()            
         # 图像处理模块
@@ -1978,7 +2214,7 @@ class MainWindow(SimMainWindow):
         #禁用单片机通信触发模块
         self.ui.btn_triggerCapture.setEnabled(False)
         self.ui.btn_triggerFunction.setEnabled(False)
-        self.ui.btn_triggerReleaseSort.setEnabled(False)
+        self.ui.btn_autoSort.setEnabled(False)
         self.ui.btn_triggerRelease.setEnabled(False)
 
 
@@ -2030,7 +2266,8 @@ class MainWindow(SimMainWindow):
             return
         if state in (0, 2):
             self._mcu_connected_thread = None
-            for button in (self.ui.btn_triggerCapture, self.ui.btn_triggerRelease, self.ui.btn_triggerReleaseSort):
+            self.ui.btn_autoSort.setEnabled(False)
+            for button in (self.ui.btn_triggerCapture, self.ui.btn_triggerRelease):
                 button.setEnabled(False)
             if state == 0:
                 qw.QMessageBox.warning(self, "错误信息", "MCU 串口打开失败，请检查所选串口及占用。")
@@ -2062,7 +2299,6 @@ class MainWindow(SimMainWindow):
             #启用单片机trigger通信模块
             self.ui.btn_triggerCapture.setEnabled(True)
             self.ui.btn_triggerFunction.setEnabled(True)
-            self.ui.btn_triggerReleaseSort.setEnabled(True)
             self.ui.btn_triggerRelease.setEnabled(True)
 
             #图像处理模块
@@ -2141,6 +2377,8 @@ class MainWindow(SimMainWindow):
             if self.btn_trappedROI_view_state:
                 # trapped ROI 显示 粉红色显示
                 self.ROI_live_view(display_frame,self.trappedROI_X,self.trappedROI_Y,self.trappedROI_width,self.trappedROI_height,204,204,255)  # BGR #FFCCCC
+            if self.btn_sortROI_view_state:
+                self.ROI_live_view(display_frame,self.sortROI_X,self.sortROI_Y,self.sortROI_width,self.sortROI_height,235,206,135)  # BGR #87CEEB
              
             if self.btn_collectedROI_view_state:
                 # 搜集的细胞ROI鲜红色
@@ -2193,10 +2431,10 @@ class MainWindow(SimMainWindow):
                 # 形态学处理
                 closed = cv2.morphologyEx(binary_8bit, cv2.MORPH_CLOSE, self.kernel, iterations=1)
                 opened = cv2.morphologyEx(closed, cv2.MORPH_OPEN, self.kernel, iterations=1)
-                for i in (1,2,4):
+                for i in (1,2,3,4):
                     roi_x, roi_y, roi_w, roi_h = self.roi_way[i]
-                    if i == 4:
-                        diff_roi_frame = self._collected_background_diff_roi(frame_16bit, roi_x, roi_y, roi_w, roi_h)
+                    if i in (1, 3, 4):
+                        diff_roi_frame = self._roi_background_diff(frame_16bit, roi_x, roi_y, roi_w, roi_h)
                     else:
                         diff_roi_frame = opened[roi_y:roi_y+roi_h, roi_x:roi_x+roi_w]
                     diff_display_view = self.roi_diff_disply_lb[i]
@@ -2204,6 +2442,17 @@ class MainWindow(SimMainWindow):
                 self.display_ROI_image(opened,self.ui.lb_cameraView_BgDiff_Bi)
         except Exception as e:
             print(f"显示错误: {str(e)}")
+
+    def _mf_sort_keyframe_labels(self, placeholder, note):
+        """Three representations of one Sort ROI decision; never three camera time points."""
+        for label, title in (
+            (self.ui.lb_sortROIView_original, "原图"),
+            (self.ui.lb_sortROIView_processed, "二值图"),
+            (self.ui.lb_sortROIView_target, "目标轮廓"),
+        ):
+            label.setToolTip(f"{title}：{note}")
+            if placeholder is not None:
+                label.setText(f"{title}\n{placeholder}")
 
     @pyqtSlot(object) #处理后的ROI显示
 
@@ -2225,6 +2474,12 @@ class MainWindow(SimMainWindow):
         """显示ROI图像"""
         """耗时400-800us"""
         imageProcessing_way = ROI_para["imageProcessing_way"] #非控件
+        if imageProcessing_way == 3:
+            # GUI delivery can lag MCU completion or cancellation. A legitimate
+            # result for the current (even completed) round is still displayable.
+            session = ROI_para.get("session_id")
+            if session is not None and (session != self._mf_auto_run_id or _window_closing(self)):
+                return
         #ID_add              = ROI_para["ID_add"] 这是固定的，只有0会+1
         algorithm_time      = math.ceil(ROI_para["algorithm_time"])
         interval_time       = ROI_para["interval_time"]
@@ -2248,6 +2503,7 @@ class MainWindow(SimMainWindow):
         if imageProcessing_way == 0: # cell flow through _roi
             ID_lb ,area_lb, x_lb, y_lb,total_lb,algorithm_time_lb,interval_time_lb = self.roi_display_lb[imageProcessing_way]
             self.cell_ID += 1
+            self._mf_held_has_roi_id = True
             self.totalNumb_capture = self.totalNumb_capture + total_add
             ID = self.cell_ID
             total_number = self.totalNumb_capture
@@ -2284,7 +2540,8 @@ class MainWindow(SimMainWindow):
             area_lb.setText(str(cell_area))
             total_lb.setText(str(self.totalNumb_trapped))
             miss_lb.setText(str(self.trappedCell_miss))
-            roi_state_lb.setText(str(processing_state))
+            if not self._mf_capture_held:
+                roi_state_lb.setText(str(processing_state))
 
         elif imageProcessing_way == 2: # relese_roi
             ID_lb,total_lb,algorithm_time_lb,interval_time_lb = self.roi_display_lb[imageProcessing_way]
@@ -2294,6 +2551,27 @@ class MainWindow(SimMainWindow):
             total_lb.setText(str(self.totalNumb_relese))
             algorithm_time_lb.setText(str(algorithm_time))
             interval_time_lb.setText(str(interval_time))
+
+        elif imageProcessing_way == 3: # sort_roi
+            ID_lb, area_lb, x_lb, y_lb, total_lb, miss_lb, algorithm_time_lb, interval_time_lb, roi_state_lb = self.roi_display_lb[imageProcessing_way]
+            self.totalNumb_sort += total_add
+            self._mf_sort_view_has_result = True
+            note = ROI_para.get("keyframe_note", "同一帧的 Sort ROI 判定结果")
+            self._mf_sort_keyframe_labels("无有效帧" if roi_frame is None else None, note)
+            roi_state_lb.setToolTip(note)
+            self.sortCell_miss += miss_add
+            ID = self.cell_ID
+            total_number = self.totalNumb_sort
+            miss_number = self.sortCell_miss
+            ID_lb.setText(str(ID))
+            area_lb.setText(str(cell_area))
+            x_lb.setText(str(cell_cX))
+            y_lb.setText(str(cell_cY))
+            total_lb.setText(str(total_number))
+            miss_lb.setText(str(miss_number))
+            algorithm_time_lb.setText(str(algorithm_time))
+            interval_time_lb.setText(str(interval_time))
+            roi_state_lb.setText(str(processing_state))
 
         elif imageProcessing_way == 4: # collected_roi
             ID_lb ,area_lb, x_lb, y_lb,total_lb,miss_lb,algorithm_time_lb,interval_time_lb,roi_state_lb = self.roi_display_lb[imageProcessing_way]
@@ -2345,6 +2623,10 @@ class MainWindow(SimMainWindow):
         #显示队列的元素个数
         self.ui.spb_roiDataNumber.setValue(len(self.roi_data_queue))
         
+        # Invalid ROI/background can be a recorded miss without any real image.
+        # Do not pass missing pixels to Qt/OpenCV or publish substitute bitmaps.
+        if imageProcessing_way == 3 and roi_frame is None:
+            return
         #显示原始图像
         self.display_ROI_image(roi_frame,original_view)
         #显示形态学运算后的二值化图像
@@ -2359,47 +2641,24 @@ class MainWindow(SimMainWindow):
 
     def display_ROI_image(self, frame, ui_lb_View):
         try:
-            # 获取原始图像的尺寸
-            original_height, original_width = frame.shape[:2]
-            # 获取 QLabel 的尺寸
-            label_width = ui_lb_View.width()
-            label_height = ui_lb_View.height()
-            
-            # 计算缩放比例（完全覆盖 QLabel）
-            scale_width = label_width / original_width
-            scale_height = label_height / original_height
-            scale = min(scale_width, scale_height)  # 选择较大的比例
-            
-            # 计算缩放后的尺寸
-            display_width = int(original_width * scale)
-            display_height = int(original_height * scale)
-            
-            # 调整图像大小
-            display_frame = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR), (display_width, display_height))
-            
-            # 转换为 QImage
-            h, w, ch = display_frame.shape
-            bytes_per_line = ch * w
-            q_img = QImage(display_frame.data, w, h, bytes_per_line, QImage.Format_BGR888)
-            
-            # 转换为 QPixmap
-            pixmap = QPixmap.fromImage(q_img)
-            
-            # 计算裁剪区域（居中裁剪）
-            x_offset = (display_width - label_width) // 2
-            y_offset = (display_height - label_height) // 2
-            cropped_pixmap = pixmap.copy(x_offset, y_offset, label_width, label_height)
-            
-            # 设置 QLabel 显示图像
-            ui_lb_View.setPixmap(cropped_pixmap)
+            # All ROI image widgets are AspectFitImageLabel. Keep the whole crop
+            # at native resolution; the widget scales it once, even after a resize.
+            pixels = np.ascontiguousarray(frame, dtype=np.uint8)
+            h, w = pixels.shape
+            if not h or not w:
+                return
+            image = QImage(pixels.data, w, h, pixels.strides[0], QImage.Format_Grayscale8)
+            ui_lb_View.setPixmap(QPixmap.fromImage(image.copy()))
             ui_lb_View.setAlignment(Qt.AlignCenter)
         except Exception as e:
             print(f"显示错误: {str(e)}")
 
-    def _collected_background_diff_roi(self, frame_16bit, roi_x, roi_y, roi_w, roi_h):
+    def _roi_background_diff(self, frame_16bit, roi_x, roi_y, roi_w, roi_h):
         roi_frame = frame_16bit[roi_y:roi_y+roi_h, roi_x:roi_x+roi_w]
-        blur_roi_frame = cv2.GaussianBlur(roi_frame.astype(np.float32), (3,3), sigmaX=0.8).astype(np.uint16)
         roi_background_frame = self.background_frame[roi_y:roi_y+roi_h, roi_x:roi_x+roi_w]
+        if roi_frame.shape != (roi_h, roi_w) or roi_background_frame.shape != (roi_h, roi_w):
+            return np.zeros((max(roi_h, 1), max(roi_w, 1)), dtype=np.uint8)
+        blur_roi_frame = cv2.GaussianBlur(roi_frame.astype(np.float32), (3,3), sigmaX=0.8).astype(np.uint16)
         diff_roi_frame = cv2.absdiff(roi_background_frame, blur_roi_frame)
         _, binary = cv2.threshold(
             diff_roi_frame,
@@ -2408,9 +2667,9 @@ class MainWindow(SimMainWindow):
             cv2.THRESH_BINARY,
         )
         binary_8bit = cv2.convertScaleAbs(binary, alpha=255.0/65535.0)
-        collected_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3,3))
-        closed = cv2.morphologyEx(binary_8bit, cv2.MORPH_CLOSE, collected_kernel, iterations=1)
-        return cv2.morphologyEx(closed, cv2.MORPH_OPEN, collected_kernel, iterations=1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3,3))
+        closed = cv2.morphologyEx(binary_8bit, cv2.MORPH_CLOSE, kernel, iterations=1)
+        return cv2.morphologyEx(closed, cv2.MORPH_OPEN, kernel, iterations=1)
 
     def ROI_live_view(self,display_frame,roi_x,roi_y,width,height,B,G,R):
         """显示框选ROI的区域"""
@@ -2561,42 +2820,96 @@ class MainWindow(SimMainWindow):
 
     # Trigger Control 模块
     def btn_triggerCapture_function(self):
-        """"Trigger信号相关函数"""
-        if not MainWindow._mcu_manual_ready(self):
+        if (not MainWindow._mcu_manual_ready(self) or self._mf_manual_release_pending
+                or self._mf_sort_state != "idle" or self._mf_auto_sort_blocked):
             return
-        #self.ui.btn_triggerCapture.setEnabled(False)
+        self._mf_take_manual_control()
+        if not self._mf_capture_held:
+            self._mf_held_has_roi_id = False
+        self._mf_capture_held = True
+        self._mf_auto_sort_blocked = False
+        self._mf_capture_pulse_pending = True
+        self._mf_render_run(0)
+        self.ui.lb_trappedROI_state.setText("已发送捕获")
+        self.ui.lb_autoSortStatus.setText("捕获脉冲进行中")
+        self.ui.btn_triggerCapture.setEnabled(False)
         self.signal_btn_triggerCapture.emit()
+
+    @pyqtSlot()
+    def _mf_capture_pulse_started(self):
+        if MainWindow._mcu_signal_is_current(self) and not _window_closing(self):
+            self._mf_capture_pulse_pending = True
+            self.ui.lb_autoSortStatus.setText("捕获脉冲进行中")
+            mode = 1 if self.btn_runScreenCell_single_state else 2 if self.btn_runScreenCell_continue_state else 0
+            self._mf_render_run(mode)
 
     @pyqtSlot()
     def slot_btn_triggerCapture_finish(self):
         if MainWindow._mcu_signal_is_current(self):
-            self.ui.btn_triggerCapture.setEnabled(MainWindow._mcu_manual_ready(self))
+            self._mf_capture_pulse_pending = False
+            mode = 1 if self.btn_runScreenCell_single_state else 2 if self.btn_runScreenCell_continue_state else 0
+            self._mf_render_run(mode)
+            if mode:
+                self.ui.lb_autoSortStatus.setText("等待 Trapped ROI")
+            elif self._mf_capture_held and not self._mf_auto_sort_blocked and self._mf_sort_state == "idle":
+                self.ui.lb_autoSortStatus.setText("保持细胞，可再次启动或 Auto Sort")
+            if (not self._mf_manual_release_pending and self._mf_sort_state == "idle"
+                    and not self._mf_auto_sort_blocked):
+                self.ui.btn_triggerCapture.setEnabled(MainWindow._mcu_manual_ready(self))
 
-    def btn_triggerReleaseSort_function(self):
-        """"Trigger信号相关函数"""
-        if not MainWindow._mcu_manual_ready(self):
+    def _mf_begin_manual_release(self):
+        if (not MainWindow._mcu_manual_ready(self) or self._mf_manual_release_pending
+                or self._mf_sort_state != "idle"):
             return
-        # 禁用按钮，防止重复点击
-        self.ui.btn_triggerReleaseSort.setEnabled(False)
-        self.signal_btn_triggerReleaseSort.emit()
-
-    @pyqtSlot()
-    def slot_btn_triggerReleaseSort_finish(self):
-        if MainWindow._mcu_signal_is_current(self):
-            self.ui.btn_triggerReleaseSort.setEnabled(MainWindow._mcu_manual_ready(self))
-
-    def btn_triggerRelease_function(self):# 默认值为0，表示仅仅进行release Trigger
-        """"Release信号相关函数"""
-        if not MainWindow._mcu_manual_ready(self):
+        if any(getattr(self, "btn_rinseChannel" + channel + "_state", False)
+               for channel in ("Capture", "Release", "Sort")):
+            print("请先关闭 Rinse Channel，再发送人工释放指令。")
             return
-        # 禁用按钮，防止重复点击
-        self.ui.btn_triggerRelease.setEnabled(False)
+        self._mf_take_manual_control()
+        self._mf_manual_release_pending = "release"
+        self._mf_render_run(0)
+        # Do not interleave a second valve command with the timed manual Release.
+        for b in (self.ui.btn_triggerCapture, self.ui.btn_triggerRelease):
+            b.setEnabled(False)
         self.signal_btn_triggerRelease.emit()
+
+    @pyqtSlot(str)
+    def _mf_pressure_failed(self, reason):
+        if _window_closing(self) or not MainWindow._mcu_signal_is_current(self):
+            return
+        self._mf_manual_release_pending = None
+        self._mf_capture_held = True
+        self._mf_capture_pulse_pending = False
+        self._mf_auto_sort_blocked = True
+        self._mf_render_run(0)
+        self.ui.lb_autoSortStatus.setText("阀状态未确认")
+        self.ui.lb_trappedROI_state.setText("阀指令未确认，请检查串口")
+        self.ui.lb_trappedROI_state.setToolTip(f"{reason}。若命令部分写入或阀状态不明，请先核实并重新连接，再人工放行。")
+        self.ui.btn_triggerCapture.setEnabled(False)
+        self.ui.btn_triggerRelease.setEnabled(MainWindow._mcu_manual_ready(self))
+        print(f"阀指令发送失败；不会自动放行或重新筛选：{reason}")
+
+    def _mf_finish_manual_release(self):
+        if not MainWindow._mcu_signal_is_current(self) or self._mf_manual_release_pending != "release":
+            return
+        self._mf_manual_release_pending = None
+        self._mf_capture_held = False
+        self._mf_capture_pulse_pending = False
+        self._mf_held_has_roi_id = False
+        self._mf_auto_sort_blocked = False
+        self._mf_render_run(0)
+        self.ui.lb_autoSortStatus.setText("等待捕获")
+        self.ui.lb_trappedROI_state.setText("人工释放指令已完成")
+        self.ui.lb_trappedROI_state.setToolTip("")
+        for b in (self.ui.btn_triggerCapture, self.ui.btn_triggerRelease):
+            b.setEnabled(MainWindow._mcu_manual_ready(self))
+
+    def btn_triggerRelease_function(self):
+        self._mf_begin_manual_release()
 
     @pyqtSlot()
     def slot_btn_triggerRelease_finish(self):
-        if MainWindow._mcu_signal_is_current(self):
-            self.ui.btn_triggerRelease.setEnabled(MainWindow._mcu_manual_ready(self))
+        self._mf_finish_manual_release()
 
     @pyqtSlot()
     def slot_btn_triggerFunction_function(self):
@@ -2615,26 +2928,16 @@ class MainWindow(SimMainWindow):
         """手动Function按钮只负责等待,不进入自动分选判定。"""
         self.ui.btn_triggerFunction.setEnabled(True)
 
-    #自动筛选路径的Function等待结束后,根据checkbox判断是否为目标细胞
     @pyqtSlot()
     def slot_btn_triggerFunction_finish(self):
+        # A late Function completion from an old session is not authorization to release.
         self.ui.btn_triggerFunction.setEnabled(True)
-        if _window_closing(self):
-            # 关窗开始后不再把判定结果送回单片机线程（它会据此继续下一步）
-            return
-        #第一位只能是7；第二位： -1:非目标细胞; 0:非目标细胞,miss了; 1:目标细胞
-        if self.ui.chb_isTarget.isChecked():
-            self.signal_isTarget.emit(7,1)
-            print("假装是目标细胞")
-        else:
-            self.signal_isTarget.emit(7,-1)
-            print("假装非目标细胞")
 
     # 手动rinse 管道 模块
     def btn_rinseChannelCapture_function(self):
         """手动控制润洗筛选通道"""
         # 关窗开始后不再开启新的通道动作；已开着的照常关（OFF 是停止类）。
-        if _window_closing(self) and not self.btn_rinseChannelCapture_state:
+        if (_window_closing(self) or self._mf_manual_release_pending or self._mf_sort_state != "idle") and not self.btn_rinseChannelCapture_state:
             return
         if self.btn_rinseChannelCapture_state:
             self.ui.btn_rinseChannelCapture.setStyleSheet("background-color: #E1E1E1")
@@ -2654,7 +2957,7 @@ class MainWindow(SimMainWindow):
     def btn_rinseChannelSort_function(self):
         """手动控制润洗筛选通道"""
         # 关窗开始后不再开启新的通道动作；已开着的照常关（OFF 是停止类）。
-        if _window_closing(self) and not self.btn_rinseChannelSort_state:
+        if (_window_closing(self) or self._mf_manual_release_pending or self._mf_sort_state != "idle") and not self.btn_rinseChannelSort_state:
             return
         if self.btn_rinseChannelSort_state:
             self.ui.btn_rinseChannelSort.setStyleSheet("background-color: #E1E1E1")
@@ -2674,7 +2977,7 @@ class MainWindow(SimMainWindow):
     def btn_rinseChannelRelease_function(self):
         """手动控制润洗筛选通道"""
         # 关窗开始后不再开启新的通道动作；已开着的照常关（OFF 是停止类）。
-        if _window_closing(self) and not self.btn_rinseChannelRelease_state:
+        if (_window_closing(self) or self._mf_manual_release_pending or self._mf_sort_state != "idle") and not self.btn_rinseChannelRelease_state:
             return
         if self.btn_rinseChannelRelease_state:
             self.ui.btn_rinseChannelRelease.setStyleSheet("background-color: #E1E1E1")
@@ -2694,7 +2997,7 @@ class MainWindow(SimMainWindow):
             #发送信号开启。。。
     def btn_enterRinseChannelModel_function(self):
         # 关窗开始后不再进入冲洗模式；已在冲洗模式时退出（含关掉正开着的通道）照常。
-        if _window_closing(self) and not self.btn_enterRinseChannelModel_state:
+        if (_window_closing(self) or self._mf_sort_state != "idle") and not self.btn_enterRinseChannelModel_state:
             return
         if self.btn_enterRinseChannelModel_state:
             self.ui.btn_enterRinseChannelModel.setStyleSheet("background-color: #E1E1E1")
@@ -2716,6 +3019,7 @@ class MainWindow(SimMainWindow):
             self.ui.btn_rinseChannelSort.setEnabled(True)
             self.ui.btn_rinseChannelCapture.setEnabled(True)
             self.ui.btn_rinseChannelRelease.setEnabled(True)
+        self._mf_update_auto_sort_button()
 
     def btn_sCMOS_enterSaveModel_function(self):
         # 关窗开始后不再弹提示框（这三个入口已停用，不碰硬件）。

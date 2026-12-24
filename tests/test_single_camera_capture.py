@@ -94,11 +94,12 @@ def connected_dcam(monkeypatch):
                 'EXPOSURETIME', 'READOUTSPEED',
             )
         }),
+        # 取值与 DCAM-SDK4 的 dcamapi4.py 一致。
         DCAMPROP=SimpleNamespace(
             TRIGGERSOURCE=SimpleNamespace(INTERNAL=1),
-            TRIGGERACTIVE=SimpleNamespace(EDGE=1),
+            TRIGGERACTIVE=SimpleNamespace(EDGE=1, LEVEL=2, SYNCREADOUT=3, POINT=4),
             TRIGGER_MODE=SimpleNamespace(NORMAL=1),
-            TRIGGERPOLARITY=SimpleNamespace(POSITIVE=1),
+            TRIGGERPOLARITY=SimpleNamespace(POSITIVE=2),
         ),
     )
     monkeypatch.setattr(adapter, '_fixed_readout_speed_value', lambda: 1)

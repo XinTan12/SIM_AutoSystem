@@ -33,20 +33,24 @@ class MCUTriggerWorker(QObject):
     signal_sendTriggerforVideoSaving = pyqtSignal()  # 连接到手动的FastCamera视频保存按钮
     signal_sendTriggerforVideoSaving_sCMOS = pyqtSignal()  # 连接到手动的FastCamera视频保存按钮
     signal_close_btn_runScreenCell_single_function = pyqtSignal()  # 关闭单次筛选的按钮
-    signal_forDelaySort =   pyqtSignal() #专门用于延迟筛选防止单片机报错使用的。
     '''创建Trigger按钮的信号'''
     
     signal_btn_triggerCapture_finish = pyqtSignal()
+    signal_capture_pulse_started = pyqtSignal()
     signal_btn_triggerSort_finish    = pyqtSignal()
     signal_btn_triggerRelease_finish = pyqtSignal()
     signal_btn_triggerFunction_finish    = pyqtSignal()
-    signal_btn_triggerReleaseSort_finish             = pyqtSignal()
     signal_closeVideoSavingModel     = pyqtSignal()
     signal_sCMOS_enterImageProcessor = pyqtSignal() #发送信号后分析的是当前索引的前一张图像
 
     """++++++++++++没有实际的槽函数+++++++++++++"""# SIM筛选信号 
     signal_SIM_worker = pyqtSignal()
     # 控制ROI图像分析模式
+    signal_set_auto_processing_way = pyqtSignal(int, int) # session, ROI mode
+    signal_auto_capture_held = pyqtSignal(int, bool, bool) # session, optically confirmed, eligible for sorting
+    signal_auto_run_finished = pyqtSignal(int)
+    signal_auto_sort_finished = pyqtSignal(int, bool, bool, str)  # session, held, eligible for sorting, result
+    signal_manual_pressure_failed = pyqtSignal(str)
     signal_setImageProcessingWay_MCUThread = pyqtSignal(int) #-1代表关闭
     #当信号发生时，将当前帧的前第5帧的ROI图像（深拷贝）作为背景图，每次促发capture信号都更新
     signal_sCMOS_BgUpdata_captureTrigger = pyqtSignal()
@@ -66,6 +70,22 @@ class MCUTriggerWorker(QObject):
         # 关窗准入：界面线程经 close_admission() 直接关掉；这把短锁里只查、改这个标志，不碰串口
         self._admission_lock = Lock()
         self._accepting_new_rounds = True
+        self._auto_session_id = None
+        self._min_auto_session_id = None
+        self._last_frame_error = ""
+        self._auto_mode = 0
+        self._auto_state = "idle"
+        self._auto_sort_session = None
+        self._auto_sort_cancel_id = None
+        self._auto_sort_pulse_pending = False
+        self._auto_sort_pending_pulses = set()
+        self._auto_sort_terminal_message = None
+        self._cell_held = False
+        self._cell_confirmed = False
+        self._cell_pressure_uncertain = False
+        self._capture_pulse_pending = False
+        self._manual_command_generation = 0
+        self._manual_release_pending = False
 
     @staticmethod
     def _mcu_frame(command, duration_ms):
@@ -77,12 +97,103 @@ class MCUTriggerWorker(QObject):
         return bytes([command, duration_byte])
 
     def _write_mcu_frame(self, frame):
+        """Confirm Qt accepted the full command, not a firmware/valve ACK."""
         with self.lock:
-            if self._stopping or self.MCUSerialPort is None:
-                return
-            self.MCUSerialPort.clear()
-            self.MCUSerialPort.write(frame)
-            self.MCUSerialPort.flush()
+            self._last_frame_error = ""
+            port = self.MCUSerialPort
+            if self._stopping or port is None:
+                self._last_frame_error = "MCU serial not available"
+                return False
+            try:
+                is_open = getattr(port, "isOpen", None)
+                if callable(is_open) and not is_open():
+                    self._last_frame_error = "MCU serial not open"
+                    return False
+                # QSerialPort may retain a previous error even following a
+                # successful write; reset the old diagnostic before this one.
+                if isinstance(port, QSerialPort):
+                    port.clearError()
+                if port.clear() is False:
+                    raise IOError("serial clear failed")
+                written = port.write(frame)
+                if written != len(frame):
+                    raise IOError(f"serial write accepted {written!r}/{len(frame)} bytes")
+                port.flush()
+                if isinstance(port, QSerialPort) and port.error() != QSerialPort.NoError:
+                    raise IOError(self._serial_error_text(port.error(), port.errorString()))
+                return True
+            except Exception as exc:
+                self._last_frame_error = str(exc)
+                print(f"MCU frame {frame.hex(' ')} failed: {exc}")
+                return False
+
+    def _write_timed_frame(self, frame=None, session_id=None, stage=None):
+        """Drain accepted host bytes, optionally submitting a new timed sorting frame.
+
+        Preserve frame boundaries by draining, never clearing pending bytes.
+        None indicates that the operator cancelled before this frame was written.
+        """
+        with self.lock:
+            self._last_frame_error = ""
+            port = self.MCUSerialPort
+            if self._stopping or port is None or not port.isOpen():
+                self._last_frame_error = "MCU serial not available"
+                return False
+
+            errors = []
+
+            def record_error(error):
+                if not errors and error not in (QSerialPort.NoError, QSerialPort.TimeoutError):
+                    errors.append(self._serial_error_text(error, port.errorString()))
+
+            def drain(deadline):
+                port.flush()
+                while not errors and port.bytesToWrite() > 0:
+                    remaining_ms = int((deadline - time.perf_counter()) * 1000)
+                    if remaining_ms <= 0:
+                        break
+                    port.waitForBytesWritten(remaining_ms)
+                if errors:
+                    raise IOError(errors[0])
+                if port.bytesToWrite() != 0:
+                    raise IOError("等待串口发送队列排空超时")
+                error = port.error()
+                if error not in (QSerialPort.NoError, QSerialPort.TimeoutError):
+                    raise IOError(self._serial_error_text(error, port.errorString()))
+
+            try:
+                if port.error() != QSerialPort.NoError:
+                    port.clearError()
+                port.errorOccurred.connect(record_error, type=Qt.DirectConnection)
+                try:
+                    deadline = time.perf_counter() + self._OFF_DRAIN_TIMEOUT_MS / 1000.0
+                    drain(deadline)
+                    if frame is None:
+                        return True
+                    if not self._auto_sort_stage_is_current(session_id, stage):
+                        return None
+                    written = port.write(frame)
+                    if written != len(frame):
+                        raise IOError(f"serial write accepted {written!r}/{len(frame)} bytes")
+                    drain(deadline)
+                    return True
+                finally:
+                    port.errorOccurred.disconnect(record_error)
+            except Exception as exc:
+                self._last_frame_error = str(exc)
+                description = "Capture drain" if frame is None else f"Auto Sort frame {frame.hex(' ')}"
+                print(f"MCU {description} failed: {exc}")
+                return False
+
+    def advance_auto_admission(self, session_id):
+        """Thread-safe immediate stop barrier. No Qt calls or I/O under this lock."""
+        with self._admission_lock:
+            if self._min_auto_session_id is None or session_id > self._min_auto_session_id:
+                self._min_auto_session_id = int(session_id)
+
+    def _auto_session_is_current_for_admission(self, session_id):
+        # Caller owns the short admission lock.
+        return self._min_auto_session_id is None or session_id >= self._min_auto_session_id
 
     def _schedule(self, delay_ms, callback):
         """安排带生命周期代际保护的 worker 定时回调。"""
@@ -231,6 +342,13 @@ class MCUTriggerWorker(QObject):
         else:
             print("单片机串口关闭")
             self._generation += 1
+            self._auto_mode = 0
+            self._auto_state = "idle"
+            self._auto_sort_session = None
+            self._auto_sort_cancel_id = None
+            self._reset_auto_sort_pulse_guards()
+            self._capture_pulse_pending = False
+            self._manual_release_pending = False
             # 先作废还没到点的定时步骤，再发 OFF，然后照原来的顺序关闭
             self._send_off_before_close("手动断开")
             self.MCUPort_state = 0
@@ -241,6 +359,13 @@ class MCUTriggerWorker(QObject):
     def slot_shutdown(self):
         """在 MCU worker 线程内关闭串口并终止所有迟到定时器。"""
         self._generation += 1
+        self._auto_mode = 0
+        self._auto_state = "idle"
+        self._auto_sort_session = None
+        self._auto_sort_cancel_id = None
+        self._reset_auto_sort_pulse_guards()
+        self._capture_pulse_pending = False
+        self._manual_release_pending = False
         # 先作废还没到点的定时步骤，再发 OFF（必须在置 _stopping 之前），然后照原来的顺序关闭
         self._send_off_before_close("停止")
         self._stopping = True
@@ -250,212 +375,363 @@ class MCUTriggerWorker(QObject):
         if was_open:
             self.signal_btn_portConnect_MCU_state.emit(2)
         self.signal_shutdown_finished.emit()
-    """+++++++++++++++++++++++++++++++++++++++++++
-                细胞筛选的主要逻辑
-    0. 分析Cell flow through ROI中Capture ROI 返回为目标细胞的结果时(只有一个目标形状的细胞在cell flow through ROI 中的 capture ROI) 》开启capture trigger,并发送sCMOS背景更新信号》等待目标捕获间隔时间后启动trapped ROI分析
-    1. trapped ROI 检测：
-        无细胞:
-            单次筛选:关闭筛选,状态设为-1
-            连续筛选:捕获失败,直接开启release trigger,并重回步骤0, 进行下一轮的细胞捕获
-        有细胞:成功捕获,启动Function等待；Function只作为等待时间,不向单片机发送指令。
-    7. 可以通过控制判断条件实现类似手动的全细胞筛选或者放弃
-        目标细胞:状态设为2,进行Release ROI分析
-        非目标细胞:
-            单次筛选:关闭筛选,状态设置为-1
-            连续筛选:直接开启release trigger,并重回步骤0, 进行下一轮的细胞捕获
-    2.  Release ROI检测,实际检测是的cell flow trough
-        无细胞时复用手动Rel+Sort按钮时序：先长时Release, 再在releaseTime后切到Release+Sort,
-        Release+Sort真正发出后将状态设为4 (跳过Sort ROI,直接到Collected ROI)
-    4. collected ROI 分析,检测目标帧数内是否出现细胞
-        单次筛选:
-            状态设置为-1
-        连续筛选:
-            重回状态0,进行下一轮细胞捕获。
-    +++++++++++++++++++++++++++++++++++++++++++"""
-    @pyqtSlot(int,int)
-    def slot_finish_ROI_processing(self,imageProcessing_way,finish_state):
-        if imageProcessing_way == 0: # 得到Capture ROI的结果
-            if not self.slot_btn_triggerCapture():
-                # 关窗已开始、这一轮没有接单：不启动 trapped ROI 识别
-                return
-            # 立即启动trapped ROI检测，在spb_trapFrames设定的帧数内识别细胞
-            self.signal_setImageProcessingWay_MCUThread.emit(1)
-        elif imageProcessing_way == 1:# 得到trapped ROI的结果
-            if finish_state == 1: #捕获成功，有细胞出现
-                # 延迟trapBalance_Time后再进入function等待
-                self._schedule(self.trapBalance_Time, self.slot_btn_triggerFunction)
-                print(f"trap成功，延迟{self.trapBalance_Time}ms后启动Function等待")
-            else: #没有出现细胞
-                if self.runModel == 2: #连续筛选
-                    self.triggerRelease_autoVersion() # 释放trap
-                    self._schedule(20, lambda:self.signal_setImageProcessingWay_MCUThread.emit(0) ) # 间隔20ms后再重新回到capture ROI的图像处理
-                    print(f"连续筛选未发现trapped 细胞 返回 capture 细胞识别了")
-                else: #单次筛选
-                    # 单次模式下 trapped ROI 未识别到细胞时，直接停止，不发送 release。
-                    self.signal_setImageProcessingWay_MCUThread.emit(-1) #关闭ROI筛选
-                    self.signal_close_btn_runScreenCell_single_function.emit() #关闭单次筛选
-        elif imageProcessing_way == 7: #返回的是function处理后的结果
-            # -1:非目标细胞; 0:非目标细胞,miss了; 1:目标细胞
-            if finish_state == 1: # 目标细胞
-                #进行目标细胞释放前,Release ROI区域分析工作
-                self.signal_setImageProcessingWay_MCUThread.emit(2)
-            elif finish_state == -1: # 非目标细胞
-                if self.runModel == 2: #连续筛选
-                    self.isReleaseSaveVedio = True #空释放的时候不需要录像
-                    self.triggerRelease_autoVersion() # 释放trapped
-                    self._schedule(20, lambda:self.signal_setImageProcessingWay_MCUThread.emit(0) ) # 间隔20ms后再重新回到capture ROI的图像处理
-                else: #单次筛选
-                    self.isReleaseSaveVedio = True
-                    self.triggerRelease_autoVersion() # 释放trapped细胞
-                    self.signal_setImageProcessingWay_MCUThread.emit(-1) #关闭ROI筛选
-                    self.signal_close_btn_runScreenCell_single_function.emit() #关闭单次筛选
-            elif finish_state == 0: #miss了,未检测到细胞
-                if self.runModel == 2: #连续筛选
-                    self.isReleaseSaveVedio = True
-                    self.triggerRelease_autoVersion() # 释放trapped
-                    self._schedule(20, lambda:self.signal_setImageProcessingWay_MCUThread.emit(0) ) # 间隔20ms后再重新回到capture ROI的图像处理
-                else: #单次筛选
-                    self.isReleaseSaveVedio = True
-                    self.triggerRelease_autoVersion() # 释放trapped细胞
-                    self.signal_setImageProcessingWay_MCUThread.emit(-1) #关闭ROI筛选
-                    self.signal_close_btn_runScreenCell_single_function.emit() #关闭单次筛选        
-        elif imageProcessing_way == 2: # Release ROI判断,只有无细胞时才会促发这个判断
-            #目标细胞: 复用手动Rel.+Sort按钮的时序
-            #先长时Release, 再在releaseTime后切到Release+Sort
-            self.isReleaseSaveVedio = True
-            self.slot_btn_triggerReleaseSort()
-            self._schedule(
-                int(self.releaseTime) + 1,
-                lambda: self.signal_setImageProcessingWay_MCUThread.emit(4),
-            ) # Release+Sort真正发出后再开启Collected ROI筛选
-        elif imageProcessing_way == 4: # Collected ROI分析完成
-            if self.runModel == 2: #连续筛选的情况
-                self.signal_setImageProcessingWay_MCUThread.emit(0) # 回到Trapped ROI的筛选
-            else: #单次筛选
-                self.signal_close_btn_runScreenCell_single_function.emit() #关闭单次筛选
-        else:
-            print(f"完成ROI分析的显示错误: {str(imageProcessing_way)}")
+    # Automated capture only locates and confirms a cell. Any issued Capture
+    # means the trap may be occupied even when optical recognition misses it.
+    # Each Capture session ends holding the cell without automatically
+    # releasing or starting another session. An explicit operator Run may
+    # start again from a known valve state. Session IDs protect against
+    # queued ROI results arriving after stop or restart.
+    def _pause_auto_capture(self, confirmed=False):
+        self._auto_mode = 0
+        self._auto_state = "held"
+        self._cell_held = True
+        self._cell_confirmed = bool(confirmed)
+        session_id = self._auto_session_id
+        self.signal_set_auto_processing_way.emit(session_id, -1)
+        self.signal_auto_capture_held.emit(session_id, self._cell_confirmed, not self._cell_pressure_uncertain)
 
+    @pyqtSlot(int, int)
+    def slot_set_auto_session(self, session_id, mode):
+        if self._stopping:
+            return
+        session_id = int(session_id)
+        with self._admission_lock:
+            if not self._auto_session_is_current_for_admission(session_id):
+                return
+            accepted = self._accepting_new_rounds
+        if self._auto_session_id is not None and session_id <= self._auto_session_id:
+            return
+        self._auto_session_id = session_id
+        if self._auto_sort_session is not None:
+            # A finite pulse already issued may finish, but no further pulse
+            # or ROI stage can start for the cancelled session.
+            self._auto_mode = 0
+            self._auto_sort_cancel_id = session_id
+            self.signal_set_auto_processing_way.emit(session_id, -1)
+            if not self._auto_sort_pulse_pending:
+                self._finish_auto_sort(session_id, "自动分选已停止")
+            return
+        self._auto_mode = 0
+        if int(mode) == 3:
+            if self._capture_pulse_pending:
+                self._finish_auto_sort(session_id, "捕获脉冲尚未结束")
+                return
+            if not accepted or not self._cell_held or self._manual_release_pending or self._cell_pressure_uncertain:
+                self._finish_auto_sort(session_id, "当前没有可分选的保持细胞，或 MCU 尚未就绪")
+                return
+            self._manual_command_generation += 1  # cancel a prior capture's delayed buffer clear
+            self._auto_mode = 3
+            self._auto_sort_session = session_id
+            self._auto_state = "await_release_roi"
+            self.signal_set_auto_processing_way.emit(session_id, 2)
+            return
+        # Held/unknown optical confirmation is not a fault. For a fresh
+        # explicitly admitted Run, keep the held state until a new Capture
+        # is actually issued; a Stop before any hit can still return to it.
+        can_run = (int(mode) in (1, 2) and accepted and not self._manual_release_pending
+                   and not self._capture_pulse_pending and not self._cell_pressure_uncertain)
+        if not can_run:
+            if self._cell_held:
+                self._pause_auto_capture(self._cell_confirmed)
+                return
+            self._auto_state = "idle"
+            self.signal_set_auto_processing_way.emit(session_id, -1)
+            self.signal_auto_run_finished.emit(session_id)
+            return
+        self._auto_mode = int(mode)
+        self._auto_state = "await_capture"
+        self.signal_set_auto_processing_way.emit(session_id, 0)
+
+    @pyqtSlot(int, int, int)
+    def slot_finish_auto_ROI_processing(self, session_id, imageProcessing_way, finish_state):
+        with self._admission_lock:
+            if not self._auto_session_is_current_for_admission(session_id):
+                return
+        if (self._stopping or self._auto_session_id != session_id
+                or self._auto_mode not in (1, 2, 3)):
+            return
+        if self._auto_mode == 3:
+            self._handle_auto_sort_result(session_id, imageProcessing_way, finish_state)
+            return
+        if imageProcessing_way == 0 and self._auto_state == "await_capture":
+            # Advance before capture so duplicate results cannot fire twice.
+            self._auto_state = "await_trap"
+            if not self._trigger_capture(session_id=session_id):
+                if self._cell_held:
+                    self._pause_auto_capture(False)
+                    return
+                self._auto_state = "idle"
+                self._auto_mode = 0
+                self.signal_set_auto_processing_way.emit(session_id, -1)
+                self.signal_auto_run_finished.emit(session_id)
+                return
+            self._cell_held = True
+            self._cell_confirmed = False
+            self.signal_set_auto_processing_way.emit(session_id, 1)
+        elif imageProcessing_way == 1 and self._auto_state == "await_trap":
+            # No trapBalance / Function / automatic release or sorting timer.
+            self._pause_auto_capture(finish_state == 1)
+        # Capture sessions never act on Function or sorting ROI results.
+
+    def _auto_sort_stage_is_current(self, session_id, stage):
+        with self._admission_lock:
+            admitted = self._accepting_new_rounds and self._auto_session_is_current_for_admission(session_id)
+        return (admitted and not self._stopping and self._auto_mode == 3
+                and self._auto_session_id == session_id
+                and self._auto_sort_session == session_id and self._auto_state == stage)
+
+    def _finish_auto_sort(self, session_id, message):
+        self._auto_mode = 0
+        self._auto_state = "held" if self._cell_held else "idle"
+        self._auto_sort_session = None
+        self._auto_sort_cancel_id = None
+        self._reset_auto_sort_pulse_guards()
+        self.signal_set_auto_processing_way.emit(session_id, -1)
+        self.signal_auto_sort_finished.emit(
+            session_id, self._cell_held, self._cell_held and not self._cell_pressure_uncertain, message)
+
+    def _reset_auto_sort_pulse_guards(self):
+        self._auto_sort_pending_pulses.clear()
+        self._auto_sort_pulse_pending = False
+        self._auto_sort_terminal_message = None
+
+    def _finish_after_auto_sort_pulses(self, session_id, message):
+        """Stop recognition now, but keep controls locked through sent pulses.
+
+        These host deadlines are not a firmware ACK or proof of independent
+        valve timers. A following mask command may replace its predecessor.
+        """
+        self._auto_state = "sort_finishing"
+        self._auto_sort_terminal_message = message
+        if self._auto_sort_pulse_pending:
+            self.signal_set_auto_processing_way.emit(session_id, -1)
+        else:
+            self._finish_auto_sort(session_id, message)
+
+    def _handle_auto_sort_result(self, session_id, way, state):
+        if way == 2 and state == 0 and self._auto_sort_stage_is_current(session_id, "await_release_roi"):
+            self._start_auto_sort_pulse(session_id, MCU_CMD_RELEASE, self.releaseTime)
+        elif way == 3 and self._auto_sort_stage_is_current(session_id, "await_sort_roi"):
+            if state == 1:
+                self._start_auto_sort_pulse(session_id, MCU_CMD_SORT, self.sortTime)
+            else:
+                self._finish_after_auto_sort_pulses(session_id, "Sort ROI 未检出目标细胞，已结束分选")
+        elif way == 4 and self._auto_sort_stage_is_current(session_id, "await_collected_roi"):
+            message = "分选完成，Collected ROI 已检出" if state == 1 else "Sort 脉冲完成，Collected ROI 未检出"
+            self._finish_after_auto_sort_pulses(session_id, message)
+
+    def _start_auto_sort_pulse(self, session_id, command, duration_ms):
+        is_release = command == MCU_CMD_RELEASE
+        expected_stage = "await_release_roi" if is_release else "await_sort_roi"
+        if not self._auto_sort_stage_is_current(session_id, expected_stage):
+            return
+        stage = "release_pulse" if is_release else "sort_pulse"
+        operation = "Release" if is_release else "Sort"
+        self._auto_state = stage  # consume this result before submitting a command
+        duration_ms = int(duration_ms)
+        if not 1 <= duration_ms <= MCU_MAX_TIMED_MS:
+            self._finish_after_auto_sort_pulses(session_id, f"{operation} 时长超出定时脉冲范围")
+            return
+        frame = self._mcu_frame(command, duration_ms)
+        sent = self._write_timed_frame(frame, session_id, stage)
+        if sent is None:
+            return
+        if not sent:
+            # Partial/failed writes do not establish a known valve or cell state.
+            self._cell_held = True
+            self._cell_confirmed = False
+            self._cell_pressure_uncertain = True
+            self._finish_after_auto_sort_pulses(session_id, f"{operation} 指令未确认：{self._last_frame_error}")
+            return
+        self._auto_sort_pending_pulses.add(stage)
+        self._auto_sort_pulse_pending = True
+
+        def finish_pulse():
+            self._auto_sort_pending_pulses.discard(stage)
+            self._auto_sort_pulse_pending = bool(self._auto_sort_pending_pulses)
+            if is_release:
+                # A failed later Sort may leave valve state uncertain. A prior
+                # Release timer must not overwrite that fault.
+                if not self._cell_pressure_uncertain:
+                    self._cell_held = False
+                    self._cell_confirmed = False
+                self.signal_closeVideoSavingModel.emit()
+            elif self._auto_sort_stage_is_current(session_id, stage):
+                self._auto_state = "await_collected_roi"
+                self.signal_set_auto_processing_way.emit(session_id, 4)
+
+            # Short Sort can finish before Release's nominal deadline. No
+            # earlier timer may clear the later one or unlock the GUI.
+            if not self._auto_sort_pulse_pending:
+                if self._auto_sort_cancel_id is not None:
+                    message = self._auto_sort_terminal_message or "自动分选已停止"
+                    self._finish_auto_sort(self._auto_sort_cancel_id, message)
+                elif (self._auto_sort_terminal_message is not None
+                      and self._auto_sort_stage_is_current(session_id, "sort_finishing")):
+                    self._finish_auto_sort(session_id, self._auto_sort_terminal_message)
+
+        self._schedule(duration_ms, finish_pulse)
+        if is_release:
+            # No unnecessary Release-width blind window: after the full FB
+            # frame has drained on the host, arm Sort ROI immediately. The
+            # camera's epoch changes here, rejecting earlier ROI snapshots.
+            # F7 may replace FB physically; we do not infer concurrent
+            # firmware timers from host-side serial writes.
+            if self._auto_sort_stage_is_current(session_id, stage):
+                self._auto_state = "await_sort_roi"
+                self.signal_set_auto_processing_way.emit(session_id, 3)
+            self.signal_sendTriggerforVideoSaving.emit()
+
+    @pyqtSlot(int, int)
+    def slot_finish_ROI_processing(self, imageProcessing_way, finish_state):
+        # An untagged ROI result cannot authorize any valve command.
+        # Use the session-qualified slot_finish_auto_ROI_processing instead.
+        return
 
     @pyqtSlot(dict)
     def slot_MCU_updata_receive_parameter(self, para):
-        self.runModel           = int(para["runModel"]) # 0:非筛选模式; 1:单次筛选; 2:连续筛选
+        self.runModel           = int(para["runModel"]) # 0:停止; 1:单次捕获; 2:连续捕获; 3:保持细胞自动分选
         print(f" self.runModel={self.runModel}")
         # 当trigger Control模块发生变化时接收其数据 (此时全是 1ms 单位)
         self.captureTime        = int(para["spb_triggerCapture_time"])
         self.releaseTime        = int(para["spb_triggerRelease_time"])
-        self.releaseSortTime    = int(para["spb_triggerReleaseSort_time"])
+        self.sortTime           = int(para.get("spb_triggerSort_time", 1))
         self.functionTime = int(para["spb_triggerFunction_time"])
 
         self.send_data_capture  = self._mcu_frame(MCU_CMD_CAPTURE, self.captureTime)
         self.send_data_release  = self._mcu_frame(MCU_CMD_RELEASE, self.releaseTime)
-        self.send_data_releaseSort = self._mcu_frame(MCU_CMD_RELEASE_SORT, self.releaseSortTime)
 
         self.trapFrames = para["trapFrames"]
         self.trapBalance_Time = para["trapBalance_Time"]
         self.isTarget = para.get("isTarget", False)
  
+    def _begin_manual_pressure_action(self):
+        self._manual_command_generation += 1
+        self._capture_pulse_pending = False
+        self._auto_mode = 0
+        self._auto_state = "held" if self._cell_held else "idle"
+        return self._manual_command_generation
+
+    def _schedule_manual(self, delay_ms, generation, callback):
+        def guarded():
+            if self._manual_command_generation == generation:
+                callback()
+        self._schedule(delay_ms, guarded)
+
     @pyqtSlot()
     def slot_btn_triggerCapture(self):
+        if self._manual_release_pending or self._auto_sort_session is not None or self._cell_pressure_uncertain:
+            return False
+        if self._trigger_capture(manual=True):
+            self._cell_held = True
+            self._cell_confirmed = False
+            self._auto_state = "held"
+            return True
+        return False
+
+    def _trigger_capture(self, manual=False, session_id=None):
         # 关窗准入：短锁里只查标志，接受就放开短锁、照原来的代码执行；不接受就什么都不发
         with self._admission_lock:
-            accepted = self._accepting_new_rounds
+            accepted = self._accepting_new_rounds and (
+                manual or (
+                    session_id is not None and
+                    self._auto_session_is_current_for_admission(session_id)
+                )
+            )
         if not accepted:
             print("关窗已开始，不再接受新一轮 Capture：不发背景更新、不写串口、不发录像触发")
             return False
+        if manual:
+            self._begin_manual_pressure_action()
         try:
             self.signal_sCMOS_BgUpdata_captureTrigger.emit()
             print("发送了sCMOSbgtrigger")
         except Exception as e:
             print(f"sCMOS背景提取错误: {str(e)}")    
             
-        self._write_mcu_frame(self.send_data_capture)
+        if not self._write_mcu_frame(self.send_data_capture):
+            # A failed or partial write does not establish an empty trap.
+            self._cell_held = True
+            self._cell_confirmed = False
+            self._cell_pressure_uncertain = True
+            self._auto_mode = 0
+            self._auto_state = "held"
+            if manual:
+                self._manual_pressure_failed("Capture")
+            return False
         self.signal_sendTriggerforVideoSaving.emit()
+        self._cell_pressure_uncertain = False
+        self._capture_pulse_pending = True
+        self.signal_capture_pulse_started.emit()
 
         # 延时: 1ms单位，直接作为毫秒使用
         delay_ms = int(self.captureTime)
+        generation = self._manual_command_generation
+        pending_count = getattr(self.MCUSerialPort, "bytesToWrite", None)
+        wait_full_duration_after_drain = callable(pending_count) and pending_count() > 0
 
         # 回调函数：延时结束后执行
         def finish_capture():
-            self.MCUSerialPort.clear()
+            nonlocal wait_full_duration_after_drain
+            port = self.MCUSerialPort
+            pending = getattr(port, "bytesToWrite", None)
+            if wait_full_duration_after_drain or (callable(pending) and pending() > 0):
+                # Capture may have been queued late. Never truncate its bytes;
+                # wait the full pulse duration after the delayed host drain.
+                if self._write_timed_frame():
+                    wait_full_duration_after_drain = False
+                    self._schedule_manual(delay_ms, generation, finish_capture)
+                else:
+                    self._capture_pulse_pending = False
+                    self._manual_pressure_failed("Capture")
+                    if not manual and self._auto_session_id == session_id:
+                        self._pause_auto_capture(False)
+                return
+            self._capture_pulse_pending = False
             self.signal_btn_triggerCapture_finish.emit()
 
         # 🚀 使用高精度非阻塞定时器
-        self._schedule(delay_ms, finish_capture)
+        self._schedule_manual(delay_ms, generation, finish_capture)
         return True
 
-    @pyqtSlot()
-    def triggerRelease_autoVersion(self): 
-        # 专为自动保存使用
-        self._write_mcu_frame(self.send_data_release)
-
-        delay_ms = int(self.releaseTime)
-
-        def finish_release():
-            self.signal_btn_triggerRelease_finish.emit()
-            self.signal_closeVideoSavingModel.emit()
-            self.isReleaseSaveVedio = False
-
-        if self.isReleaseSaveVedio:
-            self.signal_sendTriggerforVideoSaving.emit()
-            
-        self._schedule(delay_ms, finish_release)
-
+    def _manual_pressure_failed(self, operation):
+        self._manual_release_pending = False
+        self._capture_pulse_pending = False
+        self._cell_held = True
+        self._cell_confirmed = False
+        self._cell_pressure_uncertain = True
+        self._auto_mode = 0
+        self._auto_state = "held"
+        self.isReleaseSaveVedio = False
+        self.signal_manual_pressure_failed.emit(
+            f"{operation}: {self._last_frame_error or 'serial command failed'}"
+        )
 
     @pyqtSlot()
-    def slot_btn_triggerRelease(self): 
+    def slot_btn_triggerRelease(self):
+        if self._manual_release_pending or self._auto_sort_session is not None:
+            return
+        generation = self._begin_manual_pressure_action()
+        self._manual_release_pending = True
         #专为手动保存使用
-        self._write_mcu_frame(self.send_data_release)
+        if not self._write_mcu_frame(self.send_data_release):
+            self._manual_pressure_failed("Release")
+            return
         self.signal_sendTriggerforVideoSaving.emit()
 
         delay_ms = int(self.releaseTime)
 
         def finish_manual_release():
+            self._manual_release_pending = False
+            self._cell_held = False
+            self._cell_confirmed = False
+            self._cell_pressure_uncertain = False
+            self._auto_state = "idle"
             self.signal_btn_triggerRelease_finish.emit()
             self.isReleaseSaveVedio = False
 
-        self._schedule(delay_ms, finish_manual_release)
+        self._schedule_manual(delay_ms, generation, finish_manual_release)
            
-
-    @pyqtSlot()
-    def triggerReleaseSort_autoVersion(self):
-        self._write_mcu_frame(self.send_data_releaseSort)
-
-        delay_ms = int(self.releaseSortTime)
-
-        def finish_releaseSort():
-            self.signal_btn_triggerReleaseSort_finish.emit()
-            self.signal_closeVideoSavingModel.emit()
-            self.isReleaseSaveVedio = False
-
-        if self.isReleaseSaveVedio:
-            self.signal_sendTriggerforVideoSaving.emit()
-
-        self._schedule(delay_ms, finish_releaseSort)
-
-    @pyqtSlot()
-    def slot_btn_triggerReleaseSort(self):
-        """R&S触发：先发送长时Release（时长=release+releaseSort），确保释放阀在整段过程中保持打开。
-        releaseTime后发送ReleaseSort，MCU中断上一条Release指令，转为Release+Sort模式。"""
-        combined_release_time = self.releaseTime + self.releaseSortTime
-        combined_release_bytes = self._mcu_frame(MCU_CMD_RELEASE, combined_release_time)
-        self._write_mcu_frame(combined_release_bytes)
-
-        self.signal_sendTriggerforVideoSaving.emit()
-
-        def finish_release():
-            self.signal_btn_triggerRelease_finish.emit()
-            self.signal_closeVideoSavingModel.emit()
-
-            self._write_mcu_frame(self.send_data_releaseSort)
-
-            def finish_releaseSort():
-                self.signal_btn_triggerReleaseSort_finish.emit()
-                self.isReleaseSaveVedio = False
-
-            self._schedule(int(self.releaseSortTime), finish_releaseSort)
-
-        self._schedule(int(self.releaseTime), finish_release)
 
     # Function阶段只等待functionTime, 不发送任何单片机串口指令。
     @pyqtSlot()
@@ -472,29 +748,44 @@ class MCUTriggerWorker(QObject):
     @pyqtSlot()
     def slot_btn_rinseChannelCapture(self):
         """长时间的给压力"""
+        if self._auto_sort_session is not None:
+            return
         self._write_mcu_frame(self._mcu_frame(MCU_CMD_CAPTURE, MCU_TIME_CONTINUOUS))
-        self._schedule(100, self._clear_serial)
+        self._schedule_manual(100, self._manual_command_generation, self._clear_serial)
     @pyqtSlot()
     def slot_btn_rinseChannelRelease(self):
         """长时间的给压力"""
+        if self._auto_sort_session is not None:
+            return
         self._write_mcu_frame(self._mcu_frame(MCU_CMD_RELEASE, MCU_TIME_CONTINUOUS))
-        self._schedule(100, self._clear_serial)
+        self._schedule_manual(100, self._manual_command_generation, self._clear_serial)
     @pyqtSlot()
     def slot_btn_rinseChannelSort(self):
         """长时间的给压力"""
+        if self._auto_sort_session is not None:
+            return
         self._write_mcu_frame(self._mcu_frame(MCU_CMD_SORT, MCU_TIME_CONTINUOUS))
-        self._schedule(100, self._clear_serial)
+        self._schedule_manual(100, self._manual_command_generation, self._clear_serial)
 
     @pyqtSlot()
     def slot_btn_rinseChannelReleaseSort(self):
         """长时间的给压力"""
+        if self._auto_sort_session is not None:
+            return
         self._write_mcu_frame(self._mcu_frame(MCU_CMD_RELEASE_SORT, MCU_TIME_CONTINUOUS))
-        self._schedule(100, self._clear_serial)
+        self._schedule_manual(100, self._manual_command_generation, self._clear_serial)
 
     @pyqtSlot()
     def slot_btn_rinseChannel_OFF(self):
+        if self._auto_sort_session is not None:
+            session_id = self._auto_session_id
+            self._generation += 1
+            self._cell_held = True
+            self._cell_confirmed = False
+            self._cell_pressure_uncertain = True
+            self._finish_auto_sort(session_id, "自动分选已停止，已请求 OFF")
         self._write_mcu_frame(self._mcu_frame(MCU_CMD_OFF, MCU_TIME_CONTINUOUS))
-        self._schedule(100, self._clear_serial)
+        self._schedule_manual(100, self._manual_command_generation, self._clear_serial)
 
     def _clear_serial(self):
         if self.MCUSerialPort is not None and not self._stopping:
@@ -522,6 +813,7 @@ class MCUTriggerThread(QThread):
             return True
         if not self._stop_requested:
             self._stop_requested = True
+            self.worker.close_admission()
             QMetaObject.invokeMethod(self.worker, "slot_shutdown", Qt.QueuedConnection)
         if wait:
             return bool(self.wait(max(0, int(timeout_ms))))
